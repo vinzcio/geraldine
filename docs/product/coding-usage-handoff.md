@@ -278,7 +278,10 @@ Fail closed: missing creds → `.needsSignIn`; 401/403 → `.needsSignIn`; other
 - `GET https://api.anthropic.com/api/oauth/usage` with `anthropic-beta: oauth-2025-04-20`
 - This Mac: keychain present, subscription `team`, tier `default_claude_max_5x`, access token expired (~5h at probe time) → **401**. Refresh token exists. Geraldine **does not** rotate OAuth.
 
-### Antigravity — signed in, access token stale; keychain path was missing then added
+### Antigravity — obsolete, kept as history only (signed in, access token stale; keychain path was missing then added)
+
+> **Obsolete: never use this path (2026-12-02).** It was Geraldine's earlier approach. Google told T3 Code that third-party apps calling Antigravity's internal `cloudcode-pa` APIs can get the account flagged. T3 removed its own equivalent reader in [pingdotgg/t3code#43026](https://github.com/pingdotgg/t3code/pull/43026) (2026-11-25). Geraldine reads Antigravity only through `agy --print /usage --output-format json` (see "Antigravity CLI-only correction" above).
+
 
 - Files `~/.gemini/oauth_creds.json` etc. — **absent**
 - Keychain: service `gemini`, account `antigravity`, value `go-keyring-base64:` + JSON `{ token: { access_token, refresh_token, expiry }, id_token, auth_method }`
@@ -305,7 +308,7 @@ Last source run: AI usage tests green, including Cursor percent-used windows and
 
 1. **Live popover pass** — Connect Codex and Grok in Settings, confirm rings in the popover, resize/reorder, Disconnect hides the tile. Check both compact and wide popover widths. Do not hammer relaunch.
 2. **Claude usage** — Implemented through the existing local cache. Do not add OAuth rotation or Keychain access.
-3. **Antigravity refresh / local LS** — Same 401 story; optionally refresh Google token. When the app is open, prefer GetUserStatus so quota works without cloud token.
+3. ~~**Antigravity refresh / local LS**~~ — **Dropped (2026-12-02).** Don't refresh Google tokens, call `cloudcode-pa`, or ask the desktop language server for `GetUserStatus`: Google warns that third-party use of Antigravity's internal APIs can get an account flagged ([T3 #43026](https://github.com/pingdotgg/t3code/pull/43026)). agy's own `/usage` command is the only source. If it reports a sign-in problem, open Antigravity or run `agy` to sign in again.
 4. **Cursor headline policy** — Tightest-window makes this account show 0% while included usage is ~67%. Decide whether Cursor should headline `totalPercentUsed` (“Included”) instead.
 5. **Menu-bar status item** — Not wired. A later change could let an `aiUsage` tile drive the status item the way the first metric does.
 6. **Evidence ladder** — Packaged + installed proof exists for this debug build. Interaction, performance, and accessibility of the new tiles are still unverified.
@@ -315,6 +318,7 @@ Last source run: AI usage tests green, including Cursor percent-used windows and
 - No Geraldine accounts, backend, or clipboard history.
 - No third-party Swift packages.
 - Do not log or print tokens.
+- Antigravity usage comes only from `agy --print /usage`. Never call Google's internal `cloudcode-pa` or `v1internal` APIs or the desktop language server, and never read agy's tokens: Google warns this can get the account flagged ([T3 #43026](https://github.com/pingdotgg/t3code/pull/43026)).
 - Do not write provider credentials except a future, explicit OAuth rotation into the **same** official store Claude/agy already use.
 - Coding-usage tiles stay in the **popover**, not a custom Dock, and not as a dashboard redesign.
 - `./build.sh debug install run` is the only path that updates what the user sees.
