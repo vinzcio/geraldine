@@ -194,14 +194,24 @@ final class StorageViewModel: ObservableObject {
         let libraryURL = home.appendingPathComponent("Library")
         var categories: [StorageCategory] = []
 
+        // The five folder walks are independent, so all of them start at once;
+        // awaiting them in display order keeps the staged progress identical.
+        @Sendable func measure(_ url: URL) -> Double {
+            Double(DiskScan.size(of: url, includingPackageContents: true))
+        }
+        async let applications = measure(applicationsURL) + measure(systemApplicationsURL)
+        async let documents = measure(documentsURL)
+        async let desktop = measure(desktopURL)
+        async let downloads = measure(downloadsURL)
+        async let library = measure(libraryURL)
+
         await progress(ScanProgress(stage: .applications, categories: categories))
-        let applications = Double(DiskScan.size(of: applicationsURL, includingPackageContents: true)
-            + DiskScan.size(of: systemApplicationsURL, includingPackageContents: true))
+        let applicationsSize = await applications
         guard !Task.isCancelled else { return Result(categories: categories, cancelled: true) }
         appendIfPresent(
             StorageCategory(label: "Applications",
                             detail: "Apps installed for you and by macOS.",
-                            value: applications,
+                            value: applicationsSize,
                             color: Theme.accent,
                             chartColor: Theme.Chart.purple,
                             confidence: .measured,
@@ -215,8 +225,8 @@ final class StorageViewModel: ObservableObject {
             ("Desktop", "Files and folders on your Desktop.", desktopURL, Theme.aqua, Theme.Chart.mint),
             ("Downloads", "Files waiting in Downloads.", downloadsURL, Theme.orange, Theme.Chart.orange)
         ]
-        for (label, detail, url, color, chartColor) in personalFolders {
-            let value = Double(DiskScan.size(of: url, includingPackageContents: true))
+        let personalSizes = [await documents, await desktop, await downloads]
+        for ((label, detail, url, color, chartColor), value) in zip(personalFolders, personalSizes) {
             guard !Task.isCancelled else { return Result(categories: categories, cancelled: true) }
             appendIfPresent(
                 StorageCategory(label: label, detail: detail, value: value,
@@ -228,12 +238,12 @@ final class StorageViewModel: ObservableObject {
         }
 
         await progress(ScanProgress(stage: .library, categories: categories))
-        let library = Double(DiskScan.size(of: libraryURL, includingPackageContents: true))
+        let librarySize = await library
         guard !Task.isCancelled else { return Result(categories: categories, cancelled: true) }
         appendIfPresent(
             StorageCategory(label: "User Library",
                             detail: "App support, containers, caches, and logs Geraldine can read.",
-                            value: library,
+                            value: librarySize,
                             color: Theme.green,
                             chartColor: Theme.Chart.green,
                             confidence: .measured,

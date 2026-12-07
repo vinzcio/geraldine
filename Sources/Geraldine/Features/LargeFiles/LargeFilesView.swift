@@ -3,54 +3,23 @@ import SwiftUI
 struct LargeFilesView: View {
     @StateObject private var vm = LargeFilesViewModel()
 
-    private enum VisualPhase: Hashable { case setup, scanning, review, done }
-
-    private var visualPhase: VisualPhase {
-        switch vm.phase {
-        case .idle: .setup
-        case .scanning: .scanning
-        case .results, .cleaning: .review
-        case .done: .done
-        }
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            ModuleHeader(module: .largeFiles) {
-                if vm.phase == .results || vm.phase == .done {
-                    Button { vm.reset() } label: { Label("New Scan", systemImage: "arrow.clockwise") }
-                        .buttonStyle(.soft(Module.largeFiles.tint))
-                }
-            }
-
-            WorkflowPhaseHost(phase: visualPhase) {
-                switch vm.phase {
-                case .idle: setup
-                case .scanning:
-                    ScanningState(tint: Module.largeFiles.tint,
-                                  icon: Module.largeFiles.systemImage,
-                                  label: "Scanning \(vm.root.lastPathComponent)",
-                                  progressText: vm.scanProgressText,
-                                  onCancel: vm.cancelScan)
-                case .results, .cleaning:
-                    if vm.groups.isEmpty {
-                        ScanEmptyState(icon: "doc.text.magnifyingglass",
-                                       title: "No Matching Files Found",
-                                       message: vm.emptyMessage,
-                                       tint: Module.largeFiles.tint,
-                                       diagnostics: vm.diagnostics,
-                                       actionTitle: "New Scan",
-                                       action: vm.reset)
-                    } else {
-                        ScanResultsView(groups: vm.groups, selection: $vm.selection,
-                                        diagnostics: vm.diagnostics,
-                                        isBusy: vm.phase == .cleaning,
-                                        onClean: vm.clean)
-                    }
-                case .done:
-                    CleanDoneState(result: vm.result, again: { vm.reset() })
-                }
-            }
+        ScanCleanupFlow(
+            model: vm,
+            module: .largeFiles,
+            scanningLabel: "Scanning \(vm.root.lastPathComponent)",
+            scanningIcon: Module.largeFiles.systemImage,
+            emptyIcon: "doc.text.magnifyingglass",
+            emptyTitle: "No Matching Files Found",
+            emptyMessage: vm.emptyMessage,
+            rescanTitle: "New Scan",
+            emptyActionTitle: "New Scan",
+            rescanStartsScan: false,
+            startScan: vm.scan
+        ) {
+            setup
+        } reviewAccessory: {
+            EmptyView()
         }
     }
 

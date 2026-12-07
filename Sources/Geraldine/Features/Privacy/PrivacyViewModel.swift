@@ -29,19 +29,7 @@ enum BrowserIdentity: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class PrivacyViewModel: ObservableObject {
-    enum Phase: Hashable { case idle, scanning, results, cleaning, done }
-
-    @Published var phase: Phase = .idle
-    @Published var groups: [ScanGroup] = []
-    @Published var selection: Set<String> = []
-    @Published var result: TrashService.Result?
-    @Published var diagnostics: ScanDiagnostics = .empty
-
-    private var scanTask: Task<ScanReport, Never>?
-    private var scanID = UUID()
-
-    var scanProgressText: String { "Checking Safari, Chromium browsers, and Firefox profiles." }
+final class PrivacyViewModel: ScanCleanupModel {
     var emptyMessage: String {
         diagnostics.hasVisibleIssues
             ? "No removable browser data was found in the locations Geraldine could read."
@@ -55,77 +43,46 @@ final class PrivacyViewModel: ObservableObject {
     }
 
     func scan() {
-        scanTask?.cancel()
-        let id = UUID()
-        scanID = id
-        diagnostics = .empty
-        result = nil
-        phase = .scanning
-        let worker = Task.detached(priority: .userInitiated) { Self.buildGroups() }
-        scanTask = worker
-        Task {
-            let report = await worker.value
-            guard self.scanID == id else { return }
-            self.scanTask = nil
-            self.groups = report.groups
-            self.selection = report.groups.defaultSelection
-            self.diagnostics = report.diagnostics
-            self.phase = .results
+        startScan(progress: "Checking Safari, Chromium browsers, and Firefox profiles.",
+                  preselectSafeItems: true) { _ in
+            await Self.buildGroupsConcurrently()
         }
     }
 
-    func cancelScan() {
-        scanID = UUID()
-        scanTask?.cancel()
-        scanTask = nil
-        groups = []
-        selection = []
-        diagnostics = .cancelledScan()
-        phase = .results
+    private enum Category: String, Sendable { case cache = "Cache", cookies = "Cookies", history = "History" }
+
+    private struct Probe: Sendable {
+        let browser: String
+        let category: Category
+        let url: URL
     }
 
-    func clean() {
-        let items = groups.items(in: selection)
-        guard !items.isEmpty else { return }
-        phase = .cleaning
-        Task {
-            self.result = await Task.detached { TrashService.clean(items) }.value
-            self.phase = .done
-        }
-    }
-
-    func reset() {
-        scanID = UUID()
-        scanTask?.cancel()
-        scanTask = nil
-        groups = []; selection = []; result = nil; diagnostics = .empty; phase = .idle
-    }
-
+    /// Sequential pass for the terminal surface, which calls this synchronously.
     nonisolated static func buildGroups() -> ScanReport {
+        let plan = probePlan()
+        return assemble(plan.probes.map(measure), planDiagnostics: plan.diagnostics)
+    }
+
+    /// The in-app pass measures every browser location concurrently; results
+    /// and diagnostics are reassembled in the same order as `buildGroups()`.
+    nonisolated static func buildGroupsConcurrently() async -> ScanReport {
+        let plan = probePlan()
+        return assemble(await ScanWork.map(plan.probes, measure), planDiagnostics: plan.diagnostics)
+    }
+
+    private nonisolated static func probePlan() -> (probes: [Probe], diagnostics: ScanDiagnostics) {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let caches = home.appendingPathComponent("Library/Caches")
         let support = home.appendingPathComponent("Library/Application Support")
         var diagnostics = ScanDiagnostics()
 
-        var cacheItems: [ScanItem] = []
-        var cookieItems: [ScanItem] = []
-        var historyItems: [ScanItem] = []
-
-        func item(_ browser: String, _ category: String, _ url: URL) -> ScanItem? {
-            guard !Task.isCancelled, fm.fileExists(atPath: url.path) else { return nil }
-            let size = DiskScan.size(of: url, diagnostics: &diagnostics)
-            diagnostics.noteScanned()
-            return ScanItem(url: url, name: browser, detail: category, size: size,
-                            identityURL: BrowserIdentity.applicationURL(for: browser))
-        }
-        func cache(_ b: String, _ u: URL)   { if let i = item(b, "Cache", u) { cacheItems.append(i) } }
-        func cookie(_ b: String, _ u: URL)  { if let i = item(b, "Cookies", u) { cookieItems.append(i) } }
-        func history(_ b: String, _ u: URL) { if let i = item(b, "History", u) { historyItems.append(i) } }
-
         // Safari
-        cache("Safari", caches.appendingPathComponent("com.apple.Safari"))
-        history("Safari", home.appendingPathComponent("Library/Safari/History.db"))
+        var probes = [
+            Probe(browser: "Safari", category: .cache, url: caches.appendingPathComponent("com.apple.Safari")),
+            Probe(browser: "Safari", category: .history,
+                  url: home.appendingPathComponent("Library/Safari/History.db"))
+        ]
 
         // Chromium-family
         let chromium: [(String, String, String)] = [
@@ -134,44 +91,66 @@ final class PrivacyViewModel: ObservableObject {
             ("Edge", "Microsoft Edge", "Microsoft Edge")
         ]
         for (name, cacheRel, supRel) in chromium {
-            cache(name, caches.appendingPathComponent(cacheRel))
             let def = support.appendingPathComponent("\(supRel)/Default")
-            cookie(name, def.appendingPathComponent("Cookies"))
-            history(name, def.appendingPathComponent("History"))
+            probes += [
+                Probe(browser: name, category: .cache, url: caches.appendingPathComponent(cacheRel)),
+                Probe(browser: name, category: .cookies, url: def.appendingPathComponent("Cookies")),
+                Probe(browser: name, category: .history, url: def.appendingPathComponent("History"))
+            ]
         }
 
-        // Firefox (profile folders have random names)
+        // Firefox (profile folders have random names). A listing failure is
+        // recorded here; since it then yields no Firefox probes, appending it
+        // after every probe keeps the sequential diagnostic order.
         let ffProfiles = support.appendingPathComponent("Firefox/Profiles")
         if fm.fileExists(atPath: ffProfiles.path) {
             do {
                 let profiles = try fm.contentsOfDirectory(at: ffProfiles, includingPropertiesForKeys: nil)
                 for p in profiles {
                     if Task.isCancelled { break }
-                    cache("Firefox", caches.appendingPathComponent("Firefox/Profiles/\(p.lastPathComponent)"))
-                    cookie("Firefox", p.appendingPathComponent("cookies.sqlite"))
-                    history("Firefox", p.appendingPathComponent("places.sqlite"))
+                    probes += [
+                        Probe(browser: "Firefox", category: .cache,
+                              url: caches.appendingPathComponent("Firefox/Profiles/\(p.lastPathComponent)")),
+                        Probe(browser: "Firefox", category: .cookies, url: p.appendingPathComponent("cookies.sqlite")),
+                        Probe(browser: "Firefox", category: .history, url: p.appendingPathComponent("places.sqlite"))
+                    ]
                 }
             } catch {
                 diagnostics.noteSkipped(ffProfiles, error)
             }
         }
+        return (probes, diagnostics)
+    }
 
-        var groups: [ScanGroup] = []
-        if !cacheItems.isEmpty {
-            groups.append(ScanGroup(title: "Browser Caches", icon: "shippingbox.fill",
-                                    tint: Theme.accent2,
-                                    items: cacheItems.sorted { $0.size > $1.size }, safeByDefault: true))
+    private nonisolated static func measure(_ probe: Probe) -> (Category, ScanItem?, ScanDiagnostics) {
+        var diagnostics = ScanDiagnostics()
+        guard !Task.isCancelled, FileManager.default.fileExists(atPath: probe.url.path) else {
+            return (probe.category, nil, diagnostics)
         }
-        if !cookieItems.isEmpty {
-            groups.append(ScanGroup(title: "Cookies (Logs You Out)", icon: "circle.grid.cross.fill",
-                                    tint: Theme.warn,
-                                    items: cookieItems.sorted { $0.size > $1.size }, safeByDefault: false))
+        let size = DiskScan.size(of: probe.url, diagnostics: &diagnostics)
+        diagnostics.noteScanned()
+        let item = ScanItem(url: probe.url, name: probe.browser, detail: probe.category.rawValue, size: size,
+                            identityURL: BrowserIdentity.applicationURL(for: probe.browser))
+        return (probe.category, item, diagnostics)
+    }
+
+    private nonisolated static func assemble(_ measured: [(Category, ScanItem?, ScanDiagnostics)],
+                                             planDiagnostics: ScanDiagnostics) -> ScanReport {
+        var diagnostics = ScanDiagnostics()
+        measured.forEach { diagnostics.absorb($0.2) }
+        diagnostics.absorb(planDiagnostics)
+
+        func items(_ category: Category) -> [ScanItem] {
+            measured.filter { $0.0 == category }.compactMap(\.1).sorted { $0.size > $1.size }
         }
-        if !historyItems.isEmpty {
-            groups.append(ScanGroup(title: "Browsing History", icon: "clock.arrow.circlepath",
-                                    tint: Module.privacy.tint,
-                                    items: historyItems.sorted { $0.size > $1.size }, safeByDefault: false))
-        }
+        let groups = [
+            ScanGroup(title: "Browser Caches", icon: "shippingbox.fill", tint: Theme.accent2,
+                      items: items(.cache), safeByDefault: true),
+            ScanGroup(title: "Cookies (Logs You Out)", icon: "circle.grid.cross.fill", tint: Theme.warn,
+                      items: items(.cookies), safeByDefault: false),
+            ScanGroup(title: "Browsing History", icon: "clock.arrow.circlepath", tint: Module.privacy.tint,
+                      items: items(.history), safeByDefault: false)
+        ].filter { !$0.items.isEmpty }
         diagnostics.finish(cancelled: Task.isCancelled)
         return ScanReport(groups: groups, diagnostics: diagnostics)
     }

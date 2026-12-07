@@ -110,6 +110,30 @@ extension PageHeader where Trailing == EmptyView {
     }
 }
 
+/// Shared header used at the top of every non-scrolling module screen.
+struct ModuleHeader<Trailing: View>: View {
+    let module: Module
+    @ViewBuilder let trailing: Trailing
+
+    init(module: Module, @ViewBuilder trailing: () -> Trailing) {
+        self.module = module
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        PageHeader(module: module) { trailing }
+            .padding(.horizontal, Theme.Layout.pagePadding)
+            .padding(.top, Theme.Spacing.xl)
+            .padding(.bottom, Theme.Spacing.md)
+    }
+}
+
+extension ModuleHeader where Trailing == EmptyView {
+    init(module: Module) {
+        self.init(module: module) { EmptyView() }
+    }
+}
+
 /// Standard page insets and wide-window behavior without forcing a scroll view.
 struct ScreenContent<Content: View>: View {
     let widthRole: ScreenWidthRole

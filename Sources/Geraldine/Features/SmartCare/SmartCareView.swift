@@ -278,15 +278,18 @@ final class SmartCareViewModel: ObservableObject {
         return (score: max(5, 100 - penalty), findings: ordered)
     }
 
+    /// The three junk folders and the LaunchAgents count are independent, so
+    /// they are read concurrently; cancellation still reaches every walk.
     nonisolated static func gather() async -> SmartCareScanExtras {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let junk = DiskScan.size(of: home.appendingPathComponent("Library/Caches"))
-            + DiskScan.size(of: home.appendingPathComponent("Library/Logs"))
-            + DiskScan.size(of: home.appendingPathComponent(".Trash"))
+        @Sendable func size(_ path: String) -> UInt64 { DiskScan.size(of: home.appendingPathComponent(path)) }
+        async let caches = size("Library/Caches")
+        async let logs = size("Library/Logs")
+        async let trash = size(".Trash")
         let agents = (try? FileManager.default.contentsOfDirectory(
             at: home.appendingPathComponent("Library/LaunchAgents"),
             includingPropertiesForKeys: nil))?.filter { $0.pathExtension == "plist" }.count ?? 0
-        return SmartCareScanExtras(junk: junk, startupItems: agents)
+        return SmartCareScanExtras(junk: await caches + logs + trash, startupItems: agents)
     }
 }
 

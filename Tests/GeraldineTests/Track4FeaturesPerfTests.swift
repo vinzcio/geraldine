@@ -1,0 +1,59 @@
+import Foundation
+import XCTest
+@testable import Geraldine
+
+final class Track4FeaturesPerfTests: XCTestCase {
+    func testScanWorkKeepsInputOrderAndReportsAwaitedIndicesInOrder() async {
+        let awaited = IndexRecorder()
+        let outputs = await ScanWork.map(Array(0..<23), limit: 3, awaiting: { await awaited.record($0) }) { value in
+            // Later inputs finish first, so completion order is the reverse of input order.
+            usleep(useconds_t((23 - value) * 200))
+            return value * 10
+        }
+        XCTAssertEqual(outputs, (0..<23).map { $0 * 10 })
+        let indices = await awaited.indices
+        XCTAssertEqual(indices, Array(0..<23))
+    }
+
+    func testScanWorkKeepsOptionalOutputsPositional() async {
+        let outputs = await ScanWork.map([1, 2, 3, 4]) { $0.isMultiple(of: 2) ? $0 : nil }
+        XCTAssertEqual(outputs, [nil, 2, nil, 4])
+    }
+
+    func testScanWorkChildrenObserveParentCancellation() async {
+        let task = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return await ScanWork.map(Array(0..<8), limit: 2) { _ in Task.isCancelled }
+        }
+        task.cancel()
+        let observed = await task.value
+        XCTAssertEqual(observed, Array(repeating: true, count: 8))
+    }
+
+    func testAbsorbMatchesOneSequentialPassIncludingTheSkipSampleCap() {
+        let urls = (0..<40).map { URL(fileURLWithPath: "/tmp/track4/\($0)") }
+        let error = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError)
+
+        var sequential = ScanDiagnostics()
+        var parts = [ScanDiagnostics(), ScanDiagnostics(), ScanDiagnostics()]
+        for (index, url) in urls.enumerated() {
+            sequential.noteScanned()
+            sequential.noteSkipped(url, error)
+            let part = index < 12 ? 0 : (index < 31 ? 1 : 2)
+            parts[part].noteScanned()
+            parts[part].noteSkipped(url, error)
+        }
+
+        var merged = ScanDiagnostics()
+        parts.forEach { merged.absorb($0) }
+        XCTAssertEqual(merged.scannedItems, sequential.scannedItems)
+        XCTAssertEqual(merged.skippedTotal, sequential.skippedTotal)
+        XCTAssertEqual(merged.skipped, sequential.skipped)
+        XCTAssertEqual(merged.skipped.count, 25)
+    }
+}
+
+private actor IndexRecorder {
+    private(set) var indices: [Int] = []
+    func record(_ index: Int) { indices.append(index) }
+}

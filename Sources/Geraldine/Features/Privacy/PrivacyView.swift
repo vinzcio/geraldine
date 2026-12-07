@@ -2,120 +2,32 @@ import SwiftUI
 
 struct PrivacyView: View {
     @StateObject private var vm = PrivacyViewModel()
-    @State private var showSensitiveConfirmation = false
-    @State private var cancellationMessage: String?
-    @State private var cancellationClearTask: Task<Void, Never>?
-
-    private enum VisualPhase: Hashable { case idle, scanning, review, done }
-
-    private var visualPhase: VisualPhase {
-        switch vm.phase {
-        case .idle: .idle
-        case .scanning: .scanning
-        case .results, .cleaning: .review
-        case .done: .done
-        }
-    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ModuleHeader(module: .privacy) {
-                if vm.phase == .results || vm.phase == .done {
-                    Button { rescan() } label: { Label("Rescan", systemImage: "arrow.clockwise") }
-                        .buttonStyle(.soft(Module.privacy.tint))
-                }
-            }
-
-            WorkflowPhaseHost(phase: visualPhase) {
-                switch vm.phase {
-                case .idle:
-                    PrivacyStart(action: startScan)
-                case .scanning:
-                    ScanningState(tint: Module.privacy.tint,
-                                  icon: Module.privacy.systemImage,
-                                  label: "Checking Your Browsers",
-                                  progressText: vm.scanProgressText,
-                                  onCancel: vm.cancelScan)
-                case .results, .cleaning:
-                    if vm.groups.isEmpty {
-                        ScanEmptyState(icon: "checkmark.shield.fill",
-                                       title: "No Browser Cleanup Found",
-                                       message: vm.emptyMessage,
-                                       tint: Module.privacy.tint,
-                                       diagnostics: vm.diagnostics,
-                                       actionTitle: "Scan Again",
-                                       action: rescan)
-                    } else {
-                        VStack(spacing: 0) {
-                            PrivacySelectionSummary(isSensitive: vm.selectedIncludesCookiesOrHistory)
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 8)
-                            ScanResultsView(groups: vm.groups, selection: $vm.selection,
-                                            diagnostics: vm.diagnostics,
-                                            actionTitle: "Clean Selected",
-                                            isBusy: vm.phase == .cleaning) {
-                                if vm.selectedIncludesCookiesOrHistory {
-                                    clearCancellation()
-                                    showSensitiveConfirmation = true
-                                } else {
-                                    beginClean()
-                                }
-                            }
-                            if let cancellationMessage {
-                                CancellationReturnNotice(message: cancellationMessage)
-                                    .padding(.horizontal, 16)
-                                    .padding(.bottom, 8)
-                            }
-                        }
-                        .geraldineAnimation(.standard, value: cancellationMessage)
-                    }
-                case .done:
-                    CleanDoneState(result: vm.result, again: rescan)
-                }
-            }
-        }
-        .confirmationDialog("Clean cookies and browsing history?",
-                            isPresented: $showSensitiveConfirmation) {
-            Button("Delete Cookies and History", role: .destructive) { beginClean() }
-            Button("Cancel", role: .cancel) {
-                noteCancellation("Cleanup cancelled · Browser data was not changed.")
-            }
-        } message: {
-            Text("This removes selected cookie and history databases. You may be signed out of websites and browser history may not be recoverable.")
-        }
-        .onDisappear { cancellationClearTask?.cancel() }
-    }
-
-    private func startScan() {
-        clearCancellation()
-        vm.scan()
-    }
-
-    private func rescan() {
-        clearCancellation()
-        vm.reset()
-        vm.scan()
-    }
-
-    private func beginClean() {
-        clearCancellation()
-        vm.clean()
-    }
-
-    private func clearCancellation() {
-        cancellationClearTask?.cancel()
-        cancellationClearTask = nil
-        cancellationMessage = nil
-    }
-
-    private func noteCancellation(_ message: String) {
-        cancellationClearTask?.cancel()
-        cancellationMessage = message
-        cancellationClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled, cancellationMessage == message else { return }
-            cancellationMessage = nil
-            cancellationClearTask = nil
+        ScanCleanupFlow(
+            model: vm,
+            module: .privacy,
+            scanningLabel: "Checking Your Browsers",
+            scanningIcon: Module.privacy.systemImage,
+            emptyIcon: "checkmark.shield.fill",
+            emptyTitle: "No Browser Cleanup Found",
+            emptyMessage: vm.emptyMessage,
+            actionTitle: "Clean Selected",
+            confirmation: ScanCleanupConfirmation(
+                title: "Clean cookies and browsing history?",
+                confirmTitle: "Delete Cookies and History",
+                message: "This removes selected cookie and history databases. You may be signed out of websites and browser history may not be recoverable.",
+                cancelledNotice: "Cleanup cancelled · Browser data was not changed.",
+                isRequired: { [vm] in vm.selectedIncludesCookiesOrHistory }
+            ),
+            startScan: vm.scan,
+            accessoryOnTop: true
+        ) {
+            PrivacyStart(action: vm.scan)
+        } reviewAccessory: {
+            PrivacySelectionSummary(isSensitive: vm.selectedIncludesCookiesOrHistory)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
         }
     }
 }

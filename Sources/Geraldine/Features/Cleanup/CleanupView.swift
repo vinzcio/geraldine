@@ -2,129 +2,38 @@ import SwiftUI
 
 struct CleanupView: View {
     @StateObject private var vm = CleanupViewModel()
-    @State private var showPermanentDeleteConfirmation = false
-    @State private var cancellationMessage: String?
-    @State private var cancellationClearTask: Task<Void, Never>?
-
-    private enum VisualPhase: Hashable { case idle, scanning, review, done }
-
-    private var visualPhase: VisualPhase {
-        switch vm.phase {
-        case .idle: .idle
-        case .scanning: .scanning
-        case .results, .cleaning: .review
-        case .done: .done
-        }
-    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ModuleHeader(module: .cleanup) {
-                if vm.phase == .results || vm.phase == .done {
-                    Button { rescan() } label: {
-                        Label("Rescan", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.soft(Module.cleanup.tint))
-                }
+        ScanCleanupFlow(
+            model: vm,
+            module: .cleanup,
+            scanningLabel: "Looking For Junk",
+            emptyIcon: "checkmark.seal.fill",
+            emptyTitle: "No Cleanup Items Found",
+            emptyMessage: vm.emptyMessage,
+            actionTitle: vm.selectedIncludesTrash ? "Clean Selected" : "Move to Trash",
+            confirmation: ScanCleanupConfirmation(
+                title: "Remove selected Trash items permanently?",
+                confirmTitle: "Permanently Delete Trash Items",
+                message: "Items already in the Trash cannot be restored after this. Other selected items will only be moved to the Trash.",
+                cancelledNotice: "Cleanup cancelled · Selected files were not changed.",
+                isRequired: { [vm] in vm.selectedIncludesTrash }
+            ),
+            startScan: vm.scan
+        ) {
+            ScanStart(module: .cleanup,
+                      message: "Geraldine will look through your caches, logs, Trash, and old installers — then let you review everything before it moves a single file.",
+                      action: vm.scan)
+        } reviewAccessory: {
+            if vm.selectedIncludesTrash {
+                Text("Selected Trash items will be permanently deleted. Other selected files move to the Trash.")
+                    .font(.caption).foregroundStyle(Theme.bad)
+                    .padding(.horizontal, 16).padding(.bottom, 8)
+            } else {
+                Text("Files outside the Trash are moved to the Trash first, so you can restore them from Finder.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16).padding(.bottom, 8)
             }
-
-            WorkflowPhaseHost(phase: visualPhase) {
-                switch vm.phase {
-                case .idle:
-                    ScanStart(module: .cleanup,
-                              message: "Geraldine will look through your caches, logs, Trash, and old installers — then let you review everything before it moves a single file.",
-                              action: startScan)
-                case .scanning:
-                    ScanningState(tint: Module.cleanup.tint,
-                                  label: "Looking For Junk",
-                                  progressText: vm.scanProgressText,
-                                  onCancel: vm.cancelScan)
-                case .results, .cleaning:
-                    if vm.groups.isEmpty {
-                        ScanEmptyState(icon: "checkmark.seal.fill",
-                                       title: "No Cleanup Items Found",
-                                       message: vm.emptyMessage,
-                                       tint: Module.cleanup.tint,
-                                       diagnostics: vm.diagnostics,
-                                       actionTitle: "Scan Again",
-                                       action: rescan)
-                    } else {
-                        VStack(spacing: 0) {
-                            ScanResultsView(groups: vm.groups, selection: $vm.selection,
-                                            diagnostics: vm.diagnostics,
-                                            actionTitle: vm.selectedIncludesTrash ? "Clean Selected" : "Move to Trash",
-                                            isBusy: vm.phase == .cleaning) {
-                                if vm.selectedIncludesTrash {
-                                    clearCancellation()
-                                    showPermanentDeleteConfirmation = true
-                                } else {
-                                    beginClean()
-                                }
-                            }
-                            if let cancellationMessage {
-                                CancellationReturnNotice(message: cancellationMessage)
-                                    .padding(.horizontal, 16)
-                                    .padding(.bottom, 8)
-                            }
-                            if vm.selectedIncludesTrash {
-                                Text("Selected Trash items will be permanently deleted. Other selected files move to the Trash.")
-                                    .font(.caption).foregroundStyle(Theme.bad)
-                                    .padding(.horizontal, 16).padding(.bottom, 8)
-                            } else {
-                                Text("Files outside the Trash are moved to the Trash first, so you can restore them from Finder.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 16).padding(.bottom, 8)
-                            }
-                        }
-                        .geraldineAnimation(.standard, value: cancellationMessage)
-                    }
-                case .done:
-                    CleanDoneState(result: vm.lastResult, again: rescan)
-                }
-            }
-        }
-        .confirmationDialog("Remove selected Trash items permanently?",
-                            isPresented: $showPermanentDeleteConfirmation) {
-            Button("Permanently Delete Trash Items", role: .destructive) { beginClean() }
-            Button("Cancel", role: .cancel) {
-                noteCancellation("Cleanup cancelled · Selected files were not changed.")
-            }
-        } message: {
-            Text("Items already in the Trash cannot be restored after this. Other selected items will only be moved to the Trash.")
-        }
-        .onDisappear { cancellationClearTask?.cancel() }
-    }
-
-    private func startScan() {
-        clearCancellation()
-        vm.scan()
-    }
-
-    private func rescan() {
-        clearCancellation()
-        vm.reset()
-        vm.scan()
-    }
-
-    private func beginClean() {
-        clearCancellation()
-        vm.clean()
-    }
-
-    private func clearCancellation() {
-        cancellationClearTask?.cancel()
-        cancellationClearTask = nil
-        cancellationMessage = nil
-    }
-
-    private func noteCancellation(_ message: String) {
-        cancellationClearTask?.cancel()
-        cancellationMessage = message
-        cancellationClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled, cancellationMessage == message else { return }
-            cancellationMessage = nil
-            cancellationClearTask = nil
         }
     }
 }

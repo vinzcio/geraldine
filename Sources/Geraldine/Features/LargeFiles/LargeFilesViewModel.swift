@@ -2,25 +2,11 @@ import SwiftUI
 import AppKit
 
 @MainActor
-final class LargeFilesViewModel: ObservableObject {
-    enum Phase: Hashable { case idle, scanning, results, cleaning, done }
-
-    @Published var phase: Phase = .idle
+final class LargeFilesViewModel: ScanCleanupModel {
     @Published var root: URL = FileManager.default.homeDirectoryForCurrentUser
     @Published var minSizeMB: Double = 100
-    @Published var groups: [ScanGroup] = []
-    @Published var selection: Set<String> = []
-    @Published var result: TrashService.Result?
-    @Published var scannedCount = 0
-    @Published var diagnostics: ScanDiagnostics = .empty
 
-    private var scanTask: Task<ScanReport, Never>?
-    private var scanID = UUID()
-
-    var scanProgressText: String {
-        "Reading \(root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent) for files over \(thresholdLabel). Packages and hidden files stay out of scope."
-    }
-
+    var scannedCount: Int { diagnostics.scannedItems }
     var thresholdLabel: String {
         minSizeMB >= 1_000 ? "\(Int(minSizeMB / 1_000)) GB" : "\(Int(minSizeMB)) MB"
     }
@@ -40,60 +26,19 @@ final class LargeFilesViewModel: ObservableObject {
     }
 
     func scan() {
-        scanTask?.cancel()
-        let id = UUID()
-        scanID = id
-        phase = .scanning
-        diagnostics = .empty
-        result = nil
-        scannedCount = 0
         let root = self.root
         let minBytes = UInt64(minSizeMB * 1_000_000)
-        let worker = Task.detached(priority: .userInitiated) { Self.scan(root: root, minBytes: minBytes) }
-        scanTask = worker
-        Task {
-            let report = await worker.value
-            guard self.scanID == id else { return }
-            self.scanTask = nil
-            self.groups = report.groups
-            self.selection = []                 // never pre-select user files
-            self.scannedCount = report.diagnostics.scannedItems
-            self.diagnostics = report.diagnostics
-            self.phase = .results
+        let progress = "Reading \(root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent) for files over \(thresholdLabel). Packages and hidden files stay out of scope."
+        // Never pre-select user files.
+        startScan(progress: progress, preselectSafeItems: false) { _ in
+            Self.scan(root: root, minBytes: minBytes)
         }
-    }
-
-    func cancelScan() {
-        scanID = UUID()
-        scanTask?.cancel()
-        scanTask = nil
-        groups = []
-        selection = []
-        scannedCount = 0
-        diagnostics = .cancelledScan()
-        phase = .results
-    }
-
-    func clean() {
-        let items = groups.items(in: selection)
-        guard !items.isEmpty else { return }
-        phase = .cleaning
-        Task {
-            self.result = await Task.detached { TrashService.clean(items) }.value
-            self.phase = .done
-        }
-    }
-
-    func reset() {
-        scanID = UUID()
-        scanTask?.cancel()
-        scanTask = nil
-        groups = []; selection = []; result = nil; diagnostics = .empty; scannedCount = 0; phase = .idle
     }
 
     nonisolated static func scan(root: URL, minBytes: UInt64) -> ScanReport {
         let fm = FileManager.default
-        let cutoff = Date().addingTimeInterval(-365 * 24 * 3600)
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-365 * 24 * 3600)
         // One formatter for the whole scan — building one per old file is needless work.
         let relativeFormatter = RelativeDateTimeFormatter()
         relativeFormatter.unitsStyle = .full
@@ -116,15 +61,16 @@ final class LargeFilesViewModel: ObservableObject {
         while let url = en.nextObject() as? URL {
             if Task.isCancelled { break }
             diagnostics.noteScanned()
-            let v = try? url.resourceValues(forKeys: Set(keys))
-            guard v?.isRegularFile == true else { continue }
-            let size = DiskScan.fileSize(url)
-            let modified = v?.contentModificationDate ?? Date()
+            guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+            // The enumerator already prefetched the size keys; reuse them rather
+            // than issuing a second resource lookup per file (DiskScan.fileSize order).
+            let size = UInt64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? v.fileSize ?? 0)
+            let modified = v.contentModificationDate ?? Date()
             let detail = url.deletingLastPathComponent().path
             if size >= minBytes {
                 large.append(ScanItem(url: url, detail: detail, size: size))
             } else if modified < cutoff && size > 5_000_000 {
-                let changed = relativeFormatter.localizedString(for: modified, relativeTo: Date())
+                let changed = relativeFormatter.localizedString(for: modified, relativeTo: now)
                 old.append(ScanItem(url: url,
                                     detail: "Last changed \(changed) · \(detail)",
                                     size: size))
@@ -145,5 +91,4 @@ final class LargeFilesViewModel: ObservableObject {
         diagnostics.finish(cancelled: Task.isCancelled)
         return ScanReport(groups: groups, diagnostics: diagnostics)
     }
-
 }
