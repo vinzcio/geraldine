@@ -182,34 +182,25 @@ struct DashboardView: View {
     /// below turns red (`MetricPresentationPolicy.usageState == .bad`), so a red
     /// ring can never sit under a green "all clear" banner.
     private var healthJudgement: HealthJudgement {
-        if MetricPresentationPolicy.usageState(monitor.diskFraction) == .bad {
+        let signals: [(fraction: Double, title: String, detail: String, module: Module)] = [
+            (monitor.diskFraction, "Storage needs some breathing room",
+             "Your disk is over 85% full. Review Cleanup or Large & Old Files before macOS starts feeling cramped.",
+             .cleanup),
+            (monitor.memoryFraction, "Memory use is elevated",
+             "Active memory use is high. Free inactive memory now or inspect the apps doing the most work.",
+             .activity),
+            (monitor.cpuUsage, "Your Mac is working hard",
+             "CPU use is elevated right now. Activity can show which processes are responsible.",
+             .activity)
+        ]
+        if let flagged = signals.first(where: { MetricPresentationPolicy.usageState($0.fraction) == .bad }) {
             return HealthJudgement(
-                title: "Storage needs some breathing room",
-                detail: "Your disk is over 85% full. Review Cleanup or Large & Old Files before macOS starts feeling cramped.",
-                tint: MetricPresentationPolicy.usageSemanticColor(monitor.diskFraction),
-                module: .cleanup,
-                gaugeFraction: monitor.diskFraction,
-                gaugeTint: MetricPresentationPolicy.usageReadoutColor(monitor.diskFraction)
-            )
-        }
-        if MetricPresentationPolicy.usageState(monitor.memoryFraction) == .bad {
-            return HealthJudgement(
-                title: "Memory use is elevated",
-                detail: "Active memory use is high. Free inactive memory now or inspect the apps doing the most work.",
-                tint: MetricPresentationPolicy.usageSemanticColor(monitor.memoryFraction),
-                module: .activity,
-                gaugeFraction: monitor.memoryFraction,
-                gaugeTint: MetricPresentationPolicy.usageReadoutColor(monitor.memoryFraction)
-            )
-        }
-        if MetricPresentationPolicy.usageState(monitor.cpuUsage) == .bad {
-            return HealthJudgement(
-                title: "Your Mac is working hard",
-                detail: "CPU use is elevated right now. Activity can show which processes are responsible.",
-                tint: MetricPresentationPolicy.usageSemanticColor(monitor.cpuUsage),
-                module: .activity,
-                gaugeFraction: monitor.cpuUsage,
-                gaugeTint: MetricPresentationPolicy.usageReadoutColor(monitor.cpuUsage)
+                title: flagged.title,
+                detail: flagged.detail,
+                tint: MetricPresentationPolicy.usageSemanticColor(flagged.fraction),
+                module: flagged.module,
+                gaugeFraction: flagged.fraction,
+                gaugeTint: MetricPresentationPolicy.usageReadoutColor(flagged.fraction)
             )
         }
         return HealthJudgement(

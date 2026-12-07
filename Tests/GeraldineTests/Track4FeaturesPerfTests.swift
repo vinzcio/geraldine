@@ -65,6 +65,31 @@ final class Track4FeaturesPerfTests: XCTestCase {
         vm.query = ""
         XCTAssertEqual(vm.visibleGroups.count, 2)
     }
+
+    func testSmartCareEvaluationKeepsEveryFlaggedAndClearFinding() {
+        let flagged = SmartCareViewModel.evaluate(diskFraction: 0.99, memFraction: 0.99, diskTotal: 100,
+                                                  diskFree: 1, extras: SmartCareScanExtras(junk: 3_000_000_000,
+                                                                                           startupItems: 9))
+        XCTAssertEqual(flagged.score, 100 - 18 - 8 - 8 - 8)
+        XCTAssertEqual(flagged.findings.map(\.title).first, "Low On Disk Space")
+        XCTAssertEqual(Set(flagged.findings.compactMap(\.actionTitle)),
+                       ["Review Storage", "Review Cleanup", "Open Activity", "Review Startup"])
+        XCTAssertEqual(flagged.findings.map(\.module), [.storage, .cleanup, .activity, .loginItems])
+        XCTAssertEqual(flagged.findings.map(\.actionIcon), ["chart.pie.fill", "sparkles", "waveform.path.ecg", "power"])
+        XCTAssertEqual(flagged.findings.map(\.confidence), [.high, .medium, .high, .medium])
+
+        let clear = SmartCareViewModel.evaluate(diskFraction: 0.2, memFraction: 0.2, diskTotal: 100,
+                                                diskFree: 80, extras: SmartCareScanExtras(junk: 0, startupItems: 2))
+        XCTAssertEqual(clear.score, 100)
+        XCTAssertEqual(clear.findings.map(\.title),
+                       ["Plenty Of Disk Space", "Little Junk To Clean", "Memory Looks Healthy", "Startup Is Lean"])
+        XCTAssertTrue(clear.findings.allSatisfy { $0.module == nil && $0.actionTitle == nil && $0.severity == .good })
+
+        let unknownDisk = SmartCareViewModel.evaluate(diskFraction: 0, memFraction: 0.2, diskTotal: 0, diskFree: 0,
+                                                      extras: SmartCareScanExtras(junk: 0, startupItems: 0))
+        XCTAssertEqual(unknownDisk.findings.first?.title, "Disk Capacity Was Not Available")
+        XCTAssertEqual(unknownDisk.findings.first?.confidence, .limited)
+    }
 }
 
 private actor IndexRecorder {

@@ -166,6 +166,20 @@ final class SmartCareViewModel: ObservableObject {
     ) -> (score: Int, findings: [Finding]) {
         var results: [Finding] = []
 
+        /// One check reads as a review route when flagged and a quiet all-clear
+        /// otherwise; both share the check's scope, confidence, and icon.
+        func check(_ flagged: Bool, scope: String, confidence: Finding.Confidence, icon: String,
+                   flaggedAs flaggedFinding: (title: String, detail: String, severity: Finding.Severity,
+                                              module: Module, action: String),
+                   clear: (title: String, detail: String)) {
+            results.append(flagged
+                ? Finding(title: flaggedFinding.title, detail: flaggedFinding.detail, scope: scope,
+                          confidence: confidence, severity: flaggedFinding.severity,
+                          module: flaggedFinding.module, actionTitle: flaggedFinding.action, actionIcon: icon)
+                : Finding(title: clear.title, detail: clear.detail, scope: scope,
+                          confidence: confidence, severity: .good, module: nil, actionTitle: nil, actionIcon: icon))
+        }
+
         if diskTotal <= 0 {
             results.append(Finding(
                 title: "Disk Capacity Was Not Available",
@@ -177,101 +191,38 @@ final class SmartCareViewModel: ObservableObject {
                 actionTitle: "Open Storage",
                 actionIcon: "chart.pie.fill"
             ))
-        } else if diskFraction > MetricAttentionPolicy.storageUsage {
-            results.append(Finding(
-                title: "Low On Disk Space",
-                detail: "Only \(Fmt.size(diskFree)) free. Review storage first, then clean selected items.",
-                scope: "Live free space on the startup volume.",
-                confidence: .high,
-                severity: .bad,
-                module: .storage,
-                actionTitle: "Review Storage",
-                actionIcon: "chart.pie.fill"
-            ))
         } else {
-            results.append(Finding(
-                title: "Plenty Of Disk Space",
-                detail: "\(Fmt.size(diskFree)) free on the startup volume.",
-                scope: "Live free space on the startup volume.",
-                confidence: .high,
-                severity: .good,
-                module: nil,
-                actionTitle: nil,
-                actionIcon: "chart.pie.fill"
-            ))
+            check(diskFraction > MetricAttentionPolicy.storageUsage,
+                  scope: "Live free space on the startup volume.", confidence: .high, icon: "chart.pie.fill",
+                  flaggedAs: ("Low On Disk Space",
+                              "Only \(Fmt.size(diskFree)) free. Review storage first, then clean selected items.",
+                              .bad, .storage, "Review Storage"),
+                  clear: ("Plenty Of Disk Space", "\(Fmt.size(diskFree)) free on the startup volume."))
         }
 
-        if extras.junk > 2_000_000_000 {
-            results.append(Finding(
-                title: "\(Fmt.size(extras.junk)) Of Reviewable Junk",
-                detail: "Caches, logs, and Trash can be reviewed before Geraldine moves or deletes anything.",
-                scope: "~/Library/Caches, ~/Library/Logs, and ~/.Trash.",
-                confidence: .medium,
-                severity: .warn,
-                module: .cleanup,
-                actionTitle: "Review Cleanup",
-                actionIcon: "sparkles"
-            ))
-        } else {
-            results.append(Finding(
-                title: "Little Junk To Clean",
-                detail: "Only \(Fmt.size(extras.junk)) found in the standard cleanup locations.",
-                scope: "~/Library/Caches, ~/Library/Logs, and ~/.Trash.",
-                confidence: .medium,
-                severity: .good,
-                module: nil,
-                actionTitle: nil,
-                actionIcon: "sparkles"
-            ))
-        }
+        check(extras.junk > 2_000_000_000,
+              scope: "~/Library/Caches, ~/Library/Logs, and ~/.Trash.", confidence: .medium, icon: "sparkles",
+              flaggedAs: ("\(Fmt.size(extras.junk)) Of Reviewable Junk",
+                          "Caches, logs, and Trash can be reviewed before Geraldine moves or deletes anything.",
+                          .warn, .cleanup, "Review Cleanup"),
+              clear: ("Little Junk To Clean",
+                      "Only \(Fmt.size(extras.junk)) found in the standard cleanup locations."))
 
-        if memFraction > MetricAttentionPolicy.memoryUsage {
-            results.append(Finding(
-                title: "Memory Is Running High",
-                detail: "\(Fmt.percent(memFraction)) is in use. Check heavy apps before freeing inactive memory.",
-                scope: "Live memory use from Geraldine's system monitor.",
-                confidence: .high,
-                severity: .warn,
-                module: .activity,
-                actionTitle: "Open Activity",
-                actionIcon: "waveform.path.ecg"
-            ))
-        } else {
-            results.append(Finding(
-                title: "Memory Looks Healthy",
-                detail: "\(Fmt.percent(memFraction)) is in use.",
-                scope: "Live memory use from Geraldine's system monitor.",
-                confidence: .high,
-                severity: .good,
-                module: nil,
-                actionTitle: nil,
-                actionIcon: "waveform.path.ecg"
-            ))
-        }
+        check(memFraction > MetricAttentionPolicy.memoryUsage,
+              scope: "Live memory use from Geraldine's system monitor.", confidence: .high,
+              icon: "waveform.path.ecg",
+              flaggedAs: ("Memory Is Running High",
+                          "\(Fmt.percent(memFraction)) is in use. Check heavy apps before freeing inactive memory.",
+                          .warn, .activity, "Open Activity"),
+              clear: ("Memory Looks Healthy", "\(Fmt.percent(memFraction)) is in use."))
 
-        if extras.startupItems > 8 {
-            results.append(Finding(
-                title: "\(extras.startupItems) User Launch Agents",
-                detail: "A larger login footprint can slow startup. Open Login Items for the reviewable controls.",
-                scope: "~/Library/LaunchAgents plist count; system launch daemons are not changed here.",
-                confidence: .medium,
-                severity: .warn,
-                module: .loginItems,
-                actionTitle: "Review Startup",
-                actionIcon: "power"
-            ))
-        } else {
-            results.append(Finding(
-                title: "Startup Is Lean",
-                detail: "\(extras.startupItems) user launch agents found.",
-                scope: "~/Library/LaunchAgents plist count; system launch daemons are not changed here.",
-                confidence: .medium,
-                severity: .good,
-                module: nil,
-                actionTitle: nil,
-                actionIcon: "power"
-            ))
-        }
+        check(extras.startupItems > 8,
+              scope: "~/Library/LaunchAgents plist count; system launch daemons are not changed here.",
+              confidence: .medium, icon: "power",
+              flaggedAs: ("\(extras.startupItems) User Launch Agents",
+                          "A larger login footprint can slow startup. Open Login Items for the reviewable controls.",
+                          .warn, .loginItems, "Review Startup"),
+              clear: ("Startup Is Lean", "\(extras.startupItems) user launch agents found."))
 
         let penalty = results.reduce(0) { $0 + $1.severity.penalty }
         let ordered = results.sorted { $0.severity.penalty > $1.severity.penalty }
