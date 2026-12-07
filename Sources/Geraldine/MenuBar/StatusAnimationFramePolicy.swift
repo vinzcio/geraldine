@@ -302,26 +302,26 @@ final class StatusImageRenderer {
         }
     }
 
+    /// Composites the two finished images straight through CoreGraphics; the old one
+    /// stays centered at its own size when the item width changes.
     func crossfadeFrame(from oldImage: NSImage, to newImage: NSImage, progress: CGFloat) -> NSImage {
         let size = newImage.size
-        return image(size: size) { _ in
-            NSGraphicsContext.current?.imageInterpolation = .high
+        return image(size: size, appKitDrawing: false) { ctx in
+            ctx.interpolationQuality = .high
             let oldRect = NSRect(x: (size.width - oldImage.size.width) / 2,
                                  y: (size.height - oldImage.size.height) / 2,
                                  width: oldImage.size.width,
                                  height: oldImage.size.height)
-            oldImage.draw(in: oldRect, from: .zero, operation: .sourceOver, fraction: 1 - progress)
-            newImage.draw(in: NSRect(origin: .zero, size: size),
-                          from: .zero, operation: .sourceOver, fraction: progress)
+            Self.draw(oldImage, in: oldRect, alpha: 1 - progress, ctx: ctx)
+            Self.draw(newImage, in: NSRect(origin: .zero, size: size), alpha: progress, ctx: ctx)
         }
     }
 
     /// A soft band of nine alpha slices sweeps left to right across the number.
     func shimmerFrame(base: NSImage, highlight: CGImage, geometry: StatusGeometry, progress: CGFloat) -> NSImage {
-        image(size: geometry.size) { ctx in
-            NSGraphicsContext.current?.imageInterpolation = .none
+        image(size: geometry.size, appKitDrawing: false) { ctx in
             ctx.interpolationQuality = .none
-            base.draw(at: .zero, from: .zero, operation: .sourceOver, fraction: 1)
+            Self.draw(base, in: NSRect(origin: .zero, size: base.size), alpha: 1, ctx: ctx)
             let bandWidth = max(6, min(12, geometry.numberWidth * 0.55))
             let travel = geometry.numberWidth + bandWidth * 2
             let bandStart = geometry.numberOriginX - bandWidth + travel * progress
@@ -341,7 +341,26 @@ final class StatusImageRenderer {
 
     // MARK: Bitmaps
 
-    private func bitmap(size: NSSize, _ draw: (CGContext) -> Void) -> CGImage? {
+    /// Renderer images are CGImage-backed, so this is a plain blit; anything else
+    /// falls back to AppKit drawing into the same context.
+    private static func draw(_ image: NSImage, in rect: NSRect, alpha: CGFloat, ctx: CGContext) {
+        guard alpha > 0 else { return }
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            ctx.saveGState()
+            ctx.setAlpha(alpha)
+            ctx.draw(cgImage, in: rect)
+            ctx.restoreGState()
+        } else {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// `appKitDrawing` installs the context as AppKit's current one, which text and
+    /// symbol drawing need; pure CoreGraphics composites skip that setup.
+    private func bitmap(size: NSSize, appKitDrawing: Bool = true, _ draw: (CGContext) -> Void) -> CGImage? {
         let width = max(1, Int((size.width * scale).rounded(.up)))
         let height = max(1, Int((size.height * scale).rounded(.up)))
         guard let ctx = CGContext(data: nil, width: width, height: height,
@@ -349,16 +368,21 @@ final class StatusImageRenderer {
                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                                     | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
         ctx.scaleBy(x: scale, y: scale)
-        // AppKit text and symbol drawing target the current graphics context.
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        draw(ctx)
-        NSGraphicsContext.restoreGraphicsState()
+        if appKitDrawing {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            draw(ctx)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            draw(ctx)
+        }
         return ctx.makeImage()
     }
 
-    private func image(size: NSSize, _ draw: (CGContext) -> Void) -> NSImage {
-        guard let cgImage = bitmap(size: size, draw) else { return NSImage(size: size) }
+    private func image(size: NSSize, appKitDrawing: Bool = true, _ draw: (CGContext) -> Void) -> NSImage {
+        guard let cgImage = bitmap(size: size, appKitDrawing: appKitDrawing, draw) else {
+            return NSImage(size: size)
+        }
         return NSImage(cgImage: cgImage, size: size)
     }
 
