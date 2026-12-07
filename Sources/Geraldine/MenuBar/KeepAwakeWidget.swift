@@ -22,7 +22,7 @@ struct KeepAwakeWidget: View {
         Group {
             switch size {
             case .small:  stateSwitcher(idle: { smallIdle }, active: { smallActive })
-            case .medium: stateSwitcher(idle: { mediumIdle }, active: { expandedActive(compact: true) })
+            case .medium: stateSwitcher(idle: { mediumIdle }, active: { mediumActive })
             case .large:  KeepAwakeWatchPanel()
             }
         }
@@ -78,7 +78,7 @@ struct KeepAwakeWidget: View {
             } else {
                 durationColumn(showLabel: false)
             }
-            idleActivityRow(showChips: false)
+            idleActivityRow
         }
     }
 
@@ -91,7 +91,7 @@ struct KeepAwakeWidget: View {
             Spacer(minLength: 0)
             // Idle activity stays reachable while active because toggling it affects
             // the running session; the eye above is the stop control.
-            idleActivityRow(showChips: false)
+            idleActivityRow
         }
     }
 
@@ -109,23 +109,23 @@ struct KeepAwakeWidget: View {
                 HStack(alignment: .top, spacing: 10) {
                     durationColumn(showLabel: true)
                         .frame(width: 96)
-                    idleActivitySection(.compact)
+                    idleActivitySection
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
 
-    /// The active session layout the medium and large tiles share: countdown hero,
-    /// a remaining-time bar that drains like the halo, then idle activity + extend
-    /// chips. The halo eye is the stop control — no separate Stop button.
-    private func expandedActive(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+    /// The active medium layout: countdown hero, a remaining-time bar that drains like
+    /// the halo, then idle activity + extend chips. The halo eye is the stop control —
+    /// no separate Stop button.
+    private var mediumActive: some View {
+        VStack(alignment: .leading, spacing: 8) {
             activeCountdownHero
-            if hasEnd { StatBar(fraction: 1 - progress, tint: Theme.Chart.red, height: compact ? 4 : 5) }
+            if hasEnd { StatBar(fraction: 1 - progress, tint: Theme.Chart.red, height: 4) }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
-                idleActivityRow(showChips: !compact)
+                idleActivityRow
                 if hasEnd {
                     extendChip("+30m", 30 * 60)
                     extendChip("+1h", 60 * 60)
@@ -193,28 +193,6 @@ struct KeepAwakeWidget: View {
         .accessibilityHint("Stops keeping your Mac awake.")
     }
 
-    private func header(eyeSize: CGFloat, title: String, subtitle: String?,
-                        tint: Color = .primary, eyeIsSource: Bool) -> some View {
-        let large = eyeSize > 30
-        return HStack(spacing: large ? 12 : 8) {
-            eye(eyeSize, isSource: eyeIsSource)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(large ? .rounded(17, .semibold) : .caption.weight(.semibold))
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
     /// Compact tiles keep the eye's 40pt accessibility target in chrome rather than letting
     /// that invisible target inflate the fixed row's content height. The optional hint (shown
     /// where the old Start button sat) tells first-timers the eye is the control.
@@ -237,7 +215,7 @@ struct KeepAwakeWidget: View {
         }
         .frame(height: Theme.Layout.compactHitArea, alignment: .leading)
         .overlay(alignment: .leading) {
-            eye(24, isSource: true)
+            eye
                 .offset(y: -4)
         }
     }
@@ -282,34 +260,18 @@ struct KeepAwakeWidget: View {
         )
     }
 
-    /// One row that finally *names* idle activity and, in the wider tiles, its "Active after"
-    /// delay — so it never reads as a second duration. Small/active tiles show just the labeled
-    /// switch; medium tiles add the delay chips.
-    @ViewBuilder private func idleActivityRow(showChips: Bool) -> some View {
+    /// One row that *names* idle activity as a labeled switch, so it never reads as a
+    /// second duration.
+    private var idleActivityRow: some View {
         HStack(spacing: 6) {
-            Image(systemName: idleActivityIcon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(idleActivityTint)
-                .frame(width: 14)
-            if showChips {
-                Text("Active after")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                idleActivityOptions(compact: true)
-                    .opacity(keepAwake.simulateIdleActivity ? 1 : 0.45)
-            } else {
-                Text("Stay active")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
+            idleActivityGlyph
+            Text("Stay active")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             if keepAwake.idleActivityNeedsAccessibility {
-                Button("Grant") { keepAwake.refreshIdleActivityAccess(prompt: true) }
-                    .font(.caption2.weight(.semibold))
-                    .buttonStyle(.quiet(Theme.warn, compact: true))
-                    .help("Grant Accessibility access so Geraldine can simulate activity")
+                grantAccessButton(help: "Grant Accessibility access so Geraldine can simulate activity")
             }
             Spacer(minLength: 4)
             idleActivitySwitch
@@ -320,20 +282,13 @@ struct KeepAwakeWidget: View {
         .accessibilityValue(keepAwake.idleActivityStatusLine)
     }
 
-    /// How much the grouped idle-activity section shows. `pill` is a single labeled switch
-    /// (small tile); `compact` adds the "Active after" delay row (medium); `full` adds the
-    /// explanatory line and fills its column (large). All three share one container so the
-    /// idle controls always read as a single, tidy module.
-    private enum IdleActivityStyle { case pill, compact, full }
-
-    @ViewBuilder private func idleActivitySection(_ style: IdleActivityStyle) -> some View {
+    /// The medium tile's grouped idle-activity module: the labeled switch, then the
+    /// "Active after" delay chips, in one container.
+    @ViewBuilder private var idleActivitySection: some View {
         let enabled = keepAwake.simulateIdleActivity
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: idleActivityIcon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(idleActivityTint)
-                    .frame(width: 14)
+                idleActivityGlyph
                 Text("Stay Active")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -341,48 +296,29 @@ struct KeepAwakeWidget: View {
                     .minimumScaleFactor(0.7)
                 Spacer(minLength: 4)
                 if keepAwake.idleActivityNeedsAccessibility {
-                    Button("Grant") { keepAwake.refreshIdleActivityAccess(prompt: true) }
-                        .font(.caption2.weight(.semibold))
-                        .buttonStyle(.quiet(Theme.warn, compact: true))
-                        .help("Grant Accessibility access")
+                    grantAccessButton(help: "Grant Accessibility access")
                 }
                 idleActivitySwitch
             }
             .frame(height: Theme.Layout.compactHitArea)
 
-            if style == .full {
-                Text("Nudges input after you go idle, so chat and status apps keep seeing you as active.")
-                    .font(.caption2)
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                // The narrow medium column can't spare room for the "Active after"
+                // words, so the timer glyph alone leads the delay chips.
+                Image(systemName: "timer")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 14)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if style != .pill {
+                idleActivityOptions
                 Spacer(minLength: 0)
-                HStack(spacing: 8) {
-                    // The narrow medium column can't spare room for the "Active after"
-                    // words, so there the timer glyph alone leads the delay chips; the
-                    // roomy large card keeps the full label.
-                    if style == .full {
-                        fieldLabel("Active after", systemImage: "timer")
-                    } else {
-                        Image(systemName: "timer")
-                            .font(.system(size: 10, weight: .semibold))
-                            .frame(width: 14)
-                            .foregroundStyle(.secondary)
-                    }
-                    idleActivityOptions(compact: style == .compact)
-                    Spacer(minLength: 0)
-                }
-                .frame(height: Theme.Layout.compactHitArea)
-                .opacity(enabled ? 1 : 0.45)
             }
+            .frame(height: Theme.Layout.compactHitArea)
+            .opacity(enabled ? 1 : 0.45)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .frame(maxWidth: .infinity,
-               maxHeight: style == .pill ? nil : .infinity,
-               alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.primary.opacity(0.045),
                     in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
@@ -390,6 +326,20 @@ struct KeepAwakeWidget: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Idle Activity")
         .accessibilityValue(keepAwake.idleActivityStatusLine)
+    }
+
+    private var idleActivityGlyph: some View {
+        Image(systemName: idleActivityIcon)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(idleActivityTint)
+            .frame(width: 14)
+    }
+
+    private func grantAccessButton(help: String) -> some View {
+        Button("Grant") { keepAwake.refreshIdleActivityAccess(prompt: true) }
+            .font(.caption2.weight(.semibold))
+            .buttonStyle(.quiet(Theme.warn, compact: true))
+            .help(help)
     }
 
     private var idleActivitySwitch: some View {
@@ -422,13 +372,13 @@ struct KeepAwakeWidget: View {
         .accessibilityAddTraits(keepAwake.simulateIdleActivity ? [.isSelected] : [])
     }
 
-    @ViewBuilder private func idleActivityOptions(compact: Bool) -> some View {
-        HStack(spacing: compact ? 3 : 4) {
+    private var idleActivityOptions: some View {
+        HStack(spacing: 3) {
             ForEach(KeepAwakeController.idleActivityDelayOptions, id: \.self) { minutes in
                 Button {
                     keepAwake.idleActivityDelayMinutes = minutes
                 } label: {
-                    chipLabel("\(minutes)m", compact: compact)
+                    chipLabel("\(minutes)m")
                 }
                 .buttonStyle(KeepAwakeChipStyle(tint: idleActivityTint,
                                                 isSelected: keepAwake.idleActivityDelayMinutes == minutes))
@@ -441,27 +391,18 @@ struct KeepAwakeWidget: View {
     }
 
     /// One shared chip metric so the delay and extend actions sit on the same 22pt line.
-    private func chipLabel(_ text: String? = nil, systemImage: String? = nil,
-                           compact: Bool) -> some View {
-        HStack(spacing: 0) {
-            if let text {
-                Text(text)
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-            }
-            if let systemImage {
-                Image(systemName: systemImage)
-                    .font(.caption2.weight(.semibold))
-            }
-        }
-        .fixedSize()
-        .padding(.horizontal, compact ? 5 : 6)
-        .frame(minWidth: compact ? 24 : 30, minHeight: 22)
-        .contentShape(Capsule())
+    private func chipLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .fixedSize()
+            .padding(.horizontal, 5)
+            .frame(minWidth: 24, minHeight: 22)
+            .contentShape(Capsule())
     }
 
     private func extendChip(_ label: String, _ seconds: TimeInterval) -> some View {
         Button { keepAwake.extend(by: seconds) } label: {
-            chipLabel(label, compact: true)
+            chipLabel(label)
         }
         .buttonStyle(KeepAwakeChipStyle(tint: Theme.bad, isSelected: false, outlined: true))
         .help("Add \(label) to the current session")
@@ -478,13 +419,14 @@ struct KeepAwakeWidget: View {
             .accessibilityValue(message)
     }
 
-    private func eye(_ eyeSize: CGFloat, isSource: Bool) -> some View {
+    /// The compact header's eye: the matched-geometry source the active halo follows.
+    private var eye: some View {
         Button { keepAwake.toggle() } label: {
-            KeepAwakePokeableEye(isActive: active, size: eyeSize)
+            KeepAwakePokeableEye(isActive: active, size: 24)
         }
         .buttonStyle(.keepAwakeEye)
         .matchedGeometryEffect(id: "keep-awake-eye", in: eyeNamespace,
-                               properties: .frame, anchor: .center, isSource: isSource)
+                               properties: .frame, anchor: .center, isSource: true)
         .help(active ? "Poke the eyes to let your Mac sleep." : "Poke the eyes to keep your Mac awake.")
         .accessibilityLabel("Keep Awake")
         .accessibilityValue(active ? "On" : "Off")
@@ -533,6 +475,11 @@ struct KeepAwakeWidget: View {
 struct KeepAwakeWatchPanel: View {
     @EnvironmentObject private var keepAwake: KeepAwakeController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let faceFill = LinearGradient(
+        colors: [Color(red: 0.145, green: 0.155, blue: 0.185), Color(red: 0.075, green: 0.082, blue: 0.102)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
 
     private var active: Bool { keepAwake.isActive }
     private var hasEnd: Bool { keepAwake.activeUntil != nil }
@@ -599,16 +546,7 @@ struct KeepAwakeWatchPanel: View {
         .padding(12)
         .background {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.145, green: 0.155, blue: 0.185),
-                            Color(red: 0.075, green: 0.082, blue: 0.102)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
+                .fill(Self.faceFill)
                 .overlay {
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .strokeBorder(
@@ -799,6 +737,16 @@ private struct KeepAwakeTimeField: View {
         return result
     }()
 
+    /// Built once: the field repaints all 32 markers on every countdown tick.
+    private static let brightMarkerFill = LinearGradient(
+        colors: [Color(red: 1.00, green: 0.57, blue: 0.43), Color(red: 1.00, green: 0.29, blue: 0.32)],
+        startPoint: .top, endPoint: .bottom
+    )
+    private static let dimMarkerFill = LinearGradient(
+        colors: [Color(red: 0.19, green: 0.20, blue: 0.24), Color(red: 0.08, green: 0.09, blue: 0.11)],
+        startPoint: .top, endPoint: .bottom
+    )
+
     private var remainingFraction: Double {
         guard isActive else { return 0 }
         guard let progress else { return 1 }
@@ -822,17 +770,7 @@ private struct KeepAwakeTimeField: View {
                 ForEach(Array(Self.markers.enumerated()), id: \.offset) { index, marker in
                     let bright = isBright(index)
                     Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: bright
-                                    ? [Color(red: 1.00, green: 0.57, blue: 0.43),
-                                       Color(red: 1.00, green: 0.29, blue: 0.32)]
-                                    : [Color(red: 0.19, green: 0.20, blue: 0.24),
-                                       Color(red: 0.08, green: 0.09, blue: 0.11)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
+                        .fill(bright ? Self.brightMarkerFill : Self.dimMarkerFill)
                         .overlay {
                             Capsule()
                                 .strokeBorder(
@@ -972,6 +910,15 @@ private struct HoneycombDurationSelector: View {
     let select: (KeepAwakeDuration) -> Void
     let isSessionActive: Bool
 
+    private static let selectedFill = LinearGradient(
+        colors: [Color(red: 0.25, green: 0.13, blue: 0.12), Color(red: 0.11, green: 0.08, blue: 0.09)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+    private static let idleFill = LinearGradient(
+        colors: [Color(red: 0.18, green: 0.19, blue: 0.23), Color(red: 0.075, green: 0.08, blue: 0.10)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+
     private let firstRow: [KeepAwakeDuration] = [.tenMinutes, .thirtyMinutes]
     private let secondRow: [KeepAwakeDuration] = [.oneHour, .twoHours, .fourHours]
     private let thirdRow: [KeepAwakeDuration] = [.eightHours, .twelveHours, .indefinitely]
@@ -1010,17 +957,7 @@ private struct HoneycombDurationSelector: View {
                 .frame(width: 56, height: 56)
                 .background {
                     Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: selected
-                                    ? [Color(red: 0.25, green: 0.13, blue: 0.12),
-                                       Color(red: 0.11, green: 0.08, blue: 0.09)]
-                                    : [Color(red: 0.18, green: 0.19, blue: 0.23),
-                                       Color(red: 0.075, green: 0.08, blue: 0.10)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(selected ? Self.selectedFill : Self.idleFill)
                         .overlay {
                             Circle()
                                 .strokeBorder(
