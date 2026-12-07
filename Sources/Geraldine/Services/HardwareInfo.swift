@@ -8,7 +8,6 @@ struct HardwareInfo: Sendable {
     var modelIdentifier: String?
 
     var displayName: String { modelName.isEmpty ? "Mac" : modelName }
-    var isPortable: Bool { modelName.localizedCaseInsensitiveContains("MacBook") }
 
     /// Read once per process from the IO registry and sysctl; no subprocess.
     static let current = HardwareInfo.detect()
@@ -19,8 +18,7 @@ struct HardwareInfo: Sendable {
         return HardwareInfo(modelName: name, modelIdentifier: identifier)
     }
 
-    /// Apple silicon publishes the marketing name in the device tree, for
-    /// example "MacBook Air (M2, 2022)". Intel Macs have no such node.
+    /// Apple silicon publishes the marketing name in the device tree (e.g. "MacBook Air (M2, 2022)").
     private static func registryProductName() -> String? {
         let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
         guard entry != IO_OBJECT_NULL else { return nil }
@@ -33,7 +31,7 @@ struct HardwareInfo: Sendable {
         return value as? String
     }
 
-    /// "MacBook Air (M2, 2022)" → "MacBook Air", matching System Information's Model Name.
+    /// "MacBook Air (M2, 2022)" → "MacBook Air".
     static func marketingName(_ productName: String) -> String? {
         let base = productName.split(separator: "(", maxSplits: 1).first.map(String.init) ?? productName
         let name = base.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,10 +51,8 @@ struct HardwareInfo: Sendable {
     private static func sysctlString(_ name: String) -> String? {
         var size = 0
         guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
-
         var buffer = [CChar](repeating: 0, count: size)
         guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
-
         let value = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
     }

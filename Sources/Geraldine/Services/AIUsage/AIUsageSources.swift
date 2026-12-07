@@ -6,48 +6,38 @@ protocol AIUsageTransporting: Sendable {
 
 struct URLSessionAIUsageTransport: AIUsageTransporting {
     let session: URLSession
-
-    init(session: URLSession = .shared) {
-        self.session = session
-    }
+    init(session: URLSession = .shared) { self.session = session }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http)
     }
 }
 
-// Claude owns authentication and refreshes this snapshot itself. Reading it must
-// preserve its account identity and original timestamp, never imply a fresh fetch.
+// Claude owns authentication and refreshes this snapshot itself; preserve account identity and timestamp.
 enum ClaudeUsageCache {
     static let sourceLabel = "Claude Code (cached)"
 
     static func snapshot(homeDirectory: URL) -> AIUsageSnapshot? {
-        let file = homeDirectory.appendingPathComponent(".claude.json")
-        guard let data = try? Data(contentsOf: file),
+        guard let data = try? Data(contentsOf: homeDirectory.appendingPathComponent(".claude.json")),
               let json = AIUsageJSON.object(from: data),
               let account = AIUsageJSON.dictionary(json["oauthAccount"]),
-              let accountID = AIUsageJSON.string(account["accountUuid"]),
-              !accountID.isEmpty,
+              let accountID = AIUsageJSON.string(account["accountUuid"]), !accountID.isEmpty,
               let cache = AIUsageJSON.dictionary(json["cachedUsageUtilization"]),
               AIUsageJSON.string(cache["accountUuid"]) == accountID,
-              let milliseconds = AIUsageJSON.number(cache["fetchedAtMs"]),
-              milliseconds.isFinite, milliseconds > 0,
+              let milliseconds = AIUsageJSON.number(cache["fetchedAtMs"]), milliseconds.isFinite, milliseconds > 0,
               let utilization = AIUsageJSON.dictionary(cache["utilization"]),
               let usageData = try? JSONSerialization.data(withJSONObject: utilization),
               case .success(var snapshot) = AIUsageParser.claude(
-                from: usageData, now: Date(timeIntervalSince1970: milliseconds / 1000)
+                  from: usageData, now: Date(timeIntervalSince1970: milliseconds / 1000)
               ) else { return nil }
         snapshot.sourceLabel = sourceLabel
         return snapshot
     }
 
     static func isStale(_ snapshot: AIUsageSnapshot, now: Date) -> Bool {
-        guard let fetchedAt = snapshot.fetchedAt else { return true }
-        return now.timeIntervalSince(fetchedAt) >= AIUsageMonitor.refreshInterval
+        snapshot.fetchedAt.map { now.timeIntervalSince($0) >= AIUsageMonitor.refreshInterval } ?? true
     }
 }
 
@@ -61,17 +51,9 @@ enum AIUsageFetcher {
                       codexCLI: any ProviderUsageReading = CodexCLIUsage(),
                       grokCLI: any ProviderUsageReading = GrokCLIUsage(),
                       cursorCLI: any ProviderUsageReading = CursorCLIUsage()) async -> AIUsageSnapshot {
-        await fetch(
-            AIUsageIdentity(provider),
-            transport: transport,
-            now: now,
-            homeDirectory: homeDirectory,
-            antigravityCLI: antigravityCLI,
-            claudeCLI: claudeCLI,
-            codexCLI: codexCLI,
-            grokCLI: grokCLI,
-            cursorCLI: cursorCLI
-        )
+        await fetch(AIUsageIdentity(provider), transport: transport, now: now, homeDirectory: homeDirectory,
+                    antigravityCLI: antigravityCLI, claudeCLI: claudeCLI, codexCLI: codexCLI,
+                    grokCLI: grokCLI, cursorCLI: cursorCLI)
     }
 
     static func fetch(_ identity: AIUsageIdentity,
@@ -83,8 +65,7 @@ enum AIUsageFetcher {
                       codexCLI: any ProviderUsageReading = CodexCLIUsage(),
                       grokCLI: any ProviderUsageReading = GrokCLIUsage(),
                       cursorCLI: any ProviderUsageReading = CursorCLIUsage()) async -> AIUsageSnapshot {
-        // Usage is CLI-only. Transport remains in the signature so tests can
-        // assert Geraldine never opens an HTTP usage request.
+        // Usage is CLI-only; `transport` stays in the signature so tests assert zero HTTP calls.
         _ = transport
         switch identity.provider {
         case .claude:      return await claudeCLI.snapshot(for: identity, homeDirectory: homeDirectory, now: now)
@@ -104,4 +85,3 @@ enum AIUsageFetcher {
         return await claudeCLI.snapshot(homeDirectory: homeDirectory, now: now)
     }
 }
-

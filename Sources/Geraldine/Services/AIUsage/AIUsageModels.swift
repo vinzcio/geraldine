@@ -11,24 +11,14 @@ struct AIUsageWindow: Equatable, Identifiable, Codable, Sendable {
     /// The CLI printed a reset day without a time (Cursor: "Resets Oct 6").
     var resetIsDateOnly: Bool = false
 
-    var remainingPercent: Double {
-        AIUsageMath.clampPercent(100 - usedPercent)
-    }
+    var remainingPercent: Double { AIUsageMath.clampPercent(100 - usedPercent) }
 }
 
 enum AIUsageStatus: Equatable, Codable, Sendable {
-    case disconnected
-    case needsSignIn
-    case loading
-    case ready
+    case disconnected, needsSignIn, loading, ready
     case error(String)
 
-    var isConnected: Bool {
-        switch self {
-        case .disconnected: return false
-        default: return true
-        }
-    }
+    var isConnected: Bool { self != .disconnected }
 }
 
 struct AIUsageSnapshot: Equatable, Codable, Sendable {
@@ -38,7 +28,6 @@ struct AIUsageSnapshot: Equatable, Codable, Sendable {
     var windows: [AIUsageWindow]
     var fetchedAt: Date?
     var sourceLabel: String?
-    /// The signed-in email the CLI or its profile reports, when it reports one.
     var accountEmail: String? = nil
 
     var cachedSourceDescription: String? {
@@ -46,44 +35,29 @@ struct AIUsageSnapshot: Equatable, Codable, Sendable {
         return "Claude Code cache · updated " + fetchedAt.formatted(date: .abbreviated, time: .shortened)
     }
 
-    static func disconnected(_ provider: AICodingProvider) -> AIUsageSnapshot {
-        AIUsageSnapshot(provider: provider, status: .disconnected, plan: nil,
-                        windows: [], fetchedAt: nil, sourceLabel: nil)
+    static func disconnected(_ provider: AICodingProvider) -> Self {
+        Self(provider: provider, status: .disconnected, plan: nil, windows: [], fetchedAt: nil, sourceLabel: nil)
     }
 
-    static func needsSignIn(_ provider: AICodingProvider) -> AIUsageSnapshot {
-        AIUsageSnapshot(provider: provider, status: .needsSignIn, plan: nil,
-                        windows: [], fetchedAt: nil, sourceLabel: nil)
+    static func needsSignIn(_ provider: AICodingProvider) -> Self {
+        Self(provider: provider, status: .needsSignIn, plan: nil, windows: [], fetchedAt: nil, sourceLabel: nil)
     }
 
-    static func loading(_ provider: AICodingProvider, preserving previous: AIUsageSnapshot? = nil) -> AIUsageSnapshot {
-        AIUsageSnapshot(
-            provider: provider,
-            status: .loading,
-            plan: previous?.plan,
-            windows: previous?.windows ?? [],
-            fetchedAt: previous?.fetchedAt,
-            sourceLabel: previous?.sourceLabel,
-            accountEmail: previous?.accountEmail
-        )
+    static func loading(_ provider: AICodingProvider, preserving previous: Self? = nil) -> Self {
+        preserving(provider, status: .loading, previous: previous)
     }
 
-    static func failed(_ provider: AICodingProvider, message: String,
-                       preserving previous: AIUsageSnapshot? = nil) -> AIUsageSnapshot {
-        AIUsageSnapshot(
-            provider: provider,
-            status: .error(message),
-            plan: previous?.plan,
-            windows: previous?.windows ?? [],
-            fetchedAt: previous?.fetchedAt,
-            sourceLabel: previous?.sourceLabel,
-            accountEmail: previous?.accountEmail
-        )
+    static func failed(_ provider: AICodingProvider, message: String, preserving previous: Self? = nil) -> Self {
+        preserving(provider, status: .error(message), previous: previous)
     }
 
-    /// Display actual quota windows. Claude includes weekly scopes and its
-    /// five-hour window; Codex Plus splits supplied windows. Other Codex plans
-    /// and Grok stay pooled. Weekly precedes five-hour, matching Antigravity.
+    private static func preserving(_ provider: AICodingProvider, status: AIUsageStatus, previous: Self?) -> Self {
+        Self(provider: provider, status: status, plan: previous?.plan, windows: previous?.windows ?? [],
+             fetchedAt: previous?.fetchedAt, sourceLabel: previous?.sourceLabel, accountEmail: previous?.accountEmail)
+    }
+
+    /// Display actual quota windows. Claude keeps weekly scopes and its five-hour window
+    /// without truncation; Codex Plus splits supplied windows; other Codex plans and Grok stay pooled.
     var displayWindows: [AIUsageWindow] {
         switch provider {
         case .codex:
@@ -92,34 +66,21 @@ struct AIUsageSnapshot: Equatable, Codable, Sendable {
                standard.contains(where: { $0.durationSeconds == 5 * 60 * 60 }) {
                 return standard.sorted { ($0.durationSeconds ?? 0) > ($1.durationSeconds ?? 0) }
             }
-            if let tightest = windows.min(by: { $0.remainingPercent < $1.remainingPercent }) {
-                return [tightest]
-            }
-            return Array(windows.prefix(1))
+            return windows.min { $0.remainingPercent < $1.remainingPercent }.map { [$0] } ?? Array(windows.prefix(1))
         case .grok:
-            if let pool = windows.first(where: { $0.id == "pool" }) { return [pool] }
-            return Array(windows.prefix(1))
+            return windows.first { $0.id == "pool" }.map { [$0] } ?? Array(windows.prefix(1))
         case .cursor:
-            // Dashboard and CLI both meter two included pools: Cursor models
-            // (Auto/Composer) and Other models (API). totalPercentUsed is only
-            // a rollup of those two, not a third limit.
-            let cursorModels = windows.first { $0.id == "autoPercentUsed" }
-            let otherModels = windows.first { $0.id == "apiPercentUsed" }
-            let pair = [cursorModels, otherModels].compactMap { $0 }
+            let pair = ["autoPercentUsed", "apiPercentUsed"].compactMap { id in windows.first { $0.id == id } }
             return pair.isEmpty ? Array(windows.prefix(2)) : pair
         case .claude:
             let allModels = windows.first { $0.id == "seven_day" }
-            let fable = windows.first { window in
-                window.id == "seven_day_overage_included"
-                    || window.id.lowercased().contains("fable")
-                    || window.title.lowercased().contains("fable")
+            let fable = windows.first {
+                $0.id == "seven_day_overage_included"
+                    || $0.id.lowercased().contains("fable")
+                    || $0.title.lowercased().contains("fable")
             }
-            var shown: [AIUsageWindow] = []
-            if let allModels { shown.append(allModels) }
-            if let fable { shown.append(fable) }
-            if let fiveHour = windows.first(where: { $0.id == "five_hour" }) {
-                shown.append(fiveHour)
-            }
+            let fiveHour = windows.first { $0.id == "five_hour" }
+            let shown = [allModels, fable, fiveHour].compactMap { $0 }
             return shown.isEmpty ? Array(windows.prefix(1)) : shown
         case .antigravity, .opencode, .pi, .muse:
             return windows
@@ -131,33 +92,24 @@ struct AIUsageSnapshot: Equatable, Codable, Sendable {
         let visible = displayWindows
         let source = visible.isEmpty ? windows : visible
         return source.min { lhs, rhs in
-            if lhs.remainingPercent == rhs.remainingPercent {
-                return lhs.title < rhs.title
-            }
-            return lhs.remainingPercent < rhs.remainingPercent
+            lhs.remainingPercent == rhs.remainingPercent ? lhs.title < rhs.title : lhs.remainingPercent < rhs.remainingPercent
         }
     }
 
     var remainingPercent: Double? { headline?.remainingPercent }
 
-    /// One reset when every drawn window shares it (Cursor's monthly cycle,
-    /// Grok's pool), so a tile states it once instead of once per row.
+    /// One reset when every drawn window shares it (within 60 s and same date-only flag).
     var sharedReset: AIUsageWindow? {
         let visible = displayWindows
         guard let first = visible.first, let date = first.resetsAt,
-              visible.allSatisfy({ window in
-                  guard let other = window.resetsAt else { return false }
-                  return abs(other.timeIntervalSince(date)) < 60
-                      && window.resetIsDateOnly == first.resetIsDateOnly
+              visible.allSatisfy({ w in
+                  guard let other = w.resetsAt else { return false }
+                  return abs(other.timeIntervalSince(date)) < 60 && w.resetIsDateOnly == first.resetIsDateOnly
               }) else { return nil }
         return first
     }
 
-    /// Ready tiles, and tiles that already have bars from a previous fetch,
-    /// can keep showing numbers while a shared refresh runs.
-    var hasDisplayableUsage: Bool {
-        status == .ready || !windows.isEmpty
-    }
+    var hasDisplayableUsage: Bool { status == .ready || !windows.isEmpty }
 }
 
 struct AIUsageParseError: Error, Equatable {
@@ -166,8 +118,7 @@ struct AIUsageParseError: Error, Equatable {
 
 enum AIUsageMath {
     static func clampPercent(_ value: Double) -> Double {
-        guard value.isFinite else { return 0 }
-        return min(100, max(0, value))
+        value.isFinite ? min(100, max(0, value)) : 0
     }
 
     /// Values in 0...1 are treated as fractions; larger values are already percent.

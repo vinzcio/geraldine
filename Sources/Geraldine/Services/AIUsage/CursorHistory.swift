@@ -94,9 +94,14 @@ struct CursorHistory {
         guard extra == 0 else { throw HistoryReadError.invalid }
         return AIHistoryRead(records: records, source: "Cursor dashboard · account-wide across machines")
     }
+    private static let rateSuffixRegex = try! NSRegularExpression(
+        pattern: "(?:-thinking)?(?:-(?:none|minimal|low|medium|high|xhigh|max))?(?:-fast)?$"
+    )
     static func rateModel(_ model: String) -> String {
-        let base = model.replacingOccurrences(of: "^cursor-", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "(?:-thinking)?(?:-(?:none|minimal|low|medium|high|xhigh|max))?(?:-fast)?$", with: "", options: .regularExpression)
+        let stripped = model.hasPrefix("cursor-") ? String(model.dropFirst(7)) : model
+        let base = rateSuffixRegex.stringByReplacingMatches(
+            in: stripped, range: NSRange(stripped.startIndex..., in: stripped), withTemplate: ""
+        )
         return base.hasPrefix("grok-") ? "xai/" + base : base
     }
     private static func canonical(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) }

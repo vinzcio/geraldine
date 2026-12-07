@@ -10,9 +10,13 @@ struct AIHistoryTokens: Equatable, Codable, Sendable {
     var output: Double = 0
     var reasoning: Double = 0
     var total: Double { input + cacheRead + cacheWrite + output }
+
     mutating func add(_ other: Self) {
-        input += other.input; cacheRead += other.cacheRead; cacheWrite += other.cacheWrite
-        output += other.output; reasoning += other.reasoning
+        input += other.input
+        cacheRead += other.cacheRead
+        cacheWrite += other.cacheWrite
+        output += other.output
+        reasoning += other.reasoning
     }
 }
 
@@ -49,29 +53,49 @@ struct AIHistorySummary: Codable, Sendable {
     var firstDate: Date?
     var lastDate: Date?
     var updatedAt: Date
-    var tokens: AIHistoryTokens {
-        models.reduce(into: AIHistoryTokens()) { $0.add($1.tokens) }
-    }
+
+    var tokens: AIHistoryTokens { models.reduce(into: AIHistoryTokens()) { $0.add($1.tokens) } }
     var cost: Double { models.reduce(0) { $0 + $1.cost } }
     var unpricedRecords: Int { models.reduce(0) { $0 + $1.unpricedRecords } }
 
     init(read: AIHistoryRead, prices: AIHistoryPrices, now: Date = Date()) {
+        struct RateKey: Hashable { let rawModel: String; let speed: String }
         var totals: [String: AIHistoryModelTotal] = [:]
+        var rateCache: [RateKey: AIHistoryPrices.Rate?] = [:]
+        var minDate: Date?
+        var maxDate: Date?
         for record in read.records {
+            if let current = minDate { if record.date < current { minDate = record.date } } else { minDate = record.date }
+            if let current = maxDate { if record.date > current { maxDate = record.date } } else { maxDate = record.date }
             var model = totals[record.model] ?? AIHistoryModelTotal(model: record.model)
             model.tokens.add(record.tokens)
             if let reported = record.reportedCost {
-                model.cost += reported; model.reportedRecords += 1
-            } else if let cost = prices.cost(record) {
-                model.cost += cost; model.estimatedRecords += 1
+                model.cost += reported
+                model.reportedRecords += 1
             } else {
-                model.unpricedRecords += 1
+                let key = RateKey(rawModel: record.rateModel ?? record.model, speed: record.speed)
+                let rate: AIHistoryPrices.Rate?
+                if let cached = rateCache[key] {
+                    rate = cached
+                } else {
+                    let lookedUp = prices.rate(rawModel: key.rawModel, speed: key.speed)
+                    rateCache[key] = lookedUp
+                    rate = lookedUp
+                }
+                if let rate, let cost = AIHistoryPrices.computeCost(tokens: record.tokens, rate: rate) {
+                    model.cost += cost
+                    model.estimatedRecords += 1
+                } else {
+                    model.unpricedRecords += 1
+                }
             }
             totals[record.model] = model
         }
         models = totals.values.sorted { $0.model < $1.model }
-        source = read.source; notice = read.notice
-        firstDate = read.records.map(\.date).min(); lastDate = read.records.map(\.date).max()
+        source = read.source
+        notice = read.notice
+        firstDate = minDate
+        lastDate = maxDate
         updatedAt = now
     }
 }
@@ -81,8 +105,10 @@ struct AIHistoryPrices: Sendable {
     struct Rate: Equatable, Sendable {
         var input: Double; var output: Double; var read: Double; var write: Double
     }
+
     var models: [String: [String: Rate]] = [:]
     static let url = URL(string: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json")!
+    private static let ignoredKeys: Set<String> = ["opus", "sonnet", "haiku", "fable", "grok", "<synthetic>"]
 
     init(data: Data? = nil) {
         guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -119,11 +145,20 @@ struct AIHistoryPrices: Sendable {
                     write: cache("cache_creation_input_token_cost", base: standard?.write))
     }
 
+    func rate(rawModel: String, speed: String) -> Rate? {
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = trimmed.firstIndex(of: "[").map { trimmed[..<$0] } ?? trimmed[...]
+        let key = prefix.lowercased()
+        guard !Self.ignoredKeys.contains(key), let tiers = models[key] else { return nil }
+        return tiers[speed] ?? tiers["standard"]
+    }
+
     func cost(_ record: AIHistoryRecord) -> Double? {
-        let key = (record.rateModel ?? record.model).trimmingCharacters(in: .whitespacesAndNewlines).lowercased().components(separatedBy: "[")[0]
-        guard !["opus", "sonnet", "haiku", "fable", "grok", "<synthetic>"].contains(key),
-              let tiers = models[key], let rate = tiers[record.speed] ?? tiers["standard"] else { return nil }
-        let t = record.tokens
+        guard let rate = rate(rawModel: record.rateModel ?? record.model, speed: record.speed) else { return nil }
+        return Self.computeCost(tokens: record.tokens, rate: rate)
+    }
+
+    static func computeCost(tokens t: AIHistoryTokens, rate: Rate) -> Double? {
         let result = t.input * rate.input + t.output * rate.output + t.cacheRead * rate.read + t.cacheWrite * rate.write
         return result.isFinite ? result : nil
     }
@@ -141,7 +176,6 @@ enum HistoryJSON {
     static func date(_ value: Any?) -> Date? {
         if let n = number(value) { return Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n) }
         guard let s = value as? String else { return nil }
-        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(s))
-            ?? (try? Date.ISO8601FormatStyle().parse(s))
+        return ASCIIDateParser.iso8601(s)
     }
 }
