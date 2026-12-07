@@ -12,6 +12,16 @@ extension EnvironmentValues {
     }
 }
 
+/// Decorative motion runs only while Reduce Motion is off *and* its surface is
+/// visible. Reading both here keeps views from pairing the two by hand.
+struct MotionGate: DynamicProperty {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+
+    /// True when decorative motion should be skipped.
+    var isReduced: Bool { reduceMotion || !surfaceActive }
+}
+
 /// One interruption-safe motion grammar for Geraldine.
 ///
 /// Motion communicates continuity or state. It never exists just to make a
@@ -182,14 +192,13 @@ private struct GeraldineEntranceModifier: ViewModifier {
 }
 
 private struct GeraldineStateChangeModifier<Value: Equatable>: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+    private let motion = MotionGate()
     let value: Value
     let style: GeraldineMotion.Style
 
     func body(content: Content) -> some View {
         content.animation(
-            GeraldineMotion.animation(style, reduceMotion: reduceMotion || !surfaceActive),
+            GeraldineMotion.animation(style, reduceMotion: motion.isReduced),
             value: value
         )
     }

@@ -32,46 +32,75 @@ final class UninstallerViewModel: ObservableObject {
         loading = true
         diagnostics = .empty
         Task {
-            let report = await Task.detached(priority: .userInitiated) { Self.discover() }.value
+            let report = await Self.discoverConcurrently()
             self.apps = report.apps
             self.diagnostics = report.diagnostics
             self.loading = false
         }
     }
 
+    /// A folder to list, or one app bundle found in a listed folder.
+    private enum Probe: Sendable {
+        case unreadableFolder(URL, String)
+        case app(URL)
+    }
+
+    /// Sequential pass for the terminal surface, which calls this synchronously.
     nonisolated static func discover() -> UninstallerDiscovery {
+        assemble(probePlan().map(measure))
+    }
+
+    /// The in-app pass sizes app bundles concurrently (bounded, since each one
+    /// is a full directory walk); results reassemble in `discover()` order.
+    nonisolated static func discoverConcurrently() async -> UninstallerDiscovery {
+        assemble(await ScanWork.map(probePlan(), limit: 6, measure))
+    }
+
+    private nonisolated static func probePlan() -> [Probe] {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
         let dirs = [
             URL(fileURLWithPath: "/Applications"),
             URL(fileURLWithPath: "/Applications/Utilities"),
-            home.appendingPathComponent("Applications")
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         ]
-        var result: [AppEntry] = []
-        var diagnostics = ScanDiagnostics()
-        for dir in dirs {
+        return dirs.flatMap { dir -> [Probe] in
             do {
-                let entries = try fm.contentsOfDirectory(at: dir,
-                                                         includingPropertiesForKeys: nil,
-                                                         options: [.skipsHiddenFiles])
-                for url in entries where url.pathExtension == "app" {
-                    diagnostics.noteScanned()
-                    let bundle = Bundle(url: url)
-                    let bundleID = bundle?.bundleIdentifier ?? ""
-                    let version = (bundle?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
-                    let name = url.deletingPathExtension().lastPathComponent
-                    result.append(AppEntry(url: url, name: name, bundleID: bundleID,
-                                           version: version,
-                                           size: DiskScan.size(of: url, diagnostics: &diagnostics),
-                                           protectedReason: protectionReason(url: url, bundleID: bundleID)))
-                }
+                return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil,
+                                                  options: [.skipsHiddenFiles])
+                    .filter { $0.pathExtension == "app" }
+                    .map(Probe.app)
             } catch {
-                diagnostics.noteSkipped(dir, error)
+                return [.unreadableFolder(dir, (error as NSError).localizedDescription)]
             }
         }
+    }
+
+    private nonisolated static func measure(_ probe: Probe) -> (AppEntry?, ScanDiagnostics) {
+        var diagnostics = ScanDiagnostics()
+        switch probe {
+        case .unreadableFolder(let dir, let message):
+            diagnostics.noteSkipped(dir.path, message: message)
+            return (nil, diagnostics)
+        case .app(let url):
+            diagnostics.noteScanned()
+            let bundle = Bundle(url: url)
+            let bundleID = bundle?.bundleIdentifier ?? ""
+            let version = (bundle?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+            let entry = AppEntry(url: url, name: url.deletingPathExtension().lastPathComponent,
+                                 bundleID: bundleID, version: version,
+                                 size: DiskScan.size(of: url, diagnostics: &diagnostics),
+                                 protectedReason: protectionReason(url: url, bundleID: bundleID))
+            return (entry, diagnostics)
+        }
+    }
+
+    private nonisolated static func assemble(_ measured: [(AppEntry?, ScanDiagnostics)]) -> UninstallerDiscovery {
+        var diagnostics = ScanDiagnostics()
+        measured.forEach { diagnostics.absorb($0.1) }
         diagnostics.finish()
         return UninstallerDiscovery(
-            apps: result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
+            apps: measured.compactMap(\.0)
+                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
             diagnostics: diagnostics
         )
     }
@@ -106,7 +135,7 @@ final class LeftoversModel: ObservableObject {
         phase = .scanning
         let app = self.app
         Task {
-            let report = await Task.detached(priority: .userInitiated) { Self.findLeftovers(for: app) }.value
+            let report = await Task.detached(priority: .userInitiated) { await Self.findLeftovers(for: app) }.value
             self.groups = report.groups
             self.selection = report.groups.defaultSelection
             self.diagnostics = report.diagnostics
@@ -126,7 +155,7 @@ final class LeftoversModel: ObservableObject {
         }
     }
 
-    private nonisolated static func findLeftovers(for app: AppEntry) -> ScanReport {
+    private nonisolated static func findLeftovers(for app: AppEntry) async -> ScanReport {
         var diagnostics = ScanDiagnostics()
         guard !app.isProtected else {
             diagnostics.failure = app.protectedReason ?? "This app is protected."
@@ -158,18 +187,20 @@ final class LeftoversModel: ObservableObject {
             libraryRoot: lib,
             launchAgents: launchAgentEntries
         )
-        let measured = located.compactMap { candidate -> MeasuredLeftover? in
-            guard fm.fileExists(atPath: candidate.url.path) else { return nil }
+        // Candidates are independent folders (Containers can be large), so they
+        // are measured concurrently and folded back in candidate order.
+        let measured = await ScanWork.map(located) { candidate -> (MeasuredLeftover?, ScanDiagnostics) in
+            var diagnostics = ScanDiagnostics()
+            guard FileManager.default.fileExists(atPath: candidate.url.path) else { return (nil, diagnostics) }
             diagnostics.noteScanned()
-            return MeasuredLeftover(
-                item: ScanItem(url: candidate.url, name: candidate.url.lastPathComponent,
-                               detail: candidate.url.deletingLastPathComponent().path,
-                               size: DiskScan.size(of: candidate.url, diagnostics: &diagnostics)),
-                confidence: candidate.confidence
-            )
+            let item = ScanItem(url: candidate.url, name: candidate.url.lastPathComponent,
+                                detail: candidate.url.deletingLastPathComponent().path,
+                                size: DiskScan.size(of: candidate.url, diagnostics: &diagnostics))
+            return (MeasuredLeftover(item: item, confidence: candidate.confidence), diagnostics)
         }
+        measured.forEach { diagnostics.absorb($0.1) }
         diagnostics.finish()
-        return ScanReport(groups: Self.buildGroups(application: appItem, leftovers: measured),
+        return ScanReport(groups: Self.buildGroups(application: appItem, leftovers: measured.compactMap(\.0)),
                           diagnostics: diagnostics)
     }
 

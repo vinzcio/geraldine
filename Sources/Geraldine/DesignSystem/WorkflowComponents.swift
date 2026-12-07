@@ -2,8 +2,7 @@ import SwiftUI
 
 /// Keeps a workflow's outer geometry stable while only its local phase content changes.
 struct WorkflowPhaseHost<Phase: Hashable, Content: View>: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+    private let motion = MotionGate()
 
     let phase: Phase
     @ViewBuilder let content: Content
@@ -17,11 +16,9 @@ struct WorkflowPhaseHost<Phase: Hashable, Content: View>: View {
         ZStack {
             content
                 .id(phase)
-                .transition(GeraldineMotion.stateTransition(reduceMotion: reduceMotion || !surfaceActive))
+                .transition(GeraldineMotion.stateTransition(reduceMotion: motion.isReduced))
         }
-        .animation(GeraldineMotion.animation(.standard,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: phase)
+        .geraldineAnimation(.standard, value: phase)
     }
 }
 
@@ -92,8 +89,7 @@ struct WorkflowMark: View {
 /// Interruptible fixed-footprint icon replacement. Values mirror the shared
 /// interface-polish contract: 0.25 scale, 4-point blur, zero-bounce spring.
 struct ContextualSymbol: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+    private let motion = MotionGate()
 
     let inactive: String
     let active: String
@@ -105,17 +101,15 @@ struct ContextualSymbol: View {
         ZStack {
             symbol(active)
                 .opacity(isActive ? 1 : 0)
-                .scaleEffect(reduceMotion || !surfaceActive || isActive ? 1 : GeraldineMotion.iconSwapScale)
-                .blur(radius: reduceMotion || !surfaceActive || isActive ? 0 : GeraldineMotion.iconSwapBlur)
+                .scaleEffect(motion.isReduced || isActive ? 1 : GeraldineMotion.iconSwapScale)
+                .blur(radius: motion.isReduced || isActive ? 0 : GeraldineMotion.iconSwapBlur)
             symbol(inactive)
                 .opacity(isActive ? 0 : 1)
-                .scaleEffect(reduceMotion || !surfaceActive || !isActive ? 1 : GeraldineMotion.iconSwapScale)
-                .blur(radius: reduceMotion || !surfaceActive || !isActive ? 0 : GeraldineMotion.iconSwapBlur)
+                .scaleEffect(motion.isReduced || !isActive ? 1 : GeraldineMotion.iconSwapScale)
+                .blur(radius: motion.isReduced || !isActive ? 0 : GeraldineMotion.iconSwapBlur)
         }
         .frame(width: size, height: size)
-        .animation(GeraldineMotion.animation(.gentleSpring,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: isActive)
+        .geraldineAnimation(.gentleSpring, value: isActive)
         .accessibilityHidden(true)
     }
 
@@ -150,8 +144,7 @@ enum OutcomeTone: Equatable {
 }
 
 private struct OutcomeWashModifier: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+    private let motion = MotionGate()
     let tone: OutcomeTone?
 
     func body(content: Content) -> some View {
@@ -166,14 +159,10 @@ private struct OutcomeWashModifier: ViewModifier {
                         .foregroundStyle(tone.tint)
                         .padding(.trailing, Theme.Spacing.sm)
                         .allowsHitTesting(false)
-                        .transition(GeraldineMotion.stateTransition(
-                            reduceMotion: reduceMotion || !surfaceActive
-                        ))
+                        .transition(GeraldineMotion.stateTransition(reduceMotion: motion.isReduced))
                 }
             }
-            .animation(GeraldineMotion.animation(.standard,
-                                                 reduceMotion: reduceMotion || !surfaceActive),
-                       value: tone)
+            .geraldineAnimation(.standard, value: tone)
     }
 }
 
@@ -183,7 +172,7 @@ extension View {
     }
 }
 
-enum StatefulActionState: Equatable {
+enum StatefulActionState: Hashable {
     case idle
     case working
     case success

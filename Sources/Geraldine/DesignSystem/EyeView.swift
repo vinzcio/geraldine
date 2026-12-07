@@ -48,12 +48,8 @@ struct EyeView: View {
                 .strokeBorder(Color.black.opacity(0.16), lineWidth: max(0.7, size * 0.02))
         }
         .frame(width: size, height: size)
-        .animation(GeraldineMotion.animation(.emphasis,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: isActive)
-        .animation(GeraldineMotion.animation(.quick,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: isPressed)
+        .geraldineAnimation(.emphasis, value: isActive)
+        .geraldineAnimation(.quick, value: isPressed)
         .onAppear(perform: startPulsing)
         .onChange(of: isActive) { _, _ in startPulsing() }
         .onChange(of: reduceMotion) { _, _ in startPulsing() }
@@ -87,12 +83,8 @@ struct EyeView: View {
                 )
                 .opacity(isPressed ? 0.62 : 0.92)
         }
-        .animation(GeraldineMotion.animation(.standard,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: isActive)
-        .animation(GeraldineMotion.animation(.quick,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: isPressed)
+        .geraldineAnimation(.standard, value: isActive)
+        .geraldineAnimation(.quick, value: isPressed)
     }
 
     private var veinGradient: RadialGradient {

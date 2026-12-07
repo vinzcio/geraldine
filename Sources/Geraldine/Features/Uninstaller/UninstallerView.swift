@@ -131,8 +131,7 @@ private struct LeftoversSheet: View {
     var onClose: (_ didUninstall: Bool) -> Void
     @StateObject private var model: LeftoversModel
     @State private var showUninstallConfirmation = false
-    @State private var cancellationMessage: String?
-    @State private var cancellationClearTask: Task<Void, Never>?
+    private var cancellation = CancellationNoticeState()
 
     private enum VisualPhase: Hashable { case scanning, review, done }
 
@@ -197,8 +196,8 @@ private struct LeftoversSheet: View {
                                        action: { onClose(false) })
                     } else {
                         VStack(spacing: 0) {
-                            if let cancellationMessage {
-                                CancellationReturnNotice(message: cancellationMessage)
+                            if let message = cancellation.current {
+                                CancellationReturnNotice(message: message)
                                     .padding(.horizontal, 16)
                                     .padding(.bottom, 8)
                             }
@@ -206,11 +205,11 @@ private struct LeftoversSheet: View {
                                             diagnostics: model.diagnostics,
                                             actionTitle: "Uninstall", actionIcon: "trash",
                                             isBusy: model.phase == .uninstalling) {
-                                clearCancellation()
+                                cancellation.clear()
                                 showUninstallConfirmation = true
                             }
                         }
-                        .geraldineAnimation(.standard, value: cancellationMessage)
+                        .geraldineAnimation(.standard, value: cancellation.current)
                     }
                 case .done:
                     CleanDoneState(result: model.result,
@@ -223,12 +222,12 @@ private struct LeftoversSheet: View {
         }
         .frame(width: 520)
         .onAppear { model.scan() }
-        .onDisappear { cancellationClearTask?.cancel() }
+        .onDisappear { cancellation.cancelPendingClear() }
         .confirmationDialog("Uninstall \(app.name)?",
                             isPresented: $showUninstallConfirmation) {
             Button("Move App and Leftovers to Trash", role: .destructive) { beginUninstall() }
             Button("Cancel", role: .cancel) {
-                noteCancellation("Uninstall cancelled · \(app.name) and its leftovers were not changed.")
+                cancellation.note("Uninstall cancelled · \(app.name) and its leftovers were not changed.")
             }
         } message: {
             Text("Geraldine will move the selected app bundle and selected leftover files to the Trash. Quit \(app.name) first, and restore from Trash if this was a mistake.")
@@ -236,25 +235,8 @@ private struct LeftoversSheet: View {
     }
 
     private func beginUninstall() {
-        clearCancellation()
+        cancellation.clear()
         model.uninstall()
-    }
-
-    private func clearCancellation() {
-        cancellationClearTask?.cancel()
-        cancellationClearTask = nil
-        cancellationMessage = nil
-    }
-
-    private func noteCancellation(_ message: String) {
-        cancellationClearTask?.cancel()
-        cancellationMessage = message
-        cancellationClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled, cancellationMessage == message else { return }
-            cancellationMessage = nil
-            cancellationClearTask = nil
-        }
     }
 }
 

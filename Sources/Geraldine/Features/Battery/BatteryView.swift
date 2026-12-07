@@ -409,6 +409,13 @@ struct ChargeHistoryChart: View {
     var currentOnAC: Bool
 
     var body: some View {
+        // The visible window is derived once per render and shared by the
+        // canvas, hover inspection, and accessibility, instead of re-filtering
+        // and re-segmenting the full history for each of them.
+        let end = Date()
+        let start = end.addingTimeInterval(-range.seconds)
+        let segments = plotSegments(start: start, end: end)
+        let visibleSamples = segments.flatMap { $0 }
         ZStack {
             Canvas { ctx, size in
             let rightAxis: CGFloat = 36
@@ -416,10 +423,7 @@ struct ChargeHistoryChart: View {
             let plotW = max(1, size.width - rightAxis)
             let plotH = max(1, size.height - bottomAxis)
 
-            let end = Date()
-            let start = end.addingTimeInterval(-range.seconds)
             let span = max(1, end.timeIntervalSince(start))
-            let segments = plotSegments(start: start, end: end)
             let showsAreaFill = BatteryHistoryRenderPolicy.showsAreaFill(for: segments)
 
             func x(_ date: Date) -> CGFloat {
@@ -519,7 +523,8 @@ struct ChargeHistoryChart: View {
             }
 
             GeometryReader { proxy in
-                if let inspection = displayedInspection(size: proxy.size) {
+                if let inspection = displayedInspection(size: proxy.size, samples: visibleSamples,
+                                                        start: start) {
                     Path { path in
                         path.move(to: CGPoint(x: inspection.point.x, y: 0))
                         path.addLine(to: CGPoint(x: inspection.point.x, y: max(0, proxy.size.height - 18)))
@@ -578,7 +583,7 @@ struct ChargeHistoryChart: View {
                 accessibilityIndex = nil
             }
         }
-        .onChange(of: accessibilitySamples.count) { _, _ in clampAccessibilitySelection() }
+        .onChange(of: visibleSamples.count) { _, count in clampAccessibilitySelection(count: count) }
         .onAppear {
             guard surfaceActive,
                   !reduceMotion,
@@ -595,7 +600,7 @@ struct ChargeHistoryChart: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Battery charge history")
-        .accessibilityValue(accessibilityValue)
+        .accessibilityValue(accessibilityValue(visibleSamples))
         .accessibilityHint("Use left and right arrow keys, or increment and decrement, to inspect samples.")
         .accessibilityAdjustableAction(adjustAccessibilitySelection)
     }
@@ -609,37 +614,22 @@ struct ChargeHistoryChart: View {
         let point: CGPoint
     }
 
-    private func inspection(at location: CGPoint?, size: CGSize) -> Inspection? {
-        guard let location else { return nil }
-        let rightAxis: CGFloat = 36
-        let plotWidth = max(1, size.width - rightAxis)
-        let end = Date()
-        let start = end.addingTimeInterval(-range.seconds)
-        let points = plotSegments(start: start, end: end).flatMap { $0 }
-        guard !points.isEmpty else { return nil }
-        let fraction = Double(min(max(location.x / plotWidth, 0), 1))
-        let target = start.addingTimeInterval(range.seconds * fraction)
-        guard let sample = points.min(by: {
-            abs($0.date.timeIntervalSince(target)) < abs($1.date.timeIntervalSince(target))
-        }) else { return nil }
-        return inspection(for: sample, start: start, end: end, size: size)
-    }
-
-    private func displayedInspection(size: CGSize) -> Inspection? {
-        if let hoverInspection = inspection(at: inspectionLocation, size: size) {
-            return hoverInspection
+    private func displayedInspection(size: CGSize, samples: [ChargeSample], start: Date) -> Inspection? {
+        if let location = inspectionLocation, !samples.isEmpty {
+            let plotWidth = max(1, size.width - 36)
+            let fraction = Double(min(max(location.x / plotWidth, 0), 1))
+            let target = start.addingTimeInterval(range.seconds * fraction)
+            if let sample = samples.min(by: {
+                abs($0.date.timeIntervalSince(target)) < abs($1.date.timeIntervalSince(target))
+            }) {
+                return inspection(for: sample, start: start, size: size)
+            }
         }
-        guard let accessibilityIndex,
-              accessibilitySamples.indices.contains(accessibilityIndex) else { return nil }
-        let end = Date()
-        let start = end.addingTimeInterval(-range.seconds)
-        return inspection(for: accessibilitySamples[accessibilityIndex],
-                          start: start,
-                          end: end,
-                          size: size)
+        guard let accessibilityIndex, samples.indices.contains(accessibilityIndex) else { return nil }
+        return inspection(for: samples[accessibilityIndex], start: start, size: size)
     }
 
-    private func inspection(for sample: ChargeSample, start: Date, end: Date, size: CGSize) -> Inspection {
+    private func inspection(for sample: ChargeSample, start: Date, size: CGSize) -> Inspection {
         let rightAxis: CGFloat = 36
         let bottomAxis: CGFloat = 18
         let plotWidth = max(1, size.width - rightAxis)
@@ -649,19 +639,19 @@ struct ChargeHistoryChart: View {
         return Inspection(sample: sample, point: CGPoint(x: x, y: y))
     }
 
-    private var accessibilityValue: String {
-        if let accessibilityIndex,
-           accessibilitySamples.indices.contains(accessibilityIndex) {
-            let sample = accessibilitySamples[accessibilityIndex]
-            return "\(Fmt.percent(sample.level)), \(sample.onAC ? "plugged in" : "on battery"), \(Self.accessibilityDateFormatter.string(from: sample.date)), sample \(accessibilityIndex + 1) of \(accessibilitySamples.count)"
+    private func accessibilityValue(_ samples: [ChargeSample]) -> String {
+        if let accessibilityIndex, samples.indices.contains(accessibilityIndex) {
+            let sample = samples[accessibilityIndex]
+            return "\(Fmt.percent(sample.level)), \(sample.onAC ? "plugged in" : "on battery"), \(Self.accessibilityDateFormatter.string(from: sample.date)), sample \(accessibilityIndex + 1) of \(samples.count)"
         }
-        guard let latest = accessibilitySamples.last else {
+        guard let latest = samples.last else {
             if let currentLevel { return "Current level \(Fmt.percent(currentLevel)); collecting history" }
             return "Collecting history"
         }
         return "Latest level \(Fmt.percent(currentLevel ?? latest.level)), \(currentOnAC ? "plugged in" : "on battery")"
     }
 
+    /// Event-driven paths (keyboard, VoiceOver adjust, focus) rebuild the window on demand.
     private var accessibilitySamples: [ChargeSample] {
         let end = Date()
         return plotSegments(start: end.addingTimeInterval(-range.seconds), end: end).flatMap { $0 }
@@ -690,14 +680,9 @@ struct ChargeHistoryChart: View {
         accessibilityIndex = min(max(current + offset, 0), samples.count - 1)
     }
 
-    private func clampAccessibilitySelection() {
+    private func clampAccessibilitySelection(count: Int) {
         guard let accessibilityIndex else { return }
-        let count = accessibilitySamples.count
-        if count == 0 {
-            self.accessibilityIndex = nil
-        } else {
-            self.accessibilityIndex = min(accessibilityIndex, count - 1)
-        }
+        self.accessibilityIndex = count == 0 ? nil : min(accessibilityIndex, count - 1)
     }
 
     /// Uses only measured points. The current reading is a real endpoint, but it
