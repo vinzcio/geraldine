@@ -394,10 +394,8 @@ final class WidgetDragController: ObservableObject {
     /// dwell clock) keeps working while the cursor holds still during an autoscroll.
     private func retarget() {
         guard let active, let layout, !isSettling else { return }
-        let center = CGPoint(x: pointer.location.x - active.grabOffset.width,
-                             y: pointer.location.y - active.grabOffset.height)
         let items = visibleItems()
-        let decision = WidgetReorderPolicy.decision(center: center,
+        let decision = WidgetReorderPolicy.decision(center: floatingCenter(active),
                                                     draggedID: active.kind.id,
                                                     items: items,
                                                     heights: heights(for: items),
@@ -428,12 +426,16 @@ final class WidgetDragController: ObservableObject {
         WidgetDragFeedback.aligned()
     }
 
+    /// The floating tile's center in grid space: the cursor minus the grab offset.
+    private func floatingCenter(_ active: Active) -> CGPoint {
+        CGPoint(x: pointer.location.x - active.grabOffset.width,
+                y: pointer.location.y - active.grabOffset.height)
+    }
+
     private func heights(for items: [WidgetItem]) -> [String: CGFloat] {
-        var result: [String: CGFloat] = [:]
-        for item in items {
+        items.reduce(into: [:]) { result, item in
             if let height = settledHeights[item.kind] { result[item.kind.id] = height }
         }
-        return result
     }
 
     private func settledSlot(for kind: WidgetKind) -> WidgetGridMetrics.Slot? {
@@ -484,8 +486,7 @@ final class WidgetDragController: ObservableObject {
         let scrollRange = documentHeight - visible.height
         guard scrollRange > 1 else { return }
 
-        let center = CGPoint(x: pointer.location.x - active.grabOffset.width,
-                             y: pointer.location.y - active.grabOffset.height)
+        let center = floatingCenter(active)
         let tileInGrid = CGRect(x: center.x - active.size.width / 2,
                                 y: center.y - active.size.height / 2,
                                 width: active.size.width,
