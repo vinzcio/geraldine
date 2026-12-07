@@ -17,7 +17,9 @@ enum ControlScanError: Error, LocalizedError {
 
 /// Read-only scans for the control surface. Every scan runs on a detached task
 /// and renders its JSON and summary there, so only the small finished
-/// `ControlOutput` crosses back to the main actor.
+/// `ControlOutput` crosses back to the main actor. Cleanup, Privacy,
+/// Uninstaller, Storage and Smart Care share the in-app concurrent measurement
+/// paths, which reassemble results and diagnostics in sequential order.
 @MainActor
 enum ControlScans {
     /// Runs the scan named by an already-validated request.
@@ -28,7 +30,9 @@ enum ControlScans {
                 ControlScanReport.report(await CleanupViewModel.buildGroups { _ in }).output(title: "Cleanup scan")
             }
         case "privacy":
-            return await detached { ControlScanReport.report(PrivacyViewModel.buildGroups()).output(title: "Privacy scan") }
+            return await detached {
+                ControlScanReport.report(await PrivacyViewModel.buildGroupsConcurrently()).output(title: "Privacy scan")
+            }
         case "large-files":
             return try await largeFiles(path: request.options["path"], minSizeMB: request.options["minSizeMB"].flatMap(Int.init))
         case "storage":
@@ -36,7 +40,7 @@ enum ControlScans {
         case "smart-care":
             return await smartCare()
         case "uninstaller":
-            return await detached { appList(UninstallerViewModel.discover()) }
+            return await detached { appList(await UninstallerViewModel.discoverConcurrently()) }
         default:
             return await loginItems()
         }

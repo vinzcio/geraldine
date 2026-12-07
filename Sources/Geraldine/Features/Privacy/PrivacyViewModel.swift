@@ -57,17 +57,12 @@ final class PrivacyViewModel: ScanCleanupModel {
         let url: URL
     }
 
-    /// Sequential pass for the terminal surface, which calls this synchronously.
-    nonisolated static func buildGroups() -> ScanReport {
-        let plan = probePlan()
-        return assemble(plan.probes.map(measure), planDiagnostics: plan.diagnostics)
-    }
-
-    /// The in-app pass measures every browser location concurrently; results
-    /// and diagnostics are reassembled in the same order as `buildGroups()`.
+    /// Shared by the app and the terminal surface: every browser location is
+    /// measured concurrently, then results and diagnostics are reassembled in
+    /// probe-plan order, exactly as one sequential pass would record them.
     nonisolated static func buildGroupsConcurrently() async -> ScanReport {
         let plan = probePlan()
-        return assemble(await ScanWork.map(plan.probes, measure), planDiagnostics: plan.diagnostics)
+        return assemble(await ScanWork.map(plan.probes) { measure($0) }, planDiagnostics: plan.diagnostics)
     }
 
     private nonisolated static func probePlan() -> (probes: [Probe], diagnostics: ScanDiagnostics) {

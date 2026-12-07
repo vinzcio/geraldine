@@ -6,7 +6,6 @@ final class LargeFilesViewModel: ScanCleanupModel {
     @Published var root: URL = FileManager.default.homeDirectoryForCurrentUser
     @Published var minSizeMB: Double = 100
 
-    var scannedCount: Int { diagnostics.scannedItems }
     var thresholdLabel: String {
         minSizeMB >= 1_000 ? "\(Int(minSizeMB / 1_000)) GB" : "\(Int(minSizeMB)) MB"
     }

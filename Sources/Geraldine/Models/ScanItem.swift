@@ -55,17 +55,6 @@ extension Array where Element == ScanGroup {
     }
 }
 
-extension ScanDiagnostics {
-    /// Folds a sub-scan into this one. Absorbing sub-scans in their sequential
-    /// order reproduces exactly what one sequential pass would have recorded,
-    /// including the 25-entry `skipped` sample `noteSkipped` keeps.
-    mutating func absorb(_ other: ScanDiagnostics) {
-        scannedItems += other.scannedItems
-        skippedTotal += other.skippedTotal
-        skipped.append(contentsOf: other.skipped.prefix(max(0, 25 - skipped.count)))
-    }
-}
-
 /// Bounded, order-preserving concurrency for independent scan work.
 enum ScanWork {
     /// Runs `transform` over `inputs` with at most `limit` in flight and returns

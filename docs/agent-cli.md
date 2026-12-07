@@ -84,7 +84,7 @@ Every user-facing capability is classified as one of:
 
 | Surface | Where it lives | Class | CLI / reason |
 | --- | --- | --- | --- |
-| App presence, build, socket health | App lifecycle | A | `status`, `doctor` |
+| App presence, build, socket health | App lifecycle | A | `status`, `status --fresh`, `doctor` |
 | Keep Awake on / off / toggle | Keep Awake page, menu bar, `geraldine:` URLs | A | `awake on`, `awake off`, `awake toggle` |
 | Keep Awake duration | Keep Awake honeycomb, Settings | A | `awake on --for 90m`, `awake on --indefinitely`, `settings set keepAwake.defaultDuration` |
 | Keep Awake policies | Settings | A | `settings set keepAwake.allowDisplaySleep`, `.deactivateOnBattery`, `.pauseWhenScreenLocked` |
@@ -126,6 +126,7 @@ Every user-facing capability is classified as one of:
 | Network speed test | Network panel | C | Performs an explicit network transfer; the CLI adds no network traffic of its own |
 | Onboarding, notifications, design QA | App shell | C | Presentation-only |
 | Module navigation | Sidebar, Command Search | A | `open <page>` |
+| Many commands over one connection | Agent transport | A | `batch` (NDJSON in, one envelope per line out) |
 | `geraldine:` URL commands | URL handler | A (compatibility) | Existing `activate`, `deactivate`, and `toggle` URLs keep working; the CLI uses the control socket instead |
 
 ## Discovery for people and agents
@@ -136,6 +137,7 @@ geraldine awake --help           # one command: usage, args, side effects
 geraldine help awake             # same
 geraldine commands --json        # machine-readable catalog
 geraldine --version
+printf '["status"]\n["stats","cpu"]\n' | geraldine batch   # many calls, one connection
 ```
 
 `commands --json` returns the catalog inside the standard envelope (shown abridged):
@@ -219,12 +221,31 @@ are rejected before requests, launches, or installation.
 ### `status`
 
 ```text
-geraldine status [--json]
+geraldine status [--fresh] [--json]
 ```
 
 The single call an agent should prefer. It returns the app identity, Keep Awake
 and Stay Active state, the power assertions Geraldine actually holds, and every
 vital.
+
+`launchAtLogin` in `status` is a cached answer. macOS reports it through a
+synchronous `SMAppService` XPC query of about 90 ms, nearly all of a plain
+`status` call, and offers no supported change notification. So the app caches the
+answer with these rules:
+
+- Every change made through Geraldine (the UI or `settings set launchAtLogin`)
+  asks macOS again and replaces the cache.
+- App activation and control-server start drop the cache, so the next read asks
+  macOS.
+- A cached answer older than 30 seconds is still returned at once, but the app
+  revalidates it in the background. A change made in System Settings while
+  Geraldine stays inactive shows up on a later call.
+- `launchAtLoginCheckedAt` (ISO 8601, or `null` before the first answer) says
+  when macOS last answered.
+
+`status --fresh` asks macOS now and costs the XPC round trip. `doctor` and
+`settings get|set launchAtLogin` always ask macOS. `settings list` uses the
+cache, like plain `status`. The query never runs on the app's main actor.
 
 ```json
 {
@@ -236,6 +257,7 @@ vital.
     "pid": 51481,
     "appShape": "menuBarAndWindow",
     "launchAtLogin": true,
+    "launchAtLoginCheckedAt": "2026-10-23T09:09:58Z",
     "socket": "/Users/me/Library/Application Support/Geraldine/control.sock",
     "fullDiskAccess": true,
     "accessibility": true
@@ -353,6 +375,8 @@ Live behaviour:
   catalog order. `appRunning` is `true`.
 - `get` returns `key`, `value`, `kind`, `options`, `requiresRunningApp`, and
   `readOnly`.
+- `get launchAtLogin` and `set launchAtLogin` ask macOS for the current
+  registration first. `list` reports the cached value described under `status`.
 - `set` validates the key and value in the CLI, sends the change to the app, and
   returns `key`, `previousValue`, `value`, and `changed`. The change is applied
   through the live controller and persisted through its normal `didSet` path.
@@ -556,7 +580,8 @@ geraldine doctor [--json]
 ```
 
 Checks, in order: the app process, the control socket (type, owner, mode `0600`),
-Full Disk Access, Accessibility, launch at login, the Keep Awake assertion
+Full Disk Access, Accessibility, launch at login (always asked of macOS, never
+the `status` cache), the Keep Awake assertion
 invariants, installed-app directory presence, actual `geraldine` resolution on
 the caller's supplied `PATH`, and CLI/app build identity.
 
@@ -644,6 +669,37 @@ would need an action are reported, never queued.
 `scannedItems`, and `diagnostics`. `login-items list` returns `items[]` with
 `label`, `name`, `program`, `plistPath`, `scope`, `enabled`, `editable`, plus
 `count` and `diagnostics`.
+
+### `batch`
+
+```text
+geraldine batch [--json] < requests.ndjson
+```
+
+`batch` lets an agent issue many commands without starting a new process and a
+new connection for each one. Each stdin line is a JSON array of command-line
+arguments, such as `["stats","cpu"]` or `["settings","get","appShape"]`. Each
+line is answered by exactly one JSON envelope on stdout, in input order. Blank
+lines are skipped.
+
+```bash
+printf '%s\n' '["status"]' '["stats","cpu"]' '["usage"]' | geraldine batch
+```
+
+- Each line goes through the same parser, validation, offline fallbacks, and
+  error envelope as the standalone command. Output is always JSON, and a failing
+  line prints its error envelope on stdout so the stream stays one per line.
+- App lines share one kept-alive, peer-verified socket connection. If the server
+  closed it while idle, or is an older build that does not keep connections
+  alive, the CLI reconnects *before* writing the next request. It never retries
+  a request it already sent.
+- `--socket` belongs on `batch` itself. `--timeout` on `batch` is the default
+  deadline for every line, and a line may set its own. `--socket` inside a line,
+  nested `batch`, and `stats --watch` are usage errors for that line only.
+- The exit code is the first failing line's code, or `0` when every line
+  succeeded.
+- Local commands (`commands`, `help`, `--version`, offline `settings`) still
+  run locally inside a batch.
 
 ### `commands`, `install-cli`, `help`, `version`
 
@@ -790,6 +846,14 @@ as cached GPU/thermal observations whose sampling is paused.
 
 Requests and responses are newline framed without a product line-size cap.
 New chunks are searched once rather than repeatedly rescanning a growing frame.
+
+On the socket, a request may set `"keepAlive": true`. The app then answers on
+the same connection, echoes `"keepAlive": true` in that reply, and keeps
+reading further request lines, answering them one at a time in arrival order.
+A reply without the echo means a legacy server that will close the connection.
+A request without `keepAlive` keeps the original contract: one reply, then
+close. EOF still cancels the in-flight handler. `keepAlive` is a transport
+field: `geraldine batch` uses it and strips it from the envelopes it prints.
 There is no implicit server/client request deadline; an explicit `--timeout`
 bounds that caller's request. A partial reply cannot reset the budget.
 
@@ -889,6 +953,13 @@ local setters and app activation cannot cover external changes. Its Apple DTS
 reference is [thread 784801](https://developer.apple.com/forums/thread/784801).
 The deployment preserves fresh authoritative launch-at-login status and reports
 this OS-bound latency. No latency code or freshness-policy change was made.
+
+Superseded on 2026-12-07: plain `status` now serves launch-at-login from the
+revalidated cache described under [`status`](#status). Fresh answers moved to
+`status --fresh`, `doctor`, and `settings get|set launchAtLogin`, and no XPC
+query runs on the main actor. `batch` and socket keep-alive avoid per-call
+process and connection setup. Live latency for the new path against an
+installed build has not been measured yet.
 
 The server itself adds no idle work: it waits on a dispatch read source, not a
 timer, and request handling runs off the accept path. It retains the listener

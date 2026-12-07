@@ -28,6 +28,9 @@ struct ScanDiagnostics: Hashable {
 
     static let empty = ScanDiagnostics()
 
+    /// How many skipped paths are kept as samples; `skippedTotal` counts the rest.
+    static let maxSkippedSamples = 25
+
     /// Diagnostics for a scan the user stopped before it produced results.
     static func cancelledScan() -> ScanDiagnostics {
         var diagnostics = ScanDiagnostics()
@@ -45,14 +48,23 @@ struct ScanDiagnostics: Hashable {
 
     mutating func noteSkipped(_ url: URL, _ error: Error) {
         skippedTotal += 1
-        guard skipped.count < 25 else { return }
+        guard skipped.count < Self.maxSkippedSamples else { return }
         skipped.append(ScanIssue(url: url, error: error))
     }
 
     mutating func noteSkipped(_ path: String, message: String) {
         skippedTotal += 1
-        guard skipped.count < 25 else { return }
+        guard skipped.count < Self.maxSkippedSamples else { return }
         skipped.append(ScanIssue(path: path, message: message))
+    }
+
+    /// Folds a sub-scan into this one. Absorbing sub-scans in their sequential
+    /// order reproduces exactly what one sequential pass would have recorded,
+    /// including the capped `skipped` sample `noteSkipped` keeps.
+    mutating func absorb(_ other: ScanDiagnostics) {
+        scannedItems += other.scannedItems
+        skippedTotal += other.skippedTotal
+        skipped.append(contentsOf: other.skipped.prefix(max(0, Self.maxSkippedSamples - skipped.count)))
     }
 
     mutating func finish(cancelled: Bool = false) {
@@ -189,9 +201,7 @@ enum DiskScan {
         }
         return zip(entries, sized).map { entry, result in
             diagnostics.noteScanned()
-            diagnostics.scannedItems += result.1.scannedItems
-            diagnostics.skippedTotal += result.1.skippedTotal - result.1.skipped.count
-            for issue in result.1.skipped { diagnostics.noteSkipped(issue.path, message: issue.message) }
+            diagnostics.absorb(result.1)
             return (url: entry, size: result.0)
         }
     }

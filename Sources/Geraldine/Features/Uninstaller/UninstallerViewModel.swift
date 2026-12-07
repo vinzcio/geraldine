@@ -45,15 +45,11 @@ final class UninstallerViewModel: ObservableObject {
         case app(URL)
     }
 
-    /// Sequential pass for the terminal surface, which calls this synchronously.
-    nonisolated static func discover() -> UninstallerDiscovery {
-        assemble(probePlan().map(measure))
-    }
-
-    /// The in-app pass sizes app bundles concurrently (bounded, since each one
-    /// is a full directory walk); results reassemble in `discover()` order.
+    /// Shared by the app and the terminal surface: app bundles are sized
+    /// concurrently (bounded, since each one is a full directory walk), and
+    /// results reassemble in probe-plan order like a sequential pass.
     nonisolated static func discoverConcurrently() async -> UninstallerDiscovery {
-        assemble(await ScanWork.map(probePlan(), limit: 6, measure))
+        assemble(await ScanWork.map(probePlan(), limit: 6) { measure($0) })
     }
 
     private nonisolated static func probePlan() -> [Probe] {
