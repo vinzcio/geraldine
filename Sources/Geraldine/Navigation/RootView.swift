@@ -95,9 +95,15 @@ struct Sidebar: View {
             ForEach(Module.Group.allCases) { group in
                 Section {
                     ForEach(Module.modules(in: group)) { module in
-                        SidebarRow(module: module, isSelected: selection == module)
-                            .tag(module)
-                            .listRowBackground(Color.clear)
+                        Group {
+                            if module == .battery {
+                                BatterySidebarRow(isSelected: selection == module)
+                            } else {
+                                SidebarRow(module: module, isSelected: selection == module)
+                            }
+                        }
+                        .tag(module)
+                        .listRowBackground(Color.clear)
                     }
                 } header: {
                     Text(group.rawValue)
@@ -150,20 +156,32 @@ private struct BrandHeader: View {
     }
 }
 
+/// Only the Battery row depends on live monitor state (it reads "Power" on Macs
+/// without one), so only it observes the 1 Hz monitor; the other rows stay
+/// still while metrics tick.
+private struct BatterySidebarRow: View {
+    @EnvironmentObject private var monitor: SystemMonitor
+    var isSelected: Bool
+
+    var body: some View {
+        SidebarRow(module: .battery, isSelected: isSelected, hasBattery: monitor.hasBattery)
+    }
+}
+
 private struct SidebarRow: View {
-    @EnvironmentObject var monitor: SystemMonitor
     @EnvironmentObject private var keepAwake: KeepAwakeController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     var module: Module
     var isSelected: Bool
+    var hasBattery = true
 
     private var title: String {
-        module == .battery && !monitor.hasBattery ? "Power" : module.title
+        module == .battery && !hasBattery ? "Power" : module.title
     }
 
     private var systemImage: String {
-        module == .battery && !monitor.hasBattery ? "powerplug" : module.systemImage
+        module == .battery && !hasBattery ? "powerplug" : module.systemImage
     }
 
     private var tint: Color {
@@ -253,8 +271,7 @@ private struct SidebarFooter: View {
     }
 }
 
-/// Routes the selected module to its screen. Unbuilt modules show a
-/// polished placeholder so the app feels complete while we fill them in.
+/// Routes the selected module to its screen.
 struct DetailHost: View {
     var module: Module
     var direction: Int
@@ -325,8 +342,6 @@ struct DetailHost: View {
 struct WindowBackground: View {
     let module: Module
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
     @EnvironmentObject private var keepAwake: KeepAwakeController
 
     private var auraTint: Color {
@@ -353,12 +368,8 @@ struct WindowBackground: View {
                 endPoint: .center
             )
         }
-        .animation(GeraldineMotion.animation(.emphasis,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: module)
-        .animation(GeraldineMotion.animation(.emphasis,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: module == .keepAwake && keepAwake.isActive)
+        .geraldineAnimation(.emphasis, value: module)
+        .geraldineAnimation(.emphasis, value: module == .keepAwake && keepAwake.isActive)
         .ignoresSafeArea()
     }
 }

@@ -81,18 +81,9 @@ struct PowerToolsView: View {
     }
 
     private var dockCard: some View {
-        ToolSection(
-            title: "Dock",
-            subtitle: "Windows-like Dock actions for running apps.",
-            icon: "dock.rectangle",
-            tint: tint,
-            isActive: activeSection == .dock,
-            result: result(for: .dock),
-            cancellationMessage: cancellation(for: .dock)
-        ) {
-            Toggle("Preview Windows On Dock Hover",
-                   isOn: tracking($powerTools.dockWindowPreviewsEnabled, section: .dock))
-                .toggleStyle(.switch)
+        toolSection(.dock, title: "Dock", subtitle: "Windows-like Dock actions for running apps.",
+                    icon: "dock.rectangle") {
+            toggle("Preview Windows On Dock Hover", $powerTools.dockWindowPreviewsEnabled, .dock)
                 .accessibilityIdentifier("powerTools.dock.windowPreviews")
             Text("Hover over a running app in the Dock, then click the window you want. Minimized windows can be restored, too.")
                 .font(.caption)
@@ -130,9 +121,7 @@ struct PowerToolsView: View {
 
             Divider()
 
-            Toggle("Enable Dock Click Actions",
-                   isOn: tracking($powerTools.dockActionsEnabled, section: .dock))
-                .toggleStyle(.switch)
+            toggle("Enable Dock Click Actions", $powerTools.dockActionsEnabled, .dock)
 
             Grid(alignment: .leading, horizontalSpacing: Theme.Spacing.md, verticalSpacing: Theme.Spacing.sm) {
                 GridRow {
@@ -159,52 +148,22 @@ struct PowerToolsView: View {
                 }
             }
 
-            Toggle("Shift-Click A Running Dock App Opens A New Window",
-                   isOn: tracking($powerTools.shiftClickNewWindow, section: .dock))
-                .toggleStyle(.switch)
-            Toggle("Unminimize Windows When An App Is Activated",
-                   isOn: tracking($powerTools.unminimizeOnActivation, section: .dock))
-                .toggleStyle(.switch)
+            toggle("Shift-Click A Running Dock App Opens A New Window", $powerTools.shiftClickNewWindow, .dock)
+            toggle("Unminimize Windows When An App Is Activated", $powerTools.unminimizeOnActivation, .dock)
         }
     }
 
     private var windowCard: some View {
-        ToolSection(
-            title: "Windows",
-            subtitle: "Fast window actions and traffic-light behavior.",
-            icon: "macwindow.stack",
-            tint: tint,
-            isActive: activeSection == .windows,
-            result: result(for: .windows),
-            cancellationMessage: cancellation(for: .windows)
-        ) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: Theme.Spacing.sm)],
-                      spacing: Theme.Spacing.sm) {
-                ToolButton(title: "Hide All", icon: "rectangle.compress.vertical",
-                           state: actionState("hideAll"), tint: tint) {
-                    perform(section: .windows, actionID: "hideAll", action: .hideAllWindows)
-                }
-                ToolButton(title: "Isolate", icon: "rectangle.on.rectangle.slash",
-                           state: actionState("isolate"), tint: tint) {
-                    perform(section: .windows, actionID: "isolate", action: .isolateFrontWindow)
-                }
-                ToolButton(title: "Minimize All", icon: "arrow.down.right.and.arrow.up.left",
-                           state: actionState("minimizeAll"), tint: tint) {
-                    perform(section: .windows, actionID: "minimizeAll", action: .minimizeAllWindows)
-                }
-            }
+        toolSection(.windows, title: "Windows", subtitle: "Fast window actions and traffic-light behavior.",
+                    icon: "macwindow.stack") {
+            toolGrid(minimum: 170, ToolItem.windows, section: .windows)
 
             Divider()
 
-            Toggle("Green Traffic-Light Fills Or Restores The Window",
-                   isOn: tracking($powerTools.greenButtonFillsWindow, section: .windows))
-                .toggleStyle(.switch)
-            Toggle("Yellow Traffic-Light Hides The App",
-                   isOn: tracking($powerTools.yellowButtonHidesApp, section: .windows))
-                .toggleStyle(.switch)
-            Toggle("Two-Finger Tap Closes A Window In Mission Control",
-                   isOn: tracking($powerTools.missionControlTwoFingerClose, section: .windows))
-                .toggleStyle(.switch)
+            toggle("Green Traffic-Light Fills Or Restores The Window", $powerTools.greenButtonFillsWindow, .windows)
+            toggle("Yellow Traffic-Light Hides The App", $powerTools.yellowButtonHidesApp, .windows)
+            toggle("Two-Finger Tap Closes A Window In Mission Control",
+                   $powerTools.missionControlTwoFingerClose, .windows)
             Text("Hold Option while clicking a traffic-light button to let macOS handle the original action.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -215,21 +174,10 @@ struct PowerToolsView: View {
     }
 
     private var safetyCard: some View {
-        ToolSection(
-            title: "Safety Keys",
-            subtitle: "Guard accidental quits and closes.",
-            icon: "keyboard",
-            tint: tint,
-            isActive: activeSection == .safety,
-            result: result(for: .safety),
-            cancellationMessage: cancellation(for: .safety)
-        ) {
-            Toggle("Require A Quick Second Press For Command-Q",
-                   isOn: tracking($powerTools.commandQDoubleTap, section: .safety))
-                .toggleStyle(.switch)
-            Toggle("Require A Quick Second Press For Command-W",
-                   isOn: tracking($powerTools.commandWDoubleTap, section: .safety))
-                .toggleStyle(.switch)
+        toolSection(.safety, title: "Safety Keys", subtitle: "Guard accidental quits and closes.",
+                    icon: "keyboard") {
+            toggle("Require A Quick Second Press For Command-Q", $powerTools.commandQDoubleTap, .safety)
+            toggle("Require A Quick Second Press For Command-W", $powerTools.commandWDoubleTap, .safety)
             Text("The first press is swallowed with a short beep; pressing the same shortcut again within about a second allows it through.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -237,101 +185,75 @@ struct PowerToolsView: View {
     }
 
     private var finderCard: some View {
-        ToolSection(
-            title: "Finder",
-            subtitle: "File actions without replacing macOS-owned pickers or prompts.",
-            icon: "folder",
-            tint: tint,
-            isActive: activeSection == .finder,
-            result: result(for: .finder),
-            cancellationMessage: cancellation(for: .finder)
-        ) {
+        toolSection(.finder, title: "Finder",
+                    subtitle: "File actions without replacing macOS-owned pickers or prompts.",
+                    icon: "folder") {
             VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                Toggle("Return Opens The Finder Selection",
-                       isOn: tracking($powerTools.finderReturnOpens, section: .finder))
-                    .toggleStyle(.switch)
-                Toggle("Command-X / Command-V Cuts And Moves Finder Items",
-                       isOn: tracking($powerTools.finderCutPaste, section: .finder))
-                    .toggleStyle(.switch)
-                Toggle("Option-N Creates A New Text File In Finder",
-                       isOn: tracking($powerTools.finderOptionNNewFile, section: .finder))
-                    .toggleStyle(.switch)
-                Toggle("Backspace Moves The Finder Selection To Trash",
-                       isOn: tracking($powerTools.finderBackspaceMovesToTrash, section: .finder))
-                    .toggleStyle(.switch)
+                toggle("Return Opens The Finder Selection", $powerTools.finderReturnOpens, .finder)
+                toggle("Command-X / Command-V Cuts And Moves Finder Items", $powerTools.finderCutPaste, .finder)
+                toggle("Option-N Creates A New Text File In Finder", $powerTools.finderOptionNNewFile, .finder)
+                toggle("Backspace Moves The Finder Selection To Trash",
+                       $powerTools.finderBackspaceMovesToTrash, .finder)
             }
 
             Divider()
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: Theme.Spacing.sm)],
-                      spacing: Theme.Spacing.sm) {
-                ToolButton(title: "New Text File", icon: "doc.badge.plus",
-                           state: actionState("newText"), tint: tint) {
-                    perform(section: .finder, actionID: "newText", action: .newFinderTextFile(markdown: false))
-                }
-                ToolButton(title: "New Markdown", icon: "doc.plaintext",
-                           state: actionState("newMarkdown"), tint: tint) {
-                    perform(section: .finder, actionID: "newMarkdown", action: .newFinderTextFile(markdown: true))
-                }
-                ToolButton(title: "Copy Paths", icon: "doc.on.doc",
-                           state: actionState("copyPaths"), tint: tint) {
-                    perform(section: .finder, actionID: "copyPaths", action: .copyFinderPaths)
-                }
-                ToolButton(title: "Copy SHA-256", icon: "number",
-                           state: actionState("copyHash"), tint: tint) {
-                    perform(section: .finder, actionID: "copyHash", action: .copyFinderSHA256)
-                }
-                ToolButton(title: "Open Terminal", icon: "terminal",
-                           state: actionState("terminal"), tint: tint) {
-                    perform(section: .finder, actionID: "terminal", action: .openFinderTerminal)
-                }
-                ToolButton(title: "Copy To", icon: "arrowshape.turn.up.right",
-                           state: actionState("copyTo"), tint: tint) {
-                    perform(section: .finder, actionID: "copyTo", action: .copyFinderSelectionToFolder)
-                }
-                ToolButton(title: "Move To", icon: "arrow.right.doc.on.clipboard",
-                           state: actionState("moveTo"), tint: tint) {
-                    perform(section: .finder, actionID: "moveTo", action: .moveFinderSelectionToFolder)
+            toolGrid(minimum: 180, ToolItem.finder, section: .finder)
+        }
+    }
+
+    private var utilitiesCard: some View {
+        toolSection(.utilities, title: "Utilities",
+                    subtitle: "Small system actions with results kept beside their owner.",
+                    icon: "switch.2") {
+            toolGrid(minimum: 170, ToolItem.utilities, section: .utilities)
+        }
+    }
+
+    private func toolSection<Content: View>(
+        _ section: ToolSectionID,
+        title: String,
+        subtitle: String,
+        icon: String,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        ToolSection(title: title, subtitle: subtitle, icon: icon, tint: tint,
+                    isActive: activeSection == section,
+                    result: activeSection == section ? powerTools.lastResult : nil,
+                    cancellationMessage: activeSection == section ? cancellationMessage : nil,
+                    content: content)
+    }
+
+    private func toggle(_ title: String, _ isOn: Binding<Bool>, _ section: ToolSectionID) -> some View {
+        Toggle(title, isOn: tracking(isOn, section: section))
+            .toggleStyle(.switch)
+    }
+
+    private func toolGrid(minimum: CGFloat, _ items: [ToolItem], section: ToolSectionID) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: Theme.Spacing.sm)],
+                  spacing: Theme.Spacing.sm) {
+            ForEach(items) { item in
+                ToolButton(title: item.title, icon: item.icon, state: actionState(item.id), tint: tint,
+                           role: item.action == nil ? .destructive : nil) {
+                    if let action = item.action {
+                        perform(section: section, actionID: item.id, action: action)
+                    } else {
+                        confirmEmptyTrash()
+                    }
                 }
             }
         }
     }
 
-    private var utilitiesCard: some View {
-        ToolSection(
-            title: "Utilities",
-            subtitle: "Small system actions with results kept beside their owner.",
-            icon: "switch.2",
-            tint: tint,
-            isActive: activeSection == .utilities,
-            result: result(for: .utilities),
-            cancellationMessage: cancellation(for: .utilities)
-        ) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: Theme.Spacing.sm)],
-                      spacing: Theme.Spacing.sm) {
-                ToolButton(title: "Clear Clipboard", icon: "clipboard",
-                           state: actionState("clearClipboard"), tint: tint) {
-                    perform(section: .utilities, actionID: "clearClipboard", action: .clearClipboard)
-                }
-                ToolButton(title: "Sleep Displays", icon: "display",
-                           state: actionState("sleepDisplays"), tint: tint) {
-                    perform(section: .utilities, actionID: "sleepDisplays", action: .sleepDisplays)
-                }
-                ToolButton(title: "Eject Disks", icon: "externaldrive.badge.eject",
-                           state: actionState("ejectDisks"), tint: tint) {
-                    perform(section: .utilities, actionID: "ejectDisks", action: .ejectDisks)
-                }
-                ToolButton(title: "Empty Trash…", icon: "trash",
-                           state: actionState("emptyTrash"), tint: tint, role: .destructive) {
-                    guard powerTools.runningActionID == nil else { return }
-                    activeSection = .utilities
-                    activeActionID = "emptyTrash"
-                    cancellationMessage = nil
-                    powerTools.clearResult()
-                    showEmptyTrashConfirmation = true
-                }
-            }
-        }
+    /// Empty Trash is the one tool that confirms first; it claims its section
+    /// and button so the outcome lands beside it either way.
+    private func confirmEmptyTrash() {
+        guard powerTools.runningActionID == nil else { return }
+        activeSection = .utilities
+        activeActionID = "emptyTrash"
+        cancellationMessage = nil
+        powerTools.clearResult()
+        showEmptyTrashConfirmation = true
     }
 
     private func tracking<Value>(_ binding: Binding<Value>, section: ToolSectionID) -> Binding<Value> {
@@ -400,14 +322,6 @@ struct PowerToolsView: View {
         }
     }
 
-    private func result(for section: ToolSectionID) -> PowerToolResult? {
-        activeSection == section ? powerTools.lastResult : nil
-    }
-
-    private func cancellation(for section: ToolSectionID) -> String? {
-        activeSection == section ? cancellationMessage : nil
-    }
-
     private func requestAccessibility() {
         permissionHandoffPending = true
         powerTools.refreshAccessibility(prompt: true)
@@ -436,6 +350,43 @@ private enum ToolSectionID: Hashable {
     case safety
     case finder
     case utilities
+}
+
+/// One action button in a Power Tools grid. A nil `action` marks the
+/// destructive Empty Trash tool, which confirms before it runs.
+private struct ToolItem: Identifiable {
+    let id: String
+    let title: String
+    let icon: String
+    let action: PowerToolAction?
+
+    static let windows = [
+        ToolItem(id: "hideAll", title: "Hide All", icon: "rectangle.compress.vertical", action: .hideAllWindows),
+        ToolItem(id: "isolate", title: "Isolate", icon: "rectangle.on.rectangle.slash", action: .isolateFrontWindow),
+        ToolItem(id: "minimizeAll", title: "Minimize All", icon: "arrow.down.right.and.arrow.up.left",
+                 action: .minimizeAllWindows)
+    ]
+
+    static let finder = [
+        ToolItem(id: "newText", title: "New Text File", icon: "doc.badge.plus",
+                 action: .newFinderTextFile(markdown: false)),
+        ToolItem(id: "newMarkdown", title: "New Markdown", icon: "doc.plaintext",
+                 action: .newFinderTextFile(markdown: true)),
+        ToolItem(id: "copyPaths", title: "Copy Paths", icon: "doc.on.doc", action: .copyFinderPaths),
+        ToolItem(id: "copyHash", title: "Copy SHA-256", icon: "number", action: .copyFinderSHA256),
+        ToolItem(id: "terminal", title: "Open Terminal", icon: "terminal", action: .openFinderTerminal),
+        ToolItem(id: "copyTo", title: "Copy To", icon: "arrowshape.turn.up.right",
+                 action: .copyFinderSelectionToFolder),
+        ToolItem(id: "moveTo", title: "Move To", icon: "arrow.right.doc.on.clipboard",
+                 action: .moveFinderSelectionToFolder)
+    ]
+
+    static let utilities = [
+        ToolItem(id: "clearClipboard", title: "Clear Clipboard", icon: "clipboard", action: .clearClipboard),
+        ToolItem(id: "sleepDisplays", title: "Sleep Displays", icon: "display", action: .sleepDisplays),
+        ToolItem(id: "ejectDisks", title: "Eject Disks", icon: "externaldrive.badge.eject", action: .ejectDisks),
+        ToolItem(id: "emptyTrash", title: "Empty Trash…", icon: "trash", action: nil)
+    ]
 }
 
 private struct ToolSection<Content: View>: View {
@@ -510,7 +461,7 @@ private struct ToolButton: View {
     let action: () -> Void
 
     var body: some View {
-        WorkflowPhaseHost(phase: phase) {
+        WorkflowPhaseHost(phase: state) {
             content
         }
     }
@@ -558,15 +509,6 @@ private struct ToolButton: View {
         }
     }
 
-    private var phase: ToolButtonPhase {
-        switch state {
-        case .idle: return .idle
-        case .working: return .working
-        case .success: return .success
-        case .failure: return .failure
-        }
-    }
-
     private var label: String {
         switch state {
         case .idle: title
@@ -584,13 +526,6 @@ private struct ToolButton: View {
         case .idle, .working: return tint
         }
     }
-}
-
-private enum ToolButtonPhase: Hashable {
-    case idle
-    case working
-    case success
-    case failure
 }
 
 private struct ToolResultBanner: View {

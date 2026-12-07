@@ -51,6 +51,20 @@ final class Track4FeaturesPerfTests: XCTestCase {
         XCTAssertEqual(merged.skipped, sequential.skipped)
         XCTAssertEqual(merged.skipped.count, 25)
     }
+
+    @MainActor
+    func testActivityGroupsAreRerankedWhenEachInputChanges() {
+        let vm = ActivityViewModel()
+        vm.consumers = [ProcUsage(id: 1, name: "Alpha", cpu: 1, mem: 9),
+                        ProcUsage(id: 2, name: "Beta", cpu: 9, mem: 1)]
+        XCTAssertEqual(vm.groups.map(\.name), ["Beta", "Alpha"])
+        vm.sortByMemory = true
+        XCTAssertEqual(vm.groups.map(\.name), ["Alpha", "Beta"])
+        vm.query = "beta"
+        XCTAssertEqual(vm.groups.map(\.name), ["Beta"])
+        vm.query = ""
+        XCTAssertEqual(vm.visibleGroups.count, 2)
+    }
 }
 
 private actor IndexRecorder {

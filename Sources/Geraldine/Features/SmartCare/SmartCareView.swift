@@ -388,9 +388,7 @@ struct SmartCareView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(GeraldineMotion.animation(.standard,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: scanning)
+        .geraldineAnimation(.standard, value: scanning)
     }
 
     private var resultsContent: some View {
@@ -578,9 +576,7 @@ private struct SmartCareScoreHero: View {
                                                     reduceMotion: reduceMotion || !surfaceActive),
                     value: scanRotation
                 )
-                .animation(GeraldineMotion.animation(.emphasis,
-                                                      reduceMotion: reduceMotion || !surfaceActive),
-                           value: ringProgress)
+                .geraldineAnimation(.emphasis, value: ringProgress)
 
             if isScanning {
                 Image(systemName: "checkmark.seal.fill")
@@ -602,9 +598,7 @@ private struct SmartCareScoreHero: View {
             }
         }
         .frame(width: 180, height: 180)
-        .animation(GeraldineMotion.animation(.standard,
-                                             reduceMotion: reduceMotion || !surfaceActive),
-                   value: phase)
+        .geraldineAnimation(.standard, value: phase)
         .onAppear { updateActivity() }
         .onDisappear {
             scanRotation = -90

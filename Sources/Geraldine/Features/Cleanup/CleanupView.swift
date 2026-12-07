@@ -93,8 +93,7 @@ struct ScanningState: View {
 /// A neutral return from a cancelled destructive confirmation. It confirms
 /// the user's choice without borrowing warning or success semantics.
 struct CancellationReturnNotice: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+    private let motion = MotionGate()
 
     let message: String
 
@@ -115,9 +114,7 @@ struct CancellationReturnNotice: View {
             Theme.decorativeFill(Color.secondary, strength: .subtle),
             in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         )
-        .transition(GeraldineMotion.stateTransition(
-            reduceMotion: reduceMotion || !surfaceActive
-        ))
+        .transition(GeraldineMotion.stateTransition(reduceMotion: motion.isReduced))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(message)
     }

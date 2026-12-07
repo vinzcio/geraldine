@@ -3,18 +3,21 @@ import SwiftUI
 
 @MainActor
 final class ActivityViewModel: ObservableObject {
-    @Published var consumers: [ProcUsage] = []
-    @Published var sortByMemory = false
+    @Published var consumers: [ProcUsage] = [] { didSet { rerank() } }
+    @Published var sortByMemory = false { didSet { rerank() } }
+    @Published var query = "" { didSet { rerank() } }
+    @Published var showsAll = false
+    @Published private(set) var hasSampled = false
+    /// Ranked once per input change: the page re-renders on every 1 Hz monitor
+    /// tick, but samples land every 3 s, so grouping per render was wasted work.
+    @Published private(set) var groups: [ProcessGroup] = []
+
     private var timer: Timer?
     private var sampleTask: Task<Void, Never>?
     private var lifecycleID = UUID()
 
-    @Published var query = ""
-    @Published var showsAll = false
-    @Published private(set) var hasSampled = false
-
-    var groups: [ProcessGroup] {
-        ProcessGroup.ranked(consumers, byMemory: sortByMemory, query: query)
+    private func rerank() {
+        groups = ProcessGroup.ranked(consumers, byMemory: sortByMemory, query: query)
     }
 
     var visibleGroups: [ProcessGroup] {
