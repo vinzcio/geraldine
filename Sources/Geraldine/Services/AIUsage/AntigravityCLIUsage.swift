@@ -40,12 +40,16 @@ struct AntigravityCLIUsage: AntigravityUsageReading {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let exit = ProcessExitSignal(process)
         do { try process.run() } catch {
             return .failed(.antigravity, message: "Could not run Antigravity CLI usage.")
         }
         let deadline = Date().addingTimeInterval(timeout)
         let data = Self.output(of: process, from: output, until: deadline)
-        guard Self.exited(process, by: deadline) else {
+        // One still running at the deadline is stopped (SIGTERM, then SIGKILL
+        // after two seconds) and reaped.
+        guard exit.wait(until: deadline) else {
+            AgentCLI.stop(process, exit: exit, grace: 2)
             return .failed(.antigravity, message: "Antigravity CLI did not answer within \(Int(timeout)) seconds.")
         }
         guard process.terminationStatus == 0 else {
@@ -81,19 +85,6 @@ struct AntigravityCLIUsage: AntigravityUsageReading {
             data.append(contentsOf: buffer[0..<count])
         }
         return data
-    }
-
-    /// Waits for agy to exit by the deadline. One still running then is
-    /// stopped (SIGTERM, then SIGKILL after two seconds) and reaped.
-    private static func exited(_ process: Process, by deadline: Date) -> Bool {
-        while process.isRunning && Date() < deadline { usleep(50_000) }
-        guard process.isRunning else { return true }
-        process.terminate()
-        let grace = Date().addingTimeInterval(2)
-        while process.isRunning && Date() < grace { usleep(50_000) }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        process.waitUntilExit()
-        return false
     }
 
     /// agy reports a failed check as JSON on stdout and exits 1:

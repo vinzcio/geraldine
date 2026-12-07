@@ -1,5 +1,6 @@
-import Foundation
 import AppKit
+import Foundation
+import IOKit
 
 /// One device attached to this Mac — an external drive, a Bluetooth peripheral,
 /// or a USB-connected iPhone/iPad. Mirrors CleanMyMac's "Connected Devices" module
@@ -180,9 +181,7 @@ final class DeviceMonitor: ObservableObject {
     }
 
     nonisolated static func scanAllDevices() async -> [ConnectedDevice] {
-        let drives = scanDrives()
-        let profile = scanSystemProfiler()    // Bluetooth + USB iOS in one call
-        return drives + profile.ios + profile.bluetooth
+        scanDrives() + scanUSBiOSDevices() + scanBluetooth()
     }
 
     // MARK: - External drives
@@ -214,17 +213,54 @@ final class DeviceMonitor: ObservableObject {
         return out
     }
 
-    // MARK: - Bluetooth + USB (system_profiler)
+    // MARK: - USB iPhone/iPad (IO registry)
 
-    nonisolated private static func scanSystemProfiler()
-        -> (bluetooth: [ConnectedDevice], ios: [ConnectedDevice]) {
-        let r = Shell.run("/usr/sbin/system_profiler",
-                          ["SPBluetoothDataType", "SPUSBDataType", "-json"])
+    /// USB devices straight from the IO registry. System Information's USB
+    /// report is both slow and empty on recent macOS releases.
+    nonisolated private static func scanUSBiOSDevices() -> [ConnectedDevice] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &iterator)
+                == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var devices: [(name: String, serial: String?)] = []
+        while case let device = IOIteratorNext(iterator), device != IO_OBJECT_NULL {
+            defer { IOObjectRelease(device) }
+            func string(_ keys: String...) -> String? {
+                for key in keys {
+                    if let value = IORegistryEntryCreateCFProperty(device, key as CFString, kCFAllocatorDefault, 0)?
+                        .takeRetainedValue() as? String, !value.isEmpty { return value }
+                }
+                return nil
+            }
+            devices.append((string("USB Product Name", "kUSBProductString") ?? "",
+                            string("USB Serial Number", "kUSBSerialNumberString")))
+        }
+        return iOSDevices(in: devices)
+    }
+
+    /// Phones, tablets and iPods among USB devices, one entry per serial number.
+    nonisolated static func iOSDevices(in devices: [(name: String, serial: String?)]) -> [ConnectedDevice] {
+        var seen = Set<String>()
+        return devices.compactMap { device in
+            let lower = device.name.lowercased()
+            guard lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod") else { return nil }
+            let id = "ios:\(device.serial ?? device.name)"
+            guard seen.insert(id).inserted else { return nil }
+            return ConnectedDevice(id: id, name: device.name, kind: .iosDevice, battery: nil,
+                                   detail: "Connected Via USB", volumeURL: nil)
+        }
+    }
+
+    // MARK: - Bluetooth (system_profiler)
+
+    /// Peripheral battery levels come from bluetoothd, which only System
+    /// Information exposes without a Bluetooth privacy grant.
+    nonisolated private static func scanBluetooth() -> [ConnectedDevice] {
+        let r = Shell.run("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"])
         guard r.status == 0,
-              let data = r.output.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return ([], []) }
-        return (parseBluetooth(root), parseUSB(root))
+              let root = try? JSONSerialization.jsonObject(with: Data(r.stdout.utf8)) as? [String: Any]
+        else { return [] }
+        return parseBluetooth(root)
     }
 
     nonisolated private static func parseBluetooth(_ root: [String: Any]) -> [ConnectedDevice] {
@@ -264,30 +300,5 @@ final class DeviceMonitor: ObservableObject {
         let digits = raw.trimmingCharacters(in: CharacterSet(charactersIn: "% "))
         guard let value = Double(digits) else { return nil }
         return max(0, min(1, value / 100))
-    }
-
-    nonisolated private static func parseUSB(_ root: [String: Any]) -> [ConnectedDevice] {
-        guard let controllers = root["SPUSBDataType"] as? [[String: Any]] else { return [] }
-        var found: [ConnectedDevice] = []
-        var seen = Set<String>()
-        func walk(_ items: [[String: Any]]) {
-            for item in items {
-                let name = (item["_name"] as? String) ?? ""
-                let lower = name.lowercased()
-                if lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod") {
-                    let id = "ios:\((item["serial_num"] as? String) ?? name)"
-                    if seen.insert(id).inserted {
-                        found.append(ConnectedDevice(id: id, name: name, kind: .iosDevice,
-                                                     battery: nil, detail: "Connected Via USB",
-                                                     volumeURL: nil))
-                    }
-                }
-                if let children = item["_items"] as? [[String: Any]] { walk(children) }
-            }
-        }
-        for controller in controllers {
-            if let items = controller["_items"] as? [[String: Any]] { walk(items) }
-        }
-        return found
     }
 }

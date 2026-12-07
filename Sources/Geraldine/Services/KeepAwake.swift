@@ -15,44 +15,22 @@ enum KeepAwakeDuration: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var seconds: TimeInterval? {
+    private var spec: (seconds: TimeInterval?, label: String, shortLabel: String) {
         switch self {
-        case .tenMinutes: return 10 * 60
-        case .thirtyMinutes: return 30 * 60
-        case .oneHour: return 60 * 60
-        case .twoHours: return 2 * 60 * 60
-        case .fourHours: return 4 * 60 * 60
-        case .eightHours: return 8 * 60 * 60
-        case .twelveHours: return 12 * 60 * 60
-        case .indefinitely: return nil
+        case .tenMinutes: return (10 * 60, "10 Minutes", "10m")
+        case .thirtyMinutes: return (30 * 60, "30 Minutes", "30m")
+        case .oneHour: return (60 * 60, "1 Hour", "1h")
+        case .twoHours: return (2 * 60 * 60, "2 Hours", "2h")
+        case .fourHours: return (4 * 60 * 60, "4 Hours", "4h")
+        case .eightHours: return (8 * 60 * 60, "8 Hours", "8h")
+        case .twelveHours: return (12 * 60 * 60, "12 Hours", "12h")
+        case .indefinitely: return (nil, "Indefinitely", "∞")
         }
     }
 
-    var label: String {
-        switch self {
-        case .tenMinutes: return "10 Minutes"
-        case .thirtyMinutes: return "30 Minutes"
-        case .oneHour: return "1 Hour"
-        case .twoHours: return "2 Hours"
-        case .fourHours: return "4 Hours"
-        case .eightHours: return "8 Hours"
-        case .twelveHours: return "12 Hours"
-        case .indefinitely: return "Indefinitely"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .tenMinutes: return "10m"
-        case .thirtyMinutes: return "30m"
-        case .oneHour: return "1h"
-        case .twoHours: return "2h"
-        case .fourHours: return "4h"
-        case .eightHours: return "8h"
-        case .twelveHours: return "12h"
-        case .indefinitely: return "∞"
-        }
-    }
+    var seconds: TimeInterval? { spec.seconds }
+    var label: String { spec.label }
+    var shortLabel: String { spec.shortLabel }
 
     static func matching(seconds: TimeInterval?) -> KeepAwakeDuration? {
         guard let seconds else { return .indefinitely }

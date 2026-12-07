@@ -61,11 +61,13 @@ struct AIHistoryReader: Sendable {
         let roots = directory.map { [$0] } ?? directories(identity)
         var records: [AIHistoryRecord] = [], seenPaths = Set<String>(), failures = 0, found = false
         let fm = FileManager.default
+        let scope = "\(identity.provider.rawValue)|\(identity.accountKey)|\(directory?.path ?? "")"
+        var parsed: [String: AIHistoryFileCache.Entry] = [:]
         for root in roots {
             try Task.checkCancellation()
             guard fm.fileExists(atPath: root.path) else { continue }
             found = true
-            guard let files = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [], errorHandler: { _, _ in failures += 1; return true }) else { failures += 1; continue }
+            guard let files = fm.enumerator(at: root, includingPropertiesForKeys: Array(Self.fileKeys), options: [], errorHandler: { _, _ in failures += 1; return true }) else { failures += 1; continue }
             var candidates: [URL] = []
             for case let file as URL in files {
                 try Task.checkCancellation()
@@ -80,31 +82,66 @@ struct AIHistoryReader: Sendable {
             }
             for file in candidates {
                 try Task.checkCancellation()
+                // An unchanged file contributes exactly what it did last time.
+                let stamp = Self.stamp(file)
+                if let stamp, let cached = AIHistoryFileCache.shared.entry(scope: scope, path: file.path), cached.stamp == stamp {
+                    records += cached.records
+                    failures += cached.failures
+                    parsed[file.path] = cached
+                    continue
+                }
+                var fileRecords: [AIHistoryRecord] = [], fileFailures = 0
                 do {
-                    if file.pathExtension == "db", identity.provider == .antigravity {
-                        records += try AntigravityHistory.read(file)
-                    } else if file.pathExtension == "db", identity.provider == .opencode, file.lastPathComponent.hasPrefix("opencode") {
-                        records += try openCodeDatabase(file)
-                    } else if file.pathExtension == "json", identity.provider == .opencode, file.path.contains("/storage/message/") {
-                        var parser = AIHistoryParser(provider: .opencode)
-                        if let row = AIUsageJSON.object(from: try Data(contentsOf: file)) { records += parser.parse(row) }
-                        else { failures += 1 }
-                    } else if file.pathExtension == "jsonl", identity.provider != .opencode,
-                              identity.provider != .antigravity,
-                              identity.provider != .grok || file.lastPathComponent == "updates.jsonl",
-                              identity.provider != .muse || file.lastPathComponent == "session.jsonl" {
-                        var parser = AIHistoryParser(provider: identity.provider)
-                        try Self.lines(file) { line in
-                            guard let row = AIUsageJSON.object(from: line) else { failures += 1; return }
-                            records += parser.parse(row)
-                        }
-                        failures += parser.malformed
+                    try parse(file, provider: identity.provider, into: &fileRecords, failures: &fileFailures)
+                    if let stamp {
+                        parsed[file.path] = AIHistoryFileCache.Entry(stamp: stamp, records: fileRecords, failures: fileFailures)
                     }
                 } catch is CancellationError { throw CancellationError() }
-                catch { failures += 1 }
+                catch { fileFailures += 1 }
+                records += fileRecords
+                failures += fileFailures
             }
         }
+        // Only files seen in this complete read stay cached for the scope.
+        AIHistoryFileCache.shared.replace(scope: scope, with: parsed)
         return AIHistoryRead(records: Self.deduplicate(records, merge: identity.provider == .antigravity), source: "\(identity.provider.title) local history", notice: !found ? "Local history unavailable. Choose its history folder if it is stored elsewhere." : failures > 0 ? "Partial history: \(failures) unreadable or invalid records/sources were skipped." : nil)
+    }
+
+    private static let fileKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
+
+    /// Modification time and size of a history file, plus its SQLite write-ahead
+    /// log, which can change while the main database file does not.
+    private static func stamp(_ file: URL) -> [Double]? {
+        func parts(_ url: URL) -> [Double]? {
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let modified = values.contentModificationDate, let size = values.fileSize else { return nil }
+            return [modified.timeIntervalSinceReferenceDate, Double(size)]
+        }
+        guard let main = parts(file) else { return nil }
+        guard file.pathExtension == "db" else { return main }
+        return main + (parts(URL(fileURLWithPath: file.path + "-wal")) ?? [0, 0])
+    }
+
+    private func parse(_ file: URL, provider: AICodingProvider, into records: inout [AIHistoryRecord], failures: inout Int) throws {
+        if file.pathExtension == "db", provider == .antigravity {
+            records += try AntigravityHistory.read(file)
+        } else if file.pathExtension == "db", provider == .opencode, file.lastPathComponent.hasPrefix("opencode") {
+            records += try openCodeDatabase(file)
+        } else if file.pathExtension == "json", provider == .opencode, file.path.contains("/storage/message/") {
+            var parser = AIHistoryParser(provider: .opencode)
+            if let row = AIUsageJSON.object(from: try Data(contentsOf: file)) { records += parser.parse(row) }
+            else { failures += 1 }
+        } else if file.pathExtension == "jsonl", provider != .opencode,
+                  provider != .antigravity,
+                  provider != .grok || file.lastPathComponent == "updates.jsonl",
+                  provider != .muse || file.lastPathComponent == "session.jsonl" {
+            var parser = AIHistoryParser(provider: provider)
+            try Self.lines(file) { line in
+                guard let row = AIUsageJSON.object(from: line) else { failures += 1; return }
+                records += parser.parse(row)
+            }
+            failures += parser.malformed
+        }
     }
 
     static func lines(_ file: URL, consume: (Data) throws -> Void) throws {
@@ -170,6 +207,29 @@ struct AIHistoryReader: Sendable {
 }
 
 enum HistoryReadError: Error { case invalid }
+
+/// Parsed usage records per history file, keyed by modification time and size,
+/// so a warm refresh re-parses only files that changed. In memory only: raw
+/// transcript records are never written to disk.
+final class AIHistoryFileCache: @unchecked Sendable {
+    struct Entry {
+        var stamp: [Double]
+        var records: [AIHistoryRecord]
+        var failures: Int
+    }
+
+    static let shared = AIHistoryFileCache()
+    private let lock = NSLock()
+    private var scopes: [String: [String: Entry]] = [:]
+
+    func entry(scope: String, path: String) -> Entry? {
+        lock.withLock { scopes[scope]?[path] }
+    }
+
+    func replace(scope: String, with entries: [String: Entry]) {
+        lock.withLock { scopes[scope] = entries }
+    }
+}
 
 final class HistoryDatabase {
     private var db: OpaquePointer?

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -1575,14 +1576,14 @@ final class FinderPowerToolsService {
         let output = await PowerToolsEffectRunner.run {
             var lines: [String] = []
             for url in urls {
-                let result = Shell.run("/usr/bin/shasum", ["-a", "256", url.path])
-                guard result.status == 0 else {
+                guard let digest = Self.sha256Hex(of: url) else {
                     return PasteboardEffectOutput(
                         result: .failure("Checksum failed for \(url.lastPathComponent)."),
                         text: nil
                     )
                 }
-                lines.append(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+                // Same line format as `shasum -a 256`.
+                lines.append("\(digest)  \(url.path)")
             }
             return PasteboardEffectOutput(
                 result: .success("Copied SHA-256 for \(urls.count) file\(urls.count == 1 ? "" : "s")."),
@@ -1596,16 +1597,35 @@ final class FinderPowerToolsService {
         return output.result
     }
 
+    /// Streams the file through CryptoKit in 1 MiB reads; nil when unreadable.
+    static func sha256Hex(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        do {
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return nil
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     @MainActor
     func openTerminalHere() async -> PowerToolResult {
         guard let directory = Self.frontFinderDirectory() else {
             return .failure("Could not find the current Finder folder.")
         }
-        return await PowerToolsEffectRunner.run {
-            let status = Shell.run("/usr/bin/open", ["-a", "Terminal", directory.path]).status
-            return status == 0
-                ? PowerToolResult.success("Opened Terminal in \(directory.lastPathComponent).")
-                : PowerToolResult.failure("Could not open Terminal.")
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+            return .failure("Could not open Terminal.")
+        }
+        do {
+            _ = try await NSWorkspace.shared.open([directory], withApplicationAt: terminal,
+                                                  configuration: NSWorkspace.OpenConfiguration())
+            return .success("Opened Terminal in \(directory.lastPathComponent).")
+        } catch {
+            return .failure("Could not open Terminal.")
         }
     }
 
@@ -1662,12 +1682,13 @@ final class FinderPowerToolsService {
             open selectedItems
         end tell
         """
-        let result = Shell.run("/usr/bin/osascript", ["-e", script])
-        if result.status == 0 {
-            let output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            return output == "No Finder selection." ? .warning(output) : .success("Opened Finder selection.")
+        switch runAppleScript(script) {
+        case .success(let output):
+            let text = output.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text == "No Finder selection." ? .warning("No Finder selection.") : .success("Opened Finder selection.")
+        case .failure(let message):
+            return .failure("Could not open Finder selection: \(shortErrorText(message))")
         }
-        return .failure("Could not open Finder selection: \(shortErrorText(result.output))")
     }
 
     @MainActor
@@ -1707,10 +1728,24 @@ final class FinderPowerToolsService {
             return output
         end tell
         """
-        let appleScript = NSAppleScript(source: script)
-        var error: NSDictionary?
-        guard let descriptor = appleScript?.executeAndReturnError(&error) else { return [] }
+        guard case .success(let descriptor) = runAppleScript(script) else { return [] }
         return decodeSelectedFileURLs(from: descriptor)
+    }
+
+    /// Runs Finder scripts in process; spawning `osascript` costs a fork per call.
+    @MainActor
+    private static func runAppleScript(_ source: String) -> AppleScriptOutcome {
+        guard let script = NSAppleScript(source: source) else { return .failure("") }
+        var error: NSDictionary?
+        let descriptor = script.executeAndReturnError(&error)
+        // Check the error first: a failed run hands back a null descriptor.
+        if let error { return .failure(error[NSAppleScript.errorMessage] as? String ?? "") }
+        return .success(descriptor)
+    }
+
+    private enum AppleScriptOutcome {
+        case success(NSAppleEventDescriptor)
+        case failure(String)
     }
 
     static func decodeSelectedFileURLs(from descriptor: NSAppleEventDescriptor) -> [URL] {
@@ -1736,10 +1771,10 @@ final class FinderPowerToolsService {
             return POSIX path of targetFolder
         end tell
         """
-        let result = Shell.run("/usr/bin/osascript", ["-e", script])
-        guard result.status == 0 else { return nil }
-        let path = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return path.isEmpty ? nil : URL(fileURLWithPath: path)
+        guard case .success(let output) = runAppleScript(script),
+              let path = output.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path)
     }
 
     private static func transfer(_ urls: [URL], to destination: URL, copy: Bool) -> PowerToolResult {
@@ -1813,6 +1848,8 @@ final class SystemPowerToolsService {
         }
     }
 
+    /// Ejects through the same workspace call the Devices page uses, without
+    /// spawning `diskutil` per volume.
     @MainActor
     func ejectAllDisks() async -> PowerToolResult {
         await PowerToolsEffectRunner.run {
@@ -1824,8 +1861,12 @@ final class SystemPowerToolsService {
             for url in urls {
                 let values = try? url.resourceValues(forKeys: Set(keys))
                 guard values?.volumeIsEjectable == true || values?.volumeIsRemovable == true else { continue }
-                let result = Shell.run("/usr/sbin/diskutil", ["eject", url.path])
-                if result.status == 0 { ejected += 1 } else { failed += 1 }
+                do {
+                    try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+                    ejected += 1
+                } catch {
+                    failed += 1
+                }
             }
             if ejected == 0 && failed == 0 {
                 return PowerToolResult.warning("No ejectable disks found.")
