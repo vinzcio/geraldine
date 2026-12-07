@@ -419,22 +419,8 @@ final class WidgetLayoutStore: ObservableObject {
     /// (hidden when absent) so a partial payload can never leave the popover or
     /// the menu-bar metric without a usable tile.
     func replaceItems(_ replacements: [WidgetItem]) {
-        var seen = Set<WidgetKind>()
-        var next = replacements.filter { seen.insert($0.kind).inserted }
-        guard !next.isEmpty else { return }
-        for kind in MetricKind.allCases where !seen.contains(.metric(kind)) {
-            next.append(Self.defaultItem(for: .metric(kind)))
-        }
-        if !seen.contains(.keepAwake) {
-            next.append(Self.defaultItem(for: .keepAwake))
-        }
-        if !seen.contains(.calendar) {
-            next.append(Self.defaultItem(for: .calendar))
-        }
-        for provider in AICodingProvider.allCases where !seen.contains(.aiUsage(provider)) {
-            next.append(Self.defaultItem(for: .aiUsage(provider)))
-        }
-        items = next
+        guard !replacements.isEmpty else { return }
+        items = Self.completed(replacements)
         persist()
     }
 
@@ -445,8 +431,11 @@ final class WidgetLayoutStore: ObservableObject {
         if changed { committedItemsDidChange.send() }
     }
 
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
     private static func save(_ items: [WidgetItem], key: String, defaults: UserDefaults) {
-        guard let data = try? JSONEncoder().encode(items) else { return }
+        guard let data = try? encoder.encode(items) else { return }
         defaults.set(data, forKey: key)
     }
 
@@ -479,7 +468,7 @@ final class WidgetLayoutStore: ObservableObject {
         defaults: UserDefaults
     ) -> [WidgetItem]? {
         guard let data = defaults.data(forKey: key),
-              let stored = try? JSONDecoder().decode([StoredItem].self, from: data) else { return nil }
+              let stored = try? decoder.decode([StoredItem].self, from: data) else { return nil }
         let decoded = stored.compactMap { item -> WidgetItem? in
             guard let kind = WidgetKind(id: item.kind) else { return nil }
             var size = WidgetSize(rawValue: item.size) ?? defaultItem(for: kind).size
@@ -492,21 +481,20 @@ final class WidgetLayoutStore: ObservableObject {
             return WidgetItem(kind, size, isShown: item.isShown ?? true)
         }
         guard !decoded.isEmpty else { return nil }
-        // Drop duplicates and append any newly-added widgets (including Keep Awake,
-        // for layouts saved before it existed) so the layout stays valid across updates.
+        return completed(decoded)
+    }
+
+    /// Drops duplicate kinds and appends every widget this build knows about that is
+    /// missing (including Keep Awake, for layouts saved before it existed), with its
+    /// default size and visibility, so the layout stays valid across updates.
+    private static func completed(_ items: [WidgetItem]) -> [WidgetItem] {
         var seen = Set<WidgetKind>()
-        var result = decoded.filter { seen.insert($0.kind).inserted }
-        for kind in MetricKind.allCases where !seen.contains(.metric(kind)) {
-            result.append(defaultItem(for: .metric(kind)))
-        }
-        if !seen.contains(.keepAwake) {
-            result.append(defaultItem(for: .keepAwake))
-        }
-        if !seen.contains(.calendar) {
-            result.append(defaultItem(for: .calendar))
-        }
-        for provider in AICodingProvider.allCases where !seen.contains(.aiUsage(provider)) {
-            result.append(defaultItem(for: .aiUsage(provider)))
+        var result = items.filter { seen.insert($0.kind).inserted }
+        let knownKinds = MetricKind.allCases.map { WidgetKind.metric($0) }
+            + [.keepAwake, .calendar]
+            + AICodingProvider.allCases.map { WidgetKind.aiUsage($0) }
+        for kind in knownKinds where !seen.contains(kind) {
+            result.append(defaultItem(for: kind))
         }
         return result
     }

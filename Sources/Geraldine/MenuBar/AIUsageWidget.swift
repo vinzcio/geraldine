@@ -106,11 +106,7 @@ struct AIUsageTile: View {
         VStack(alignment: .leading, spacing: 4) {
             tileHeader(nameFont: .caption2.weight(.semibold), markSize: 16)
             Spacer(minLength: 0)
-            if snapshot.hasDisplayableUsage {
-                dataBlock(percentSize: 22, percentMarkSize: 11)
-            } else {
-                statusLine
-            }
+            usageContent(percentSize: 22, percentMarkSize: 11)
         }
     }
 
@@ -121,11 +117,7 @@ struct AIUsageTile: View {
                 actionRow
             }
             Spacer(minLength: 0)
-            if snapshot.hasDisplayableUsage {
-                dataBlock(percentSize: 26, percentMarkSize: 13)
-            } else {
-                statusLine
-            }
+            usageContent(percentSize: 26, percentMarkSize: 13)
         }
     }
 
@@ -141,11 +133,7 @@ struct AIUsageTile: View {
                 }
                 actionRow
             }
-            if snapshot.hasDisplayableUsage {
-                dataBlock(percentSize: 26, percentMarkSize: 13)
-            } else {
-                statusLine
-            }
+            usageContent(percentSize: 26, percentMarkSize: 13)
         }
     }
 
@@ -161,9 +149,12 @@ struct AIUsageTile: View {
         }
     }
 
+    /// The quota readout once usage is known; until then, the status line.
     @ViewBuilder
-    private func dataBlock(percentSize: CGFloat, percentMarkSize: CGFloat) -> some View {
-        if provider == .antigravity {
+    private func usageContent(percentSize: CGFloat, percentMarkSize: CGFloat) -> some View {
+        if !snapshot.hasDisplayableUsage {
+            statusLine
+        } else if provider == .antigravity {
             antigravityQuotas
         } else if usesTimeWindowRows {
             if size == .large {
@@ -389,15 +380,7 @@ struct AIUsageTile: View {
                     font: .caption2
                 )
                 Spacer(minLength: 0)
-                HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text("\(Int(window.remainingPercent.rounded()))")
-                        .font(.rounded(16, .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(UsageRemainingRing.numeralColor(for: window.remainingPercent))
-                    Text("%")
-                        .font(.rounded(10, .semibold))
-                        .foregroundStyle(.secondary)
-                }
+                remainingHeadline(percent: window.remainingPercent, percentSize: 16, percentMarkSize: 10)
             }
             UsageRemainingBar(remaining: window.remainingPercent, tint: provider.tint, height: 4)
         }
@@ -407,40 +390,35 @@ struct AIUsageTile: View {
         let compact = size == .small
         switch snapshot.status {
         case .disconnected:
-            Text("Usage hidden")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            statusText("Usage hidden", tint: .secondary)
         case .needsSignIn:
-            Text(compact ? "Unavailable" : provider.usageUnavailableHint)
-                .font(.caption2)
-                .foregroundStyle(Theme.warn)
-                .lineLimit(compact ? 1 : 2)
+            statusText(compact ? "Unavailable" : provider.usageUnavailableHint,
+                       tint: Theme.warn, lineLimit: compact ? 1 : 2)
         case .loading:
-            Text(compact ? "Updating…" : "Updating remaining usage…")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            statusText(compact ? "Updating…" : "Updating remaining usage…", tint: .secondary)
         case .ready:
             if let window = snapshot.headline {
-                Text(AIUsageResetText.caption(window, now: now, calendar: calendar) ?? "Remaining usage")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                statusText(AIUsageResetText.caption(window, now: now, calendar: calendar) ?? "Remaining usage",
+                           tint: .secondary)
             }
         case .error(let message):
-            Text(compact ? "Unavailable" : message)
-                .font(.caption2)
-                .foregroundStyle(Theme.bad)
-                .lineLimit(compact ? 1 : 2)
+            statusText(compact ? "Unavailable" : message, tint: Theme.bad, lineLimit: compact ? 1 : 2)
         }
+    }
+
+    /// Generic over the style so `.secondary` stays the hierarchical style, not `Color.secondary`.
+    private func statusText<Tint: ShapeStyle>(_ text: String, tint: Tint, lineLimit: Int = 1) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(tint)
+            .lineLimit(lineLimit)
     }
 
     @ViewBuilder private var actionRow: some View {
         HStack(spacing: 8) {
             switch snapshot.status {
             case .disconnected:
-                button("Show Usage") { connect() }
+                button("Show Usage") { state.connectAIUsage(identity) }
             case .needsSignIn:
                 button("Retry") { usage.connect(identity) }
             case .loading:
@@ -517,10 +495,6 @@ struct AIUsageTile: View {
                 .foregroundStyle(Theme.accent)
         }
         .buttonStyle(.quiet(Theme.accent, compact: true))
-    }
-
-    private func connect() {
-        state.connectAIUsage(identity)
     }
 
     var accessibilityText: String {
