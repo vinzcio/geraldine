@@ -5,8 +5,7 @@ struct PrivacyView: View {
 
     var body: some View {
         ScanCleanupFlow(
-            model: vm,
-            module: .privacy,
+            model: vm, module: .privacy,
             scanningLabel: "Checking Your Browsers",
             scanningIcon: Module.privacy.systemImage,
             emptyIcon: "checkmark.shield.fill",
@@ -23,50 +22,27 @@ struct PrivacyView: View {
             startScan: vm.scan,
             accessoryOnTop: true
         ) {
-            PrivacyStart(action: vm.scan)
-        } reviewAccessory: {
-            PrivacySelectionSummary(isSensitive: vm.selectedIncludesCookiesOrHistory)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-        }
-    }
-}
-
-private struct PrivacyStart: View {
-    let action: () -> Void
-
-    var body: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            WorkflowMark(state: .idle, tint: Module.privacy.tint,
-                         idleIcon: "hand.raised.fill", size: 96)
-            Text("Review Browser Traces")
-                .font(.rounded(20, .semibold))
-            Text("Caches are selected by default. Cookies and history stay off until you explicitly choose them, so Geraldine never signs you out by surprise.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
-
-            HStack(spacing: 10) {
-                ForEach(BrowserIdentity.allCases) { browser in
-                    if let url = browser.applicationURL {
-                        AppIconPlate(size: 38) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
-                                .resizable()
-                                .scaledToFit()
-                                .padding(3)
+            CenteredWorkflowState(
+                state: .idle, tint: Module.privacy.tint, icon: "hand.raised.fill",
+                markSize: 96, spacing: 18,
+                title: "Review Browser Traces", titleFont: .rounded(20, .semibold),
+                message: "Caches are selected by default. Cookies and history stay off until you explicitly choose them, so Geraldine never signs you out by surprise.",
+                messageFont: .callout, messageMaxWidth: 460
+            ) {
+                HStack(spacing: 10) {
+                    ForEach(BrowserIdentity.allCases) { browser in
+                        if let url = browser.applicationURL {
+                            FileIconPlate(url: url, size: 38).help(browser.rawValue)
                         }
-                        .help(browser.rawValue)
                     }
                 }
+                .frame(minHeight: 38)
+                PrimaryButton(title: "Scan Browsers", icon: "magnifyingglass", action: vm.scan)
             }
-            .frame(minHeight: 38)
-
-            PrimaryButton(title: "Scan Browsers", icon: "magnifyingglass", action: action)
-            Spacer()
+        } reviewAccessory: {
+            PrivacySelectionSummary(isSensitive: vm.selectedIncludesCookiesOrHistory)
+                .padding(.horizontal, 16).padding(.bottom, 8)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -74,26 +50,22 @@ private struct PrivacySelectionSummary: View {
     let isSensitive: Bool
 
     var body: some View {
+        let tint = isSensitive ? Theme.warn : Module.privacy.tint
         HStack(spacing: 10) {
-            ContextualSymbol(inactive: "shippingbox.fill",
-                             active: "exclamationmark.shield.fill",
-                             isActive: isSensitive,
-                             tint: isSensitive ? Theme.warn : Module.privacy.tint,
-                             size: 17)
+            ContextualSymbol(inactive: "shippingbox.fill", active: "exclamationmark.shield.fill",
+                             isActive: isSensitive, tint: tint, size: 17)
             VStack(alignment: .leading, spacing: 2) {
                 Text(isSensitive ? "Sensitive Browser Data Selected" : "Cache-Only Cleanup")
                     .font(.caption.weight(.semibold))
                 Text(isSensitive
                      ? "Cookies or history can sign you out or erase local records. Geraldine will confirm before cleaning."
                      : "Only disposable browser caches are selected. Cookies and history remain untouched.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
         }
         .padding(12)
-        .background((isSensitive ? Theme.warn : Module.privacy.tint).opacity(0.09),
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .geraldineAnimation(.standard, value: isSensitive)
     }
 }

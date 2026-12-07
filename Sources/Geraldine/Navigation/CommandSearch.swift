@@ -15,7 +15,7 @@ struct GeraldineCommand: Identifiable, Equatable {
     let keywords: String
     let action: Action
 
-    static var all: [Self] {
+    static let all: [Self] =
         Module.allCases.map { module in
             Self(id: module.rawValue, title: module.title, detail: module.subtitle,
                  systemImage: module.systemImage, keywords: "open show \(module.rawValue)", action: .module(module))
@@ -23,13 +23,14 @@ struct GeraldineCommand: Identifiable, Equatable {
             Self(id: "activity.\(section.rawValue)", title: "Show \(section.title)",
                  detail: "Inspect \(section.title.lowercased()) in Activity", systemImage: "waveform.path.ecg",
                  keywords: "usage chart history apps helpers \(section.rawValue)", action: .activity(section))
-        } + [Self(id: "refreshCodingUsage", title: "Refresh Coding Usage",
-                  detail: "Refresh accounts whose usage is already enabled", systemImage: "arrow.clockwise",
-                  keywords: "quota allowance claude codex cursor grok antigravity", action: .refreshCodingUsage),
-             Self(id: "checkForUpdates", title: "Check For Geraldine Updates",
-                  detail: "See whether a newer Geraldine is published", systemImage: "arrow.down.circle",
-                  keywords: "update upgrade version release new geraldine", action: .checkForUpdates)]
-    }
+        } + [
+            Self(id: "refreshCodingUsage", title: "Refresh Coding Usage",
+                 detail: "Refresh accounts whose usage is already enabled", systemImage: "arrow.clockwise",
+                 keywords: "quota allowance claude codex cursor grok antigravity", action: .refreshCodingUsage),
+            Self(id: "checkForUpdates", title: "Check For Geraldine Updates",
+                 detail: "See whether a newer Geraldine is published", systemImage: "arrow.down.circle",
+                 keywords: "update upgrade version release new geraldine", action: .checkForUpdates)
+        ]
 
     static func matching(_ query: String) -> [Self] {
         let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -74,15 +75,16 @@ struct CommandSearchView: View {
     private var results: [GeraldineCommand] { GeraldineCommand.matching(query) }
 
     var body: some View {
+        let results = self.results
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search pages and actions", text: $query)
                     .textFieldStyle(.plain).font(.title3)
                     .focused($searchFocused)
-                    .onSubmit { runSelected() }
-                    .onKeyPress(.downArrow) { move(1); return .handled }
-                    .onKeyPress(.upArrow) { move(-1); return .handled }
+                    .onSubmit { runSelected(in: results) }
+                    .onKeyPress(.downArrow) { move(1, in: results); return .handled }
+                    .onKeyPress(.upArrow) { move(-1, in: results); return .handled }
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             .padding(20)
@@ -91,26 +93,24 @@ struct CommandSearchView: View {
                 ScrollView {
                     LazyVStack(spacing: 4) {
                         ForEach(results) { command in
+                            let selected = selection == command.id
                             Button { run(command) } label: {
                                 HStack(spacing: 12) {
-                                    Image(systemName: command.systemImage)
-                                        .frame(width: 24).foregroundStyle(Theme.accent)
+                                    Image(systemName: command.systemImage).frame(width: 24).foregroundStyle(Theme.accent)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(command.title).font(.callout.weight(.medium))
                                         Text(command.detail).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    if selection == command.id {
-                                        Image(systemName: "return").font(.caption).foregroundStyle(.secondary)
-                                    }
+                                    if selected { Image(systemName: "return").font(.caption).foregroundStyle(.secondary) }
                                 }
                                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(selection == command.id ? Theme.accent.opacity(0.12) : .clear,
+                                .background(selected ? Theme.accent.opacity(0.12) : .clear,
                                             in: RoundedRectangle(cornerRadius: Theme.Radius.control))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityAddTraits(selection == command.id ? .isSelected : [])
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                             .id(command.id)
                         }
                         if results.isEmpty {
@@ -118,9 +118,7 @@ struct CommandSearchView: View {
                         }
                     }.padding(10)
                 }
-                .onChange(of: selection) { _, id in
-                    if let id { proxy.scrollTo(id) }
-                }
+                .onChange(of: selection) { _, id in if let id { proxy.scrollTo(id) } }
             }
             Divider()
             Text("↑ ↓ to choose · Return to open · Escape to close")
@@ -128,16 +126,16 @@ struct CommandSearchView: View {
         }
         .frame(width: 600, height: 460)
         .onAppear { selection = results.first?.id; searchFocused = true }
-        .onChange(of: query) { _, _ in selection = results.first?.id }
+        .onChange(of: query) { _, newValue in selection = GeraldineCommand.matching(newValue).first?.id }
     }
 
-    private func move(_ offset: Int) {
+    private func move(_ offset: Int, in results: [GeraldineCommand]) {
         guard !results.isEmpty else { return }
         let current = results.firstIndex { $0.id == selection } ?? 0
         selection = results[min(max(current + offset, 0), results.count - 1)].id
     }
 
-    private func runSelected() {
+    private func runSelected(in results: [GeraldineCommand]) {
         if let command = results.first(where: { $0.id == selection }) ?? results.first { run(command) }
     }
 

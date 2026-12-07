@@ -15,22 +15,27 @@ struct Finding: Identifiable {
 
     enum Severity {
         case good, warn, bad
+
         var icon: String {
             switch self {
-            case .good: return "checkmark.circle.fill"
-            case .warn: return "exclamationmark.triangle.fill"
-            case .bad:  return "exclamationmark.octagon.fill"
+            case .good: "checkmark.circle.fill"
+            case .warn: "exclamationmark.triangle.fill"
+            case .bad: "exclamationmark.octagon.fill"
             }
         }
         var color: Color {
             switch self {
-            case .good: return Theme.good
-            case .warn: return Theme.warn
-            case .bad:  return Theme.bad
+            case .good: Theme.good
+            case .warn: Theme.warn
+            case .bad: Theme.bad
             }
         }
         var penalty: Int {
-            switch self { case .good: return 0; case .warn: return 8; case .bad: return 18 }
+            switch self {
+            case .good: 0
+            case .warn: 8
+            case .bad: 18
+            }
         }
     }
 
@@ -39,17 +44,16 @@ struct Finding: Identifiable {
 
         var label: String {
             switch self {
-            case .high: return "High Confidence"
-            case .medium: return "Medium Confidence"
-            case .limited: return "Limited Confidence"
+            case .high: "High Confidence"
+            case .medium: "Medium Confidence"
+            case .limited: "Limited Confidence"
             }
         }
-
         var color: Color {
             switch self {
-            case .high: return Theme.good
-            case .medium: return Theme.warn
-            case .limited: return Color.secondary
+            case .high: Theme.good
+            case .medium: Theme.warn
+            case .limited: .secondary
             }
         }
     }
@@ -78,14 +82,15 @@ final class SmartCareViewModel: ObservableObject {
     }
 
     var healthLabel: String {
-        switch score { case 85...: return "Great"; case 60..<85: return "Fair"; default: return "Needs Attention" }
+        switch score {
+        case 85...: "Great"
+        case 60..<85: "Fair"
+        default: "Needs Attention"
+        }
     }
-    var actionableFindings: [Finding] {
-        findings.filter(\.isActionable)
-    }
+    var actionableFindings: [Finding] { findings.filter(\.isActionable) }
     var freshnessText: String {
-        guard let scanDate else { return "Not Scanned Yet" }
-        return "Scanned At \(DateFormatter.localizedString(from: scanDate, dateStyle: .none, timeStyle: .short))"
+        scanDate.map { "Scanned At \(CachedTimeFormat.shortTime($0))" } ?? "Not Scanned Yet"
     }
 
     @discardableResult
@@ -96,26 +101,19 @@ final class SmartCareViewModel: ObservableObject {
         scanID = id
         phase = .scanning
         scanDate = nil
-        let diskFraction = AppState.shared.monitor.diskFraction
-        let memFraction = AppState.shared.monitor.memoryFraction
-        let diskTotal = AppState.shared.monitor.diskTotal
-        let diskFree = max(0, diskTotal - AppState.shared.monitor.diskUsed)
+        let monitor = AppState.shared.monitor
+        let diskFraction = monitor.diskFraction
+        let memFraction = monitor.memoryFraction
+        let diskTotal = monitor.diskTotal
+        let diskFree = max(0, diskTotal - monitor.diskUsed)
         let scanner = scanner
         scanTask = Task.detached(priority: .userInitiated) { [weak self] in
-            if let previousTask {
-                await previousTask.value
-            }
+            if let previousTask { await previousTask.value }
             guard !Task.isCancelled else { return }
             let extras = await scanner(id)
             guard !Task.isCancelled else { return }
-            await self?.publish(
-                id: id,
-                diskFraction: diskFraction,
-                memFraction: memFraction,
-                diskTotal: diskTotal,
-                diskFree: diskFree,
-                extras: extras
-            )
+            await self?.publish(id: id, diskFraction: diskFraction, memFraction: memFraction,
+                                diskTotal: diskTotal, diskFree: diskFree, extras: extras)
         }
         return id
     }
@@ -128,26 +126,13 @@ final class SmartCareViewModel: ObservableObject {
         phase = .idle
     }
 
-    func ownedScanTaskForTesting() -> Task<Void, Never>? {
-        scanTask
-    }
+    func ownedScanTaskForTesting() -> Task<Void, Never>? { scanTask }
 
-    private func publish(
-        id: UUID,
-        diskFraction: Double,
-        memFraction: Double,
-        diskTotal: Double,
-        diskFree: Double,
-        extras: SmartCareScanExtras
-    ) {
+    private func publish(id: UUID, diskFraction: Double, memFraction: Double,
+                         diskTotal: Double, diskFree: Double, extras: SmartCareScanExtras) {
         guard scanID == id else { return }
-        let evaluation = Self.evaluate(
-            diskFraction: diskFraction,
-            memFraction: memFraction,
-            diskTotal: diskTotal,
-            diskFree: diskFree,
-            extras: extras
-        )
+        let evaluation = Self.evaluate(diskFraction: diskFraction, memFraction: memFraction,
+                                       diskTotal: diskTotal, diskFree: diskFree, extras: extras)
         findings = evaluation.findings
         score = evaluation.score
         scanDate = Date()
@@ -156,7 +141,6 @@ final class SmartCareViewModel: ObservableObject {
     }
 
     /// Pure evaluation shared by the live scan and `geraldine smart-care scan`.
-    /// It never queues or performs an action.
     nonisolated static func evaluate(
         diskFraction: Double,
         memFraction: Double,
@@ -165,9 +149,6 @@ final class SmartCareViewModel: ObservableObject {
         extras: SmartCareScanExtras
     ) -> (score: Int, findings: [Finding]) {
         var results: [Finding] = []
-
-        /// One check reads as a review route when flagged and a quiet all-clear
-        /// otherwise; both share the check's scope, confidence, and icon.
         func check(_ flagged: Bool, scope: String, confidence: Finding.Confidence, icon: String,
                    flaggedAs flaggedFinding: (title: String, detail: String, severity: Finding.Severity,
                                               module: Module, action: String),
@@ -185,11 +166,8 @@ final class SmartCareViewModel: ObservableObject {
                 title: "Disk Capacity Was Not Available",
                 detail: "macOS did not return a usable volume total for this pass.",
                 scope: "Live APFS capacity from the startup volume.",
-                confidence: .limited,
-                severity: .warn,
-                module: .storage,
-                actionTitle: "Open Storage",
-                actionIcon: "chart.pie.fill"
+                confidence: .limited, severity: .warn, module: .storage,
+                actionTitle: "Open Storage", actionIcon: "chart.pie.fill"
             ))
         } else {
             check(diskFraction > MetricAttentionPolicy.storageUsage,
@@ -205,12 +183,10 @@ final class SmartCareViewModel: ObservableObject {
               flaggedAs: ("\(Fmt.size(extras.junk)) Of Reviewable Junk",
                           "Caches, logs, and Trash can be reviewed before Geraldine moves or deletes anything.",
                           .warn, .cleanup, "Review Cleanup"),
-              clear: ("Little Junk To Clean",
-                      "Only \(Fmt.size(extras.junk)) found in the standard cleanup locations."))
+              clear: ("Little Junk To Clean", "Only \(Fmt.size(extras.junk)) found in the standard cleanup locations."))
 
         check(memFraction > MetricAttentionPolicy.memoryUsage,
-              scope: "Live memory use from Geraldine's system monitor.", confidence: .high,
-              icon: "waveform.path.ecg",
+              scope: "Live memory use from Geraldine's system monitor.", confidence: .high, icon: "waveform.path.ecg",
               flaggedAs: ("Memory Is Running High",
                           "\(Fmt.percent(memFraction)) is in use. Check heavy apps before freeing inactive memory.",
                           .warn, .activity, "Open Activity"),
@@ -225,12 +201,9 @@ final class SmartCareViewModel: ObservableObject {
               clear: ("Startup Is Lean", "\(extras.startupItems) user launch agents found."))
 
         let penalty = results.reduce(0) { $0 + $1.severity.penalty }
-        let ordered = results.sorted { $0.severity.penalty > $1.severity.penalty }
-        return (score: max(5, 100 - penalty), findings: ordered)
+        return (score: max(5, 100 - penalty), findings: results.sorted { $0.severity.penalty > $1.severity.penalty })
     }
 
-    /// The three junk folders and the LaunchAgents count are independent, so
-    /// they are read concurrently; cancellation still reaches every walk.
     nonisolated static func gather() async -> SmartCareScanExtras {
         let home = FileManager.default.homeDirectoryForCurrentUser
         @Sendable func size(_ path: String) -> UInt64 { DiskScan.size(of: home.appendingPathComponent(path)) }
@@ -238,8 +211,8 @@ final class SmartCareViewModel: ObservableObject {
         async let logs = size("Library/Logs")
         async let trash = size(".Trash")
         let agents = (try? FileManager.default.contentsOfDirectory(
-            at: home.appendingPathComponent("Library/LaunchAgents"),
-            includingPropertiesForKeys: nil))?.filter { $0.pathExtension == "plist" }.count ?? 0
+            at: home.appendingPathComponent("Library/LaunchAgents"), includingPropertiesForKeys: nil
+        ))?.filter { $0.pathExtension == "plist" }.count ?? 0
         return SmartCareScanExtras(junk: await caches + logs + trash, startupItems: agents)
     }
 }
@@ -256,9 +229,7 @@ struct SmartCareView: View {
     @State private var resultRevealCompleted = false
     @State private var revealTask: Task<Void, Never>?
 
-    private var queuedFindings: [Finding] {
-        vm.findings.filter { queuedFindingIDs.contains($0.id) }
-    }
+    private var queuedFindings: [Finding] { vm.findings.filter { queuedFindingIDs.contains($0.id) } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -269,70 +240,47 @@ struct SmartCareView: View {
             }
 
             WorkflowPhaseHost(phase: vm.phase == .idle) {
-                switch vm.phase {
-                case .idle:
-                    VStack(spacing: 18) {
-                        Spacer()
-                        WorkflowMark(state: .idle, tint: Theme.accent,
-                                     idleIcon: "checkmark.seal.fill", size: 120)
-                        Text("Smart Care").font(.rounded(24, .bold))
-                        Text("One tap checks live disk space, memory use, user caches, logs, Trash, and user launch agents. It suggests review routes; it does not clean anything without you opening the target module.")
-                            .font(.callout).foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center).frame(maxWidth: 500)
+                if vm.phase == .idle {
+                    CenteredWorkflowState(
+                        state: .idle, tint: Theme.accent, icon: "checkmark.seal.fill",
+                        markSize: 120, spacing: 18,
+                        title: "Smart Care", titleFont: .rounded(24, .bold),
+                        message: "One tap checks live disk space, memory use, user caches, logs, Trash, and user launch agents. It suggests review routes; it does not clean anything without you opening the target module.",
+                        messageFont: .callout, messageMaxWidth: 500
+                    ) {
                         PrimaryButton(title: "Run Smart Care", icon: "sparkles", action: rescan)
-                        Spacer()
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                case .scanning, .results:
+                } else {
                     activeCareBody
                 }
             }
         }
         .onAppear { if vm.phase == .idle { rescan() } }
         .onChange(of: vm.phase) { _, phase in
-            if phase == .results {
-                beginResultReveal()
-            } else if phase == .scanning {
-                resultRevealCompleted = false
-            }
+            if phase == .results { beginResultReveal() }
+            else if phase == .scanning { resultRevealCompleted = false }
         }
-        .onChange(of: reduceMotion) { _, _ in
-            if vm.phase == .results, !resultRevealCompleted { finalizeResultReveal() }
-        }
-        .onChange(of: surfaceActive) { _, _ in
-            if vm.phase == .results, !resultRevealCompleted { finalizeResultReveal() }
-        }
-        .onDisappear {
-            vm.cancelScan()
-            revealTask?.cancel()
-            revealTask = nil
-        }
+        .onChange(of: reduceMotion) { _, _ in if vm.phase == .results, !resultRevealCompleted { finalizeResultReveal() } }
+        .onChange(of: surfaceActive) { _, _ in if vm.phase == .results, !resultRevealCompleted { finalizeResultReveal() } }
+        .onDisappear { vm.cancelScan(); revealTask?.cancel(); revealTask = nil }
     }
 
     private var activeCareBody: some View {
         let scanning = vm.phase == .scanning
         return VStack(spacing: Theme.Spacing.md) {
-            Color.clear
-                .frame(height: scanning ? Theme.Spacing.xl : 0)
-                .accessibilityHidden(true)
+            Color.clear.frame(height: scanning ? Theme.Spacing.xl : 0).accessibilityHidden(true)
 
             SmartCareScoreHero(phase: scanning ? .scanning : .results,
                                displayedScore: scanning ? 0 : displayedScore,
                                score: vm.score,
-                               tint: scanning
-                                   ? Theme.Chart.purple
-                                   : Theme.Chart.health(for: vm.score))
+                               tint: scanning ? Theme.Chart.purple : Theme.Chart.health(for: vm.score))
                 .padding(.top, scanning ? 0 : Theme.Spacing.xs)
 
             if scanning {
-                Text("Checking Your Mac")
-                    .font(.rounded(17, .semibold))
+                Text("Checking Your Mac").font(.rounded(17, .semibold))
                 Text("Reading live vitals and the standard care locations. No cleanup action runs during this check.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).frame(maxWidth: 440)
                 Spacer(minLength: Theme.Spacing.xl)
             } else {
                 resultsContent
@@ -350,33 +298,31 @@ struct SmartCareView: View {
                         .font(.rounded(20, .semibold))
                         .foregroundStyle(Theme.Chart.health(for: vm.score))
                         .transition(.opacity)
-
-                    SmartCareScanSummary(freshness: vm.freshnessText,
-                                         actionableCount: vm.actionableFindings.count)
+                    SmartCareScanSummary(freshness: vm.freshnessText, actionableCount: vm.actionableFindings.count)
                         .transition(.opacity)
                 }
 
                 VStack(spacing: 0) {
                     if !queuedFindings.isEmpty {
-                        QueuedActionsCard(findings: queuedFindings,
-                                          openFirst: openFirstQueuedAction,
-                                          clear: clearQueue)
-                            .transition(GeraldineMotion.stateTransition(reduceMotion: reduceMotion))
+                        QueuedActionsCard(
+                            findings: queuedFindings,
+                            openFirst: { if let first = queuedFindings.first { open(first) } },
+                            clear: { GeraldineMotion.perform(.standard, reduceMotion: reduceMotion) { queuedFindingIDs.removeAll() } }
+                        )
+                        .transition(GeraldineMotion.stateTransition(reduceMotion: reduceMotion))
                     }
                 }
                 .clipped()
-                .animation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion),
-                           value: queuedFindingIDs.count)
+                .animation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion), value: queuedFindingIDs.count)
 
                 VStack(spacing: Theme.Spacing.xs) {
                     ForEach(Array(vm.findings.enumerated()), id: \.element.id) { index, finding in
-                        FindingRow(finding: finding,
-                                   isQueued: queuedFindingIDs.contains(finding.id),
-                                   toggleQueue: { toggleQueue(for: finding) },
-                                   action: { open(finding) })
-                            .opacity(rowIsRevealed(index) ? 1 : 0)
-                            .offset(y: reduceMotion || rowIsRevealed(index) ? 0 : 8)
-                            .accessibilityHidden(!rowIsRevealed(index))
+                        let revealed = index >= min(vm.findings.count, 4) || index < revealedFindingCount
+                        FindingRow(finding: finding, isQueued: queuedFindingIDs.contains(finding.id),
+                                   toggleQueue: { toggleQueue(for: finding) }, action: { open(finding) })
+                            .opacity(revealed ? 1 : 0)
+                            .offset(y: reduceMotion || revealed ? 0 : 8)
+                            .accessibilityHidden(!revealed)
                             .animation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion),
                                        value: revealedFindingCount)
                     }
@@ -400,62 +346,33 @@ struct SmartCareView: View {
 
     private func toggleQueue(for finding: Finding) {
         guard finding.isActionable else { return }
-        withAnimation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion)) {
-            if queuedFindingIDs.contains(finding.id) {
-                queuedFindingIDs.remove(finding.id)
-            } else {
-                queuedFindingIDs.insert(finding.id)
-            }
-        }
-    }
-
-    private func clearQueue() {
-        withAnimation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion)) {
-            queuedFindingIDs.removeAll()
+        GeraldineMotion.perform(.standard, reduceMotion: reduceMotion) {
+            if queuedFindingIDs.remove(finding.id) == nil { queuedFindingIDs.insert(finding.id) }
         }
     }
 
     private func open(_ finding: Finding) {
-        guard let module = finding.module else { return }
-        state.selection = module
-    }
-
-    private func openFirstQueuedAction() {
-        guard let first = queuedFindings.first else { return }
-        open(first)
-    }
-
-    private func rowIsRevealed(_ index: Int) -> Bool {
-        let staggeredCount = min(vm.findings.count, 4)
-        return index >= staggeredCount || index < revealedFindingCount
+        if let module = finding.module { state.selection = module }
     }
 
     private func beginResultReveal() {
-        revealTask?.cancel()
-        revealTask = nil
+        revealTask?.cancel(); revealTask = nil
         resultRevealCompleted = false
         displayedScore = reduceMotion ? vm.score : 0
         showResultContext = reduceMotion
         revealedFindingCount = reduceMotion ? vm.findings.count : 0
-        guard !reduceMotion, surfaceActive else {
-            finalizeResultReveal()
-            return
-        }
+        guard !reduceMotion, surfaceActive else { finalizeResultReveal(); return }
 
         let targetScore = vm.score
         let staggeredCount = min(vm.findings.count, 4)
         revealTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(70))
             guard !Task.isCancelled else { return }
-            withAnimation(GeraldineMotion.animation(.emphasis, reduceMotion: false)) {
-                displayedScore = targetScore
-            }
+            GeraldineMotion.perform(.emphasis, reduceMotion: false) { displayedScore = targetScore }
 
             try? await Task.sleep(for: .milliseconds(190))
             guard !Task.isCancelled else { return }
-            withAnimation(GeraldineMotion.animation(.standard, reduceMotion: false)) {
-                showResultContext = true
-            }
+            GeraldineMotion.perform(.standard, reduceMotion: false) { showResultContext = true }
 
             if staggeredCount > 0 {
                 for count in 1...staggeredCount {
@@ -470,8 +387,7 @@ struct SmartCareView: View {
     }
 
     private func finalizeResultReveal() {
-        revealTask?.cancel()
-        revealTask = nil
+        revealTask?.cancel(); revealTask = nil
         withTransaction(Transaction(animation: nil)) {
             displayedScore = vm.score
             showResultContext = true
@@ -496,35 +412,24 @@ private struct SmartCareScoreHero: View {
 
     private var isScanning: Bool { phase == .scanning }
     private var ringProgress: Double {
-        if isScanning || displayedScore == 0 { return 0.28 }
-        return max(0.001, min(1, Double(displayedScore) / 100))
-    }
-
-    private var ringStyle: AnyShapeStyle {
-        if isScanning {
-            return AnyShapeStyle(
-                AngularGradient(colors: [tint.opacity(0), tint], center: .center)
-            )
-        }
-        return AnyShapeStyle(tint.gradient)
+        isScanning || displayedScore == 0 ? 0.28 : max(0.001, min(1, Double(displayedScore) / 100))
     }
 
     var body: some View {
+        let style: AnyShapeStyle = isScanning
+            ? AnyShapeStyle(AngularGradient(colors: [tint.opacity(0), tint], center: .center))
+            : AnyShapeStyle(tint.gradient)
         ZStack {
-            Circle()
-                .stroke(Color.primary.opacity(0.08), lineWidth: 14)
-
+            Circle().stroke(Color.primary.opacity(0.08), lineWidth: 14)
             Circle()
                 .trim(from: 0, to: ringProgress)
-                .stroke(ringStyle,
-                        style: StrokeStyle(lineWidth: 14, lineCap: .round))
+                .stroke(style, style: StrokeStyle(lineWidth: 14, lineCap: .round))
                 .rotationEffect(.degrees(isScanning ? scanRotation : -90))
                 .shadow(color: tint.opacity(isScanning ? 0.24 : 0.18), radius: 8)
                 .animation(
                     isScanning && surfaceActive && !reduceMotion
                         ? GeraldineMotion.spinner(reduceMotion: false)
-                        : GeraldineMotion.animation(.standard,
-                                                    reduceMotion: reduceMotion || !surfaceActive),
+                        : GeraldineMotion.animation(.standard, reduceMotion: reduceMotion || !surfaceActive),
                     value: scanRotation
                 )
                 .geraldineAnimation(.emphasis, value: ringProgress)
@@ -535,14 +440,12 @@ private struct SmartCareScoreHero: View {
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(Theme.accent.gradient)
                     .scaleEffect(reduceMotion || !surfaceActive ? 1 : (sealBreathing ? 1.04 : 0.96))
-                    .animation(sealBreathing ? GeraldineMotion.breathing(reduceMotion: false) : nil,
-                               value: sealBreathing)
+                    .animation(sealBreathing ? GeraldineMotion.breathing(reduceMotion: false) : nil, value: sealBreathing)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             } else {
                 VStack(spacing: 0) {
                     AnimatedNumberText("\(displayedScore)", value: Double(displayedScore))
-                        .font(.rounded(40, .bold))
-                        .foregroundStyle(tint)
+                        .font(.rounded(40, .bold)).foregroundStyle(tint)
                     Text("/ 100").font(.caption).foregroundStyle(.secondary)
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
@@ -550,16 +453,13 @@ private struct SmartCareScoreHero: View {
         }
         .frame(width: 180, height: 180)
         .geraldineAnimation(.standard, value: phase)
-        .onAppear { updateActivity() }
-        .onDisappear {
-            scanRotation = -90
-            sealBreathing = false
-        }
+        .onAppear(perform: updateActivity)
+        .onDisappear { scanRotation = -90; sealBreathing = false }
         .onChange(of: phase) { _, _ in updateActivity() }
         .onChange(of: reduceMotion) { _, _ in updateActivity() }
         .onChange(of: surfaceActive) { _, _ in updateActivity() }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(phase == .scanning ? "Smart Care scan in progress" : "Mac health score")
+        .accessibilityLabel(isScanning ? "Smart Care scan in progress" : "Mac health score")
         .accessibilityValue(phase == .results ? "\(score) out of 100" : "Checking")
     }
 
@@ -575,7 +475,7 @@ private struct SmartCareScanSummary: View {
     var actionableCount: Int
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        SectionCard(padding: Theme.Spacing.md, cornerRadius: Theme.Radius.card, spacing: 12) {
             HStack(spacing: 10) {
                 Label(freshness, systemImage: "clock")
                 Spacer()
@@ -585,8 +485,7 @@ private struct SmartCareScanSummary: View {
                     Text("Next Step\(actionableCount == 1 ? "" : "s")")
                 }
             }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
 
             Divider().opacity(0.5)
 
@@ -594,10 +493,8 @@ private struct SmartCareScanSummary: View {
                 Label("Scope: startup volume capacity, live memory, user caches/logs/Trash, and user LaunchAgents.", systemImage: "scope")
                 Label("Confidence: high for live vitals, medium for best-effort file scans. Protected locations are skipped unless macOS allows access.", systemImage: "checkmark.shield")
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(.secondary)
         }
-        .card(padding: Theme.Spacing.md)
     }
 }
 
@@ -607,30 +504,21 @@ private struct QueuedActionsCard: View {
     var clear: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        SectionCard(tier: .tinted(Theme.accent), padding: Theme.Spacing.md, cornerRadius: Theme.Radius.card, spacing: 10) {
             HStack {
-                Label("Queued Next Steps", systemImage: "checklist")
-                    .font(.rounded(14, .semibold))
+                Label("Queued Next Steps", systemImage: "checklist").font(.rounded(14, .semibold))
                 Spacer()
-                Button("Clear", action: clear)
-                    .font(.caption)
-                    .buttonStyle(.quiet(Theme.accent))
+                Button("Clear", action: clear).font(.caption).buttonStyle(.quiet(Theme.accent))
             }
-
             ForEach(findings) { finding in
-                CareLedgerRow(icon: finding.actionIcon,
-                              tint: finding.severity.color,
-                              title: finding.actionTitle ?? "Open",
-                              detail: finding.title,
-                              status: .selected)
+                CareLedgerRow(icon: finding.actionIcon, tint: finding.severity.color,
+                              title: finding.actionTitle ?? "Open", detail: finding.title, status: .selected)
             }
-
             Button(action: openFirst) {
                 Label("Open First Queued Step", systemImage: "arrow.forward.circle.fill")
             }
             .buttonStyle(BrandProminentButtonStyle())
         }
-        .card(padding: Theme.Spacing.md, tier: .tinted(Theme.accent))
     }
 }
 
@@ -643,30 +531,20 @@ private struct FindingRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: finding.severity.icon)
-                .font(.title3)
-                .foregroundStyle(finding.severity.color)
-                .frame(width: 24, height: 24)
-
+                .font(.title3).foregroundStyle(finding.severity.color).frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(finding.title).font(.rounded(14, .semibold))
                 Text(finding.detail).font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    ConfidenceBadge(confidence: finding.confidence)
-                    Text(finding.scope)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(2)
+                    StatusPill(title: finding.confidence.label, tint: finding.confidence.color, horizontalPadding: 7)
+                    Text(finding.scope).font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
                 }
-
                 if finding.isActionable {
                     HStack(spacing: 8) {
                         Button(action: toggleQueue) {
                             HStack(spacing: 6) {
-                                ContextualSymbol(inactive: "plus.circle",
-                                                 active: "checkmark.circle.fill",
-                                                 isActive: isQueued,
-                                                 tint: finding.severity.color,
-                                                 size: 14)
+                                ContextualSymbol(inactive: "plus.circle", active: "checkmark.circle.fill",
+                                                 isActive: isQueued, tint: finding.severity.color, size: 14)
                                 Text(isQueued ? "Queued" : "Queue")
                             }
                         }
@@ -680,22 +558,8 @@ private struct FindingRow: View {
                     .font(.caption.weight(.semibold))
                 }
             }
-
             Spacer(minLength: 8)
         }
         .interactiveCard(padding: Theme.Spacing.md, tier: .tinted(finding.severity.color))
-    }
-}
-
-private struct ConfidenceBadge: View {
-    var confidence: Finding.Confidence
-
-    var body: some View {
-        Text(confidence.label)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(confidence.color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(confidence.color.opacity(0.12), in: Capsule())
     }
 }

@@ -55,8 +55,8 @@ struct CodingUsageHistoryView: View {
                     } else if summary.notice == nil {
                         Text("No recorded token usage in the available history.").foregroundStyle(.secondary)
                     }
-                    TimelineView(.everyMinute) { context in
-                        Text("\(summary.source) · \(UsageAge.text(summary.updatedAt, now: context.date))")
+                    GeraldinePeriodicTimeline(from: Date(), by: 60) { date in
+                        Text("\(summary.source) · \(UsageAge.text(summary.updatedAt, now: date))")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 } else {

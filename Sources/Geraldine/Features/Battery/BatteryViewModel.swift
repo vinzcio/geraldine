@@ -29,7 +29,9 @@ final class BatteryViewModel: ObservableObject {
         let dt = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.loadDetail()
-                self?.reloadHistoryIfStale()
+                if let last = self?.lastHistoryLoad, Date().timeIntervalSince(last) >= 300 {
+                    self?.loadHistory()
+                }
             }
         }
         dt.tolerance = 4
@@ -50,26 +52,13 @@ final class BatteryViewModel: ObservableObject {
 
     func loadDetail() {
         detailTask?.cancel()
-        let lifecycleID = self.lifecycleID
-        detailTask = Task { [weak self] in
-            let d = await Task.detached { BatteryInfo.detail() }.value
-            guard let self,
-                  !Task.isCancelled,
-                  self.lifecycleID == lifecycleID else { return }
-            self.detail = d
-            self.detailTask = nil
-        }
+        detailTask = runScoped({ BatteryInfo.detail() }) { self.detail = $0; self.detailTask = nil }
     }
 
     func loadHistory() {
         historyTask?.cancel()
-        let lifecycleID = self.lifecycleID
-        historyTask = Task { [weak self] in
-            let h = await Task.detached { BatteryInfo.chargeHistory() }.value
-            guard let self,
-                  !Task.isCancelled,
-                  self.lifecycleID == lifecycleID else { return }
-            self.history = h
+        historyTask = runScoped({ BatteryInfo.chargeHistory() }) {
+            self.history = $0
             self.rebuildChartHistory()
             self.loadedHistory = true
             self.lastHistoryLoad = Date()
@@ -77,9 +66,7 @@ final class BatteryViewModel: ObservableObject {
         }
     }
 
-    /// Keeps readings observed while this process is running separate from the pmset
-    /// snapshot. Persistence belongs to the monitor history store; this small buffer
-    /// only lets the standalone Battery page connect genuinely observed live points.
+    /// Keeps in-process live readings separate from the pmset snapshot.
     func recordLiveReading(level: Double, onAC: Bool, at date: Date = Date()) {
         guard level.isFinite else { return }
         let sample = ChargeSample(date: date, level: min(max(level, 0), 1), onAC: onAC)
@@ -89,27 +76,26 @@ final class BatteryViewModel: ObservableObject {
         rebuildChartHistory()
     }
 
-    /// pmset history is a point-in-time snapshot. Reload periodically so new system
-    /// events arrive while this page remains open. `loadedHistory` stays set, so only
-    /// the first fetch shows a spinner.
-    private func reloadHistoryIfStale() {
-        guard let lastHistoryLoad, Date().timeIntervalSince(lastHistoryLoad) >= 300 else { return }
-        loadHistory()
-    }
-
     /// `top -l 2` blocks for ~2s, so guard against overlapping samples.
     private func sampleConsumers() {
         guard consumerTask == nil else { return }
         sampling = true
-        let lifecycleID = self.lifecycleID
-        consumerTask = Task { [weak self] in
-            let list = await Task.detached { BatteryInfo.energyConsumers(limit: 6) }.value
-            guard let self,
-                  !Task.isCancelled,
-                  self.lifecycleID == lifecycleID else { return }
-            self.consumers = list
+        consumerTask = runScoped({ BatteryInfo.energyConsumers(limit: 6) }) {
+            self.consumers = $0
             self.sampling = false
             self.consumerTask = nil
+        }
+    }
+
+    private func runScoped<T: Sendable>(
+        _ work: @escaping @Sendable () -> T,
+        apply: @escaping @MainActor (T) -> Void
+    ) -> Task<Void, Never> {
+        let lifecycleID = self.lifecycleID
+        return Task { [weak self] in
+            let value = await Task.detached(operation: work).value
+            guard let self, !Task.isCancelled, self.lifecycleID == lifecycleID else { return }
+            apply(value)
         }
     }
 

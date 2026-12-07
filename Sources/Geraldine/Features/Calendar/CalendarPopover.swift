@@ -1,16 +1,12 @@
 import SwiftUI
 
-/// Start of the current minute. The live clocks anchor their periodic schedule here so
-/// ticks land on real wall-clock boundaries — not on the arbitrary instant the popover
-/// opened, which would otherwise leave the shown minute stale by up to ~59s.
+/// Start of the current minute so periodic ticks land on wall-clock boundaries.
 private func clockAnchor() -> Date {
     Calendar.current.dateInterval(of: .minute, for: Date())?.start ?? Date()
 }
 
-/// The calendar as a draggable, reorderable popover widget — same grid chrome as the
-/// metric tiles, but always full-width. Holds today's date +
-/// live time, a navigable month grid, and (folded in, not a separate widget) the world
-/// clocks with a time-travel slider. Driven by `CalendarSettingsStore`.
+/// Full-width draggable calendar widget for the menu-bar popover: today's date +
+/// live time, a navigable month grid, and folded-in world clocks with time travel.
 struct CalendarWidget: View {
     @EnvironmentObject private var calendar: CalendarSettingsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -23,28 +19,33 @@ struct CalendarWidget: View {
     @State private var outgoingMonthVisible = false
     @State private var monthTransitionTask: Task<Void, Never>?
 
-    private var workingCalendar: Calendar {
-        var c = Calendar.current
-        c.firstWeekday = calendar.firstWeekday.resolved(using: .current)
-        return c
+    private func makeWorkingCalendar() -> Calendar {
+        var cal = Calendar.current
+        cal.firstWeekday = calendar.firstWeekday.resolved(using: cal)
+        return cal
     }
 
-    private func monthModel(for offset: Int, referenceDate: Date = Date()) -> MonthModel {
-        let anchor = workingCalendar.date(byAdding: .month, value: offset, to: referenceDate) ?? referenceDate
-        return MonthModel.make(anchor: anchor, calendar: workingCalendar)
+    private func monthModel(for offset: Int, referenceDate: Date, using cal: Calendar) -> MonthModel {
+        let anchor = cal.date(byAdding: .month, value: offset, to: referenceDate) ?? referenceDate
+        return MonthModel.make(anchor: anchor, calendar: cal)
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
-            header
+            HStack(spacing: 5) {
+                Image(systemName: "calendar").font(.caption).foregroundStyle(Theme.accent)
+                Text("Calendar & Clocks").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+            }
             if calendar.showCalendar {
-                GeraldinePeriodicTimeline(from: clockAnchor(), by: calendar.tickInterval) { liveDate in
-                    let model = monthModel(for: displayedMonthOffset, referenceDate: liveDate)
-                    VStack(alignment: .leading, spacing: 8) {
-                        todayLine(for: liveDate)
-                        navigation(monthStart: model.monthStart, referenceDate: liveDate)
-                        monthGrid(model, referenceDate: liveDate)
-                    }
+                let cal = makeWorkingCalendar()
+                let referenceDate = dateRefreshTrigger
+                let model = monthModel(for: displayedMonthOffset, referenceDate: referenceDate, using: cal)
+                VStack(alignment: .leading, spacing: 8) {
+                    todayLine(for: referenceDate)
+                    navigation(monthStart: model.monthStart, referenceDate: referenceDate, using: cal)
+                    monthGrid(model, referenceDate: referenceDate, using: cal)
                 }
             }
             if calendar.hasVisibleClocks {
@@ -54,23 +55,19 @@ struct CalendarWidget: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(10)
-        .background(Theme.surfaceMuted,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                .strokeBorder(Theme.separator, lineWidth: 1)
-        }
-        .onChange(of: reduceMotion) { _, isReduced in
-            if isReduced { finishMonthTransition() }
-        }
+        .background(Theme.surfaceMuted, in: shape)
+        .overlay { shape.strokeBorder(Theme.separator, lineWidth: 1) }
+        .onChange(of: reduceMotion) { _, isReduced in if isReduced { finishMonthTransition() } }
         .onChange(of: surfaceActive) { _, isActive in
             if isActive {
+                dateRefreshTrigger = Date()
                 returnToToday(animated: false)
             } else {
                 finishMonthTransition()
             }
         }
         .onAppear {
+            dateRefreshTrigger = Date()
             displayedMonthOffset = 0
         }
         .onDisappear { finishMonthTransition() }
@@ -78,37 +75,33 @@ struct CalendarWidget: View {
             dateRefreshTrigger = Date()
             returnToToday(animated: false)
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemClockDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in
             dateRefreshTrigger = Date()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSSystemTimeZoneDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
             dateRefreshTrigger = Date()
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "calendar").font(.caption).foregroundStyle(Theme.accent)
-            Text("Calendar & Clocks").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            Spacer(minLength: 4)
-        }
-    }
-
-    private func todayLine(for date: Date) -> some View {
+    private func todayLine(for referenceDate: Date) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(calendar.dateString(for: date))
+            Text(calendar.dateString(for: referenceDate))
                 .font(.rounded(13, .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Spacer(minLength: 6)
-            Text(calendar.timeString(for: date))
-                .font(.rounded(13, .semibold))
-                .monospacedDigit()
-                .foregroundStyle(Theme.accent)
+            // Keep the periodic timeline scoped strictly to the live clock readout
+            // so the 42-cell month grid does not rebuild every second when showSeconds is on.
+            GeraldinePeriodicTimeline(from: clockAnchor(), by: calendar.tickInterval) { liveDate in
+                Text(calendar.timeString(for: liveDate))
+                    .font(.rounded(13, .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.accent)
+            }
         }
     }
 
-    private func weeks(_ model: MonthModel, referenceDate: Date) -> some View {
+    private func weeks(_ model: MonthModel, referenceDate: Date, using cal: Calendar) -> some View {
         ForEach(Array(model.weeks.enumerated()), id: \.offset) { index, week in
             HStack(spacing: 0) {
                 if calendar.showWeekNumbers {
@@ -117,61 +110,62 @@ struct CalendarWidget: View {
                         .foregroundStyle(.tertiary)
                         .frame(width: 20)
                 }
-                ForEach(week, id: \.self) { day in
-                    DayCell(date: day,
-                            inMonth: workingCalendar.isDate(day, equalTo: model.monthStart, toGranularity: .month),
-                            isToday: workingCalendar.isDate(day, inSameDayAs: referenceDate),
-                            isWeekend: calendar.highlightWeekends && workingCalendar.isDateInWeekend(day))
-                        .frame(maxWidth: .infinity)
+                ForEach(week, id: \.self) { date in
+                    DayCell(
+                        date: date,
+                        day: cal.component(.day, from: date),
+                        inMonth: cal.isDate(date, equalTo: model.monthStart, toGranularity: .month),
+                        isToday: cal.isDate(date, inSameDayAs: referenceDate),
+                        isWeekend: calendar.highlightWeekends && cal.isDateInWeekend(date)
+                    )
+                    .frame(maxWidth: .infinity)
                 }
             }
         }
     }
 
-    private func monthGrid(_ model: MonthModel, referenceDate: Date) -> some View {
+    private func monthGrid(_ model: MonthModel, referenceDate: Date, using cal: Calendar) -> some View {
         ZStack {
-            monthGridContent(model, referenceDate: referenceDate)
+            monthGridContent(model, referenceDate: referenceDate, using: cal)
                 .opacity(incomingMonthVisible ? 1 : 0)
-                .offset(x: reduceMotion || incomingMonthVisible
-                        ? 0 : CGFloat(pagingDirection) * 8)
+                .offset(x: reduceMotion || incomingMonthVisible ? 0 : CGFloat(pagingDirection) * 8)
                 .zIndex(0)
 
             if let outgoingMonthOffset {
-                monthGridContent(monthModel(for: outgoingMonthOffset, referenceDate: referenceDate), referenceDate: referenceDate)
+                monthGridContent(monthModel(for: outgoingMonthOffset, referenceDate: referenceDate, using: cal),
+                                 referenceDate: referenceDate, using: cal)
                     .opacity(outgoingMonthVisible ? 1 : 0)
-                    .offset(x: reduceMotion || outgoingMonthVisible
-                            ? 0 : CGFloat(-pagingDirection) * 4)
+                    .offset(x: reduceMotion || outgoingMonthVisible ? 0 : CGFloat(-pagingDirection) * 4)
                     .accessibilityHidden(true)
                     .zIndex(1)
             }
         }
         .clipped()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(monthTitle(model.monthStart)) calendar")
+        .accessibilityLabel("\(Self.monthTitleFormatter.string(from: model.monthStart)) calendar")
     }
 
-    private func monthGridContent(_ model: MonthModel, referenceDate: Date) -> some View {
+    private func monthGridContent(_ model: MonthModel, referenceDate: Date, using cal: Calendar) -> some View {
         VStack(spacing: 0) {
-            weekdayHeader
-            weeks(model, referenceDate: referenceDate)
+            weekdayHeader(using: cal)
+            weeks(model, referenceDate: referenceDate, using: cal)
         }
     }
 
-    private func navigation(monthStart: Date, referenceDate: Date) -> some View {
+    private func navigation(monthStart: Date, referenceDate: Date, using cal: Calendar) -> some View {
         HStack(spacing: 4) {
             ZStack(alignment: .leading) {
-                Text(monthTitle(monthStart))
+                Text(Self.monthTitleFormatter.string(from: monthStart))
                     .font(.rounded(15, .bold))
                     .opacity(incomingMonthVisible ? 1 : 0)
-                    .offset(x: reduceMotion || incomingMonthVisible
-                            ? 0 : CGFloat(pagingDirection) * 8)
+                    .offset(x: reduceMotion || incomingMonthVisible ? 0 : CGFloat(pagingDirection) * 8)
 
                 if let outgoingMonthOffset {
-                    Text(monthTitle(monthModel(for: outgoingMonthOffset, referenceDate: referenceDate).monthStart))
+                    let outgoingStart = monthModel(for: outgoingMonthOffset, referenceDate: referenceDate, using: cal).monthStart
+                    Text(Self.monthTitleFormatter.string(from: outgoingStart))
                         .font(.rounded(15, .bold))
                         .opacity(outgoingMonthVisible ? 1 : 0)
-                        .offset(x: reduceMotion || outgoingMonthVisible
-                                ? 0 : CGFloat(-pagingDirection) * 4)
+                        .offset(x: reduceMotion || outgoingMonthVisible ? 0 : CGFloat(-pagingDirection) * 4)
                         .accessibilityHidden(true)
                 }
             }
@@ -180,9 +174,7 @@ struct CalendarWidget: View {
             .accessibilityAddTraits(.isHeader)
             Spacer()
             navButton("chevron.left", help: "Previous Month") { changeMonth(by: -1) }
-            Button {
-                returnToToday()
-            } label: {
+            Button { returnToToday() } label: {
                 Text("Today")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(displayedMonthOffset == 0 ? Color.secondary : Theme.accent)
@@ -209,15 +201,13 @@ struct CalendarWidget: View {
     }
 
     private func changeMonth(by delta: Int) {
-        beginMonthTransition(to: displayedMonthOffset + delta,
-                             direction: delta < 0 ? -1 : 1)
+        beginMonthTransition(to: displayedMonthOffset + delta, direction: delta < 0 ? -1 : 1)
     }
 
     private func returnToToday(animated: Bool = true) {
         guard displayedMonthOffset != 0 else { return }
         if animated {
-            beginMonthTransition(to: 0,
-                                 direction: displayedMonthOffset > 0 ? -1 : 1)
+            beginMonthTransition(to: 0, direction: displayedMonthOffset > 0 ? -1 : 1)
         } else {
             finishMonthTransition()
             displayedMonthOffset = 0
@@ -240,16 +230,10 @@ struct CalendarWidget: View {
         monthTransitionTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled else { return }
-
-            let incomingAnimation = reduceMotion
-                ? Animation.easeOut(duration: 0.10)
-                : (GeraldineMotion.animation(.standard, reduceMotion: false) ?? .default)
-            let outgoingAnimation = reduceMotion
-                ? Animation.easeOut(duration: 0.10)
-                : (GeraldineMotion.animation(.quick, reduceMotion: false) ?? .default)
-            withAnimation(incomingAnimation) { incomingMonthVisible = true }
-            withAnimation(outgoingAnimation) { outgoingMonthVisible = false }
-
+            let incoming = reduceMotion ? Animation.easeOut(duration: 0.10) : (GeraldineMotion.animation(.standard, reduceMotion: false) ?? .default)
+            let outgoing = reduceMotion ? Animation.easeOut(duration: 0.10) : (GeraldineMotion.animation(.quick, reduceMotion: false) ?? .default)
+            withAnimation(incoming) { incomingMonthVisible = true }
+            withAnimation(outgoing) { outgoingMonthVisible = false }
             try? await Task.sleep(for: .milliseconds(reduceMotion ? 120 : 240))
             guard !Task.isCancelled else { return }
             outgoingMonthOffset = nil
@@ -265,36 +249,27 @@ struct CalendarWidget: View {
         outgoingMonthOffset = nil
     }
 
-    private var weekdayHeader: some View {
-        HStack(spacing: 0) {
+    private func weekdayHeader(using cal: Calendar) -> some View {
+        let symbols = cal.veryShortStandaloneWeekdaySymbols
+        let first = cal.firstWeekday
+        let ordered = (0..<7).map { symbols[(first - 1 + $0) % symbols.count] }
+        return HStack(spacing: 0) {
             if calendar.showWeekNumbers {
                 Image(systemName: "number")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.tertiary)
                     .frame(width: 20)
             }
-            ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { _, symbol in
-                Text(symbol)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
+            ForEach(Array(ordered.enumerated()), id: \.offset) { _, symbol in
+                Text(symbol).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).frame(maxWidth: .infinity)
             }
         }
     }
 
-    private var weekdaySymbols: [String] {
-        let symbols = workingCalendar.veryShortStandaloneWeekdaySymbols
-        let first = workingCalendar.firstWeekday
-        return (0..<7).map { symbols[(first - 1 + $0) % symbols.count] }
-    }
-
-    private func monthTitle(_ date: Date) -> String {
-        Self.monthTitleFormatter.string(from: date)
-    }
-
     private static let monthTitleFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.locale = .current
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("MMMM yyyy")
         return formatter
     }()
@@ -304,11 +279,10 @@ struct CalendarWidget: View {
 
 private struct DayCell: View {
     let date: Date
+    let day: Int
     let inMonth: Bool
     let isToday: Bool
     let isWeekend: Bool
-
-    private var day: Int { Calendar.current.component(.day, from: date) }
 
     var body: some View {
         Text("\(day)")
@@ -319,11 +293,9 @@ private struct DayCell: View {
             .foregroundStyle(foreground)
             .background {
                 if isToday {
-                    Circle()
-                        .fill(Theme.brandGradient)
-                        .frame(width: 25, height: 25)
+                    Circle().fill(Theme.brandGradient).frame(width: 25, height: 25)
                         .shadow(color: Theme.accent.opacity(0.4), radius: 4, y: 1)
-                    }
+                }
             }
             .accessibilityLabel(Self.accessibilityFormatter.string(from: date))
             .accessibilityValue(isToday ? "Today" : (isWeekend ? "Weekend" : ""))
@@ -331,7 +303,8 @@ private struct DayCell: View {
 
     private static let accessibilityFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.locale = .current
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
         formatter.setLocalizedDateFormatFromTemplate("EEEEMMMMd")
         return formatter
     }()
@@ -339,24 +312,17 @@ private struct DayCell: View {
     private var foreground: Color {
         if isToday { return .white }
         if !inMonth { return .secondary.opacity(0.35) }
-        if isWeekend { return Theme.accent2 }
-        return .primary
+        return isWeekend ? Theme.accent2 : .primary
     }
 }
 
-// MARK: - World clocks (folded into the calendar widget)
+// MARK: - World clocks
 
-/// The world-clock list plus Dato-style "time travel": a slider that shifts the displayed
-/// moment so you can read your local time against each zone's time at any hour. Not a
-/// separate widget — it lives inside `CalendarWidget`.
 private struct WorldClocksSection: View {
     @EnvironmentObject private var calendar: CalendarSettingsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    /// Hours added to "now" while scrubbing the slider. 0 == the current moment.
     @State private var travelHours: Double = 0
 
-    private let travelRange = -12.0...12.0
     private var isTraveling: Bool { travelHours != 0 }
 
     var body: some View {
@@ -370,9 +336,7 @@ private struct WorldClocksSection: View {
                     }
                 }
             }
-            if calendar.showTimeTravel {
-                timeTravel
-            }
+            if calendar.showTimeTravel { timeTravel }
         }
         .onDisappear { travelHours = 0 }
     }
@@ -383,9 +347,7 @@ private struct WorldClocksSection: View {
             Text("World Clocks").font(.caption.weight(.medium)).foregroundStyle(.secondary)
             Spacer(minLength: 4)
             if isTraveling {
-                Button {
-                    travelHours = 0
-                } label: {
+                Button { travelHours = 0 } label: {
                     Text("Now").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent)
                 }
                 .buttonStyle(.quiet(Theme.accent))
@@ -397,35 +359,17 @@ private struct WorldClocksSection: View {
         .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion), value: isTraveling)
     }
 
-    // The slider sits outside the TimelineView so periodic ticks never rebuild it
-    // mid-drag; only the label, which shows a live time, ticks.
+    // Mount the live timeline only while actively traveling; idle state shows a static prompt.
     private var timeTravel: some View {
         VStack(spacing: 3) {
-            GeraldinePeriodicTimeline(from: clockAnchor(), by: calendar.tickInterval) { date in
-                let shown = date.addingTimeInterval(travelHours * 3600)
-                HStack(spacing: 5) {
-                    ContextualSymbol(
-                        inactive: "clock.arrow.2.circlepath",
-                        active: "clock.fill",
-                        isActive: isTraveling,
-                        tint: isTraveling ? Theme.accent : Color.secondary,
-                        size: 10
-                    )
-                    Text(label(localNow: shown))
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(isTraveling ? Theme.accent : .secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if isTraveling {
-                        Text(offsetText)
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .transition(GeraldineMotion.stateTransition(reduceMotion: reduceMotion))
-                    }
+            if isTraveling {
+                GeraldinePeriodicTimeline(from: clockAnchor(), by: calendar.tickInterval) { date in
+                    timeTravelHeader(localNow: date.addingTimeInterval(travelHours * 3600))
                 }
-                .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion), value: isTraveling)
+            } else {
+                timeTravelHeader(localNow: nil)
             }
-            Slider(value: $travelHours, in: travelRange, step: 0.25)
+            Slider(value: $travelHours, in: -12.0...12.0, step: 0.25)
                 .controlSize(.mini)
                 .tint(Theme.accent)
                 .accessibilityLabel("Time Travel")
@@ -436,31 +380,46 @@ private struct WorldClocksSection: View {
                     in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
     }
 
-    /// "Your time · Wed 3:30 PM" while traveling, otherwise an invitation to scrub.
-    private func label(localNow: Date) -> String {
-        guard isTraveling else { return "Drag to compare times" }
-        return "Your time · \(Self.weekday.string(from: localNow)) \(calendar.timeString(for: localNow))"
+    private func timeTravelHeader(localNow: Date?) -> some View {
+        HStack(spacing: 5) {
+            ContextualSymbol(inactive: "clock.arrow.2.circlepath", active: "clock.fill",
+                             isActive: isTraveling, tint: isTraveling ? Theme.accent : .secondary, size: 10)
+            Text(localNow.map(travelLabel(for:)) ?? "Drag to compare times")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(isTraveling ? Theme.accent : .secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if isTraveling {
+                Text(offsetText)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .transition(GeraldineMotion.stateTransition(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion), value: isTraveling)
+    }
+
+    private func travelLabel(for localNow: Date) -> String {
+        "Your time · \(Self.weekday.string(from: localNow)) \(calendar.timeString(for: localNow))"
     }
 
     private var offsetText: String {
         let totalMinutes = Int((abs(travelHours) * 60).rounded())
-        let hours = totalMinutes / 60
-        let minutes = totalMinutes % 60
+        let hours = totalMinutes / 60, minutes = totalMinutes % 60
         let sign = travelHours >= 0 ? "+" : "−"
         if hours > 0 && minutes > 0 { return "\(sign)\(hours)h \(minutes)m" }
-        if hours > 0 { return "\(sign)\(hours)h" }
-        return "\(sign)\(minutes)m"
+        return hours > 0 ? "\(sign)\(hours)h" : "\(sign)\(minutes)m"
     }
 
     private var timeTravelAccessibilityValue: String {
         guard isTraveling else { return "Current time" }
-        let shown = Date().addingTimeInterval(travelHours * 3600)
-        return "\(offsetText), \(label(localNow: shown))"
+        return "\(offsetText), \(travelLabel(for: Date().addingTimeInterval(travelHours * 3600)))"
     }
 
     private static let weekday: DateFormatter = {
         let f = DateFormatter()
-        f.locale = .current
+        f.locale = .autoupdatingCurrent
+        f.timeZone = .autoupdatingCurrent
         f.setLocalizedDateFormatFromTemplate("EEE")
         return f
     }()
@@ -470,33 +429,26 @@ private struct WorldClockRow: View {
     @EnvironmentObject private var calendar: CalendarSettingsStore
     let clock: WorldClock
     let now: Date
-    /// Subtly emphasize the time while time-traveling so the scrubbed value stands out.
     var highlighted: Bool = false
 
     var body: some View {
+        let tz = clock.timeZone
+        let timeText = calendar.timeString(for: now, timeZone: tz)
+        let subtitle = tz.map(offsetAndDayLabel)
         HStack(spacing: 9) {
-            if calendar.showDayNightIcons, let tz = clock.timeZone {
-                let day = isDaytime(in: tz)
-                ContextualSymbol(
-                    inactive: "moon.fill",
-                    active: "sun.max.fill",
-                    isActive: day,
-                    tint: day ? Theme.warn : Theme.accent,
-                    size: 11
-                )
+            if calendar.showDayNightIcons, let tz {
+                let day = (6..<18).contains(Self.calendar(for: tz).component(.hour, from: now))
+                ContextualSymbol(inactive: "moon.fill", active: "sun.max.fill",
+                                 isActive: day, tint: day ? Theme.warn : Theme.accent, size: 11)
             }
             VStack(alignment: .leading, spacing: 0) {
-                Text(clock.name)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                if let tz = clock.timeZone {
-                    Text(offsetAndDayLabel(tz))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                Text(clock.name).font(.caption.weight(.medium)).lineLimit(1)
+                if let subtitle {
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 6)
-            Text(calendar.timeString(for: now, timeZone: clock.timeZone))
+            Text(timeText)
                 .font(.rounded(14, .semibold))
                 .monospacedDigit()
                 .foregroundStyle(highlighted ? Theme.accent : .primary)
@@ -507,55 +459,48 @@ private struct WorldClockRow: View {
                     in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(clock.name)
-        .accessibilityValue("\(calendar.timeString(for: now, timeZone: clock.timeZone)), \(clock.timeZone.map(offsetAndDayLabel) ?? "Time zone unavailable")")
+        .accessibilityValue("\(timeText), \(subtitle ?? "Time zone unavailable")")
     }
 
-    private func isDaytime(in tz: TimeZone) -> Bool {
-        var cal = Calendar.current
-        cal.timeZone = tz
-        let hour = cal.component(.hour, from: now)
-        return (6..<18).contains(hour)
-    }
-
-    /// "+5:45 · Tomorrow", "−5h", "Same Time" relative to the local zone.
     private func offsetAndDayLabel(_ tz: TimeZone) -> String {
         let diff = tz.secondsFromGMT(for: now) - TimeZone.current.secondsFromGMT(for: now)
-        var parts: [String] = []
-
-        if diff == 0 {
-            parts.append("Same Time")
-        } else {
-            parts.append(WorldClock.gmtOffsetLabel(seconds: diff))
-        }
-
-        if let relative = relativeDayLabel(tz) {
-            parts.append(relative)
-        }
-        return parts.joined(separator: " · ")
+        let base = diff == 0 ? "Same Time" : WorldClock.gmtOffsetLabel(seconds: diff)
+        guard let relative = relativeDayLabel(tz) else { return base }
+        return "\(base) · \(relative)"
     }
 
     private func relativeDayLabel(_ tz: TimeZone) -> String? {
-        // Compare the civil calendar day in each zone (not the absolute instant), so a
-        // zone where it's already the next date reads "Tomorrow" even a few hours ahead.
-        var cal = Calendar.current
-        cal.timeZone = .current
-        let local = cal.dateComponents([.year, .month, .day], from: now)
-        cal.timeZone = tz
-        let there = cal.dateComponents([.year, .month, .day], from: now)
-
+        let local = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        let there = Self.calendar(for: tz).dateComponents([.year, .month, .day], from: now)
         let utc = Self.utcCalendar
         guard let localDate = utc.date(from: local), let thereDate = utc.date(from: there) else { return nil }
         let days = utc.dateComponents([.day], from: localDate, to: thereDate).day ?? 0
         switch days {
         case ..<0: return "Yesterday"
-        case 0:    return nil
-        default:   return "Tomorrow"
+        case 0: return nil
+        default: return "Tomorrow"
         }
     }
 
+    @MainActor private static var calendarsByZone: [String: Calendar] = [:]
+    @MainActor private static var cachedCalendarIdentifier: Calendar.Identifier?
+
+    @MainActor private static func calendar(for tz: TimeZone) -> Calendar {
+        let currentID = Calendar.current.identifier
+        if cachedCalendarIdentifier != currentID {
+            calendarsByZone.removeAll()
+            cachedCalendarIdentifier = currentID
+        }
+        if let cached = calendarsByZone[tz.identifier] { return cached }
+        var cal = Calendar(identifier: currentID)
+        cal.timeZone = tz
+        calendarsByZone[tz.identifier] = cal
+        return cal
+    }
+
     private static let utcCalendar: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
-        return calendar
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC") ?? .current
+        return cal
     }()
 }

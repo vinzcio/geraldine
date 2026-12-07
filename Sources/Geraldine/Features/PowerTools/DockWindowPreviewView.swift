@@ -38,6 +38,7 @@ struct DockWindowPreviewCard: View {
 
     var body: some View {
         let size = DockPreviewLayout.cardSize(for: window)
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
         Button(action: select) {
             ZStack {
                 switch thumbnail {
@@ -45,8 +46,7 @@ struct DockWindowPreviewCard: View {
                     Image(nsImage: image).resizable().scaledToFit()
                         .transition(DockPreviewImageReveal.transition(reduceMotion: reduceMotion))
                 case .loading:
-                    Rectangle().fill(.ultraThinMaterial)
-                        .transition(.opacity)
+                    Rectangle().fill(.ultraThinMaterial).transition(.opacity)
                 case .unavailable:
                     Theme.surfaceMuted
                     if let appIcon {
@@ -56,17 +56,16 @@ struct DockWindowPreviewCard: View {
                     }
                 }
             }
-            // Only the contents resolve. The card, outline, and panel never
-            // scale or move as individual window captures finish.
             .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion), value: thumbnail.isLoading)
             .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
+            .clipShape(shape)
             .overlay {
-                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .strokeBorder(isHovered ? Theme.focusRing : (colorScheme == .dark ? Color.white : Color.black).opacity(0.1),
-                                  lineWidth: isHovered ? 2 : 1)
+                shape.strokeBorder(
+                    isHovered ? Theme.focusRing : (colorScheme == .dark ? Color.white : Color.black).opacity(0.1),
+                    lineWidth: isHovered ? 2 : 1
+                )
             }
-            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .allowsHitTesting(!thumbnail.isLoading)
@@ -87,27 +86,20 @@ struct DockPreviewImageReveal: AnimatableModifier {
     }
 
     func body(content: Content) -> some View {
-        content
-            .blur(radius: 3 * (1 - progress))
-            .opacity(0.6 + 0.4 * progress)
+        content.blur(radius: 3 * (1 - progress)).opacity(0.6 + 0.4 * progress)
     }
 
     static func transition(reduceMotion: Bool) -> AnyTransition {
         guard !reduceMotion else { return .identity }
-        return .asymmetric(
-            insertion: .modifier(active: Self(progress: 0), identity: Self(progress: 1)),
-            removal: .identity
-        )
+        return .asymmetric(insertion: .modifier(active: Self(progress: 0), identity: Self(progress: 1)),
+                           removal: .identity)
     }
 }
 
 private final class DockPreviewPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
-
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        frameRect
-    }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 @MainActor
@@ -116,9 +108,7 @@ private final class DockPreviewPanelContent {
     var session: DockWindowPreviewSession?
     @ObservationIgnored var select: (UUID) -> Void = { _ in }
 
-    init(session: DockWindowPreviewSession? = nil) {
-        self.session = session
-    }
+    init(session: DockWindowPreviewSession? = nil) { self.session = session }
 
     func show(session: DockWindowPreviewSession, select: @escaping (UUID) -> Void) {
         self.select = select
@@ -135,12 +125,10 @@ private struct DockPreviewPanelRootView: View {
     let content: DockPreviewPanelContent
 
     var body: some View {
-        Group {
-            if let session = content.session {
-                DockWindowPreviewView(session: session, select: content.select)
-            } else {
-                Theme.surfaceMuted
-            }
+        if let session = content.session {
+            DockWindowPreviewView(session: session, select: content.select)
+        } else {
+            Theme.surfaceMuted
         }
     }
 }
@@ -151,16 +139,13 @@ private final class DockPreviewHostingView: NSHostingView<DockPreviewPanelRootVi
 
 @MainActor
 final class DockWindowPreviewPanelController {
-    private static let parkingFrame = CGRect(
-        origin: CGPoint(x: -100_000, y: -100_000),
-        size: DockPreviewLayout.thumbnailSize
-    )
+    private static let parkingFrame = CGRect(origin: CGPoint(x: -100_000, y: -100_000),
+                                             size: DockPreviewLayout.thumbnailSize)
     private let warmupSession = DockWindowPreviewSession(
         appName: "", appIcon: nil, processIdentifier: 0,
-        windows: [DockPreviewWindow(
-            element: AXUIElementCreateSystemWide(), title: "",
-            frame: CGRect(origin: .zero, size: DockPreviewLayout.thumbnailSize), isMinimized: false
-        )],
+        windows: [DockPreviewWindow(element: AXUIElementCreateSystemWide(), title: "",
+                                    frame: CGRect(origin: .zero, size: DockPreviewLayout.thumbnailSize),
+                                    isMinimized: false)],
         screenRecordingAllowed: true
     )
     private var panel: NSPanel?
@@ -171,8 +156,7 @@ final class DockWindowPreviewPanelController {
     var windowNumber: Int? { panel?.windowNumber }
     var isParked: Bool {
         guard let panel else { return false }
-        return !isPresented && panel.alphaValue == 0 && panel.ignoresMouseEvents
-            && panel.frame == Self.parkingFrame
+        return !isPresented && panel.alphaValue == 0 && panel.ignoresMouseEvents && panel.frame == Self.parkingFrame
     }
 
     func contains(_ point: CGPoint) -> Bool { frame?.contains(point) == true }
@@ -189,9 +173,7 @@ final class DockWindowPreviewPanelController {
         hostingView.layoutSubtreeIfNeeded()
         panel.orderFrontRegardless()
         panel.displayIfNeeded()
-        // Keep the allocated WindowServer surface ordered but fully offscreen.
-        // Hover only moves this same surface into place; it never pays a cold
-        // order-front cost or exposes a hidden loading window on any display.
+        // Keep the allocated WindowServer surface ordered but parked offscreen.
         panel.setFrame(Self.parkingFrame, display: false)
         content.reset()
         self.hostingView = hostingView
@@ -199,15 +181,11 @@ final class DockWindowPreviewPanelController {
         self.panel = panel
     }
 
-    func show(session: DockWindowPreviewSession, frame: CGRect,
-              select: @escaping (UUID) -> Void) {
+    func show(session: DockWindowPreviewSession, frame: CGRect, select: @escaping (UUID) -> Void) {
         prepare()
         guard let panel, let content else { return }
         content.show(session: session, select: select)
         panel.setFrame(frame, display: false)
-        // The prepared surface can be exposed immediately. Let SwiftUI commit
-        // the replacement content on its normal compositor turn instead of
-        // blocking hover delivery on a synchronous multi-card layout.
         panel.alphaValue = 1
         panel.ignoresMouseEvents = false
         isPresented = true
@@ -218,8 +196,6 @@ final class DockWindowPreviewPanelController {
         panel?.alphaValue = 0
         panel?.ignoresMouseEvents = true
         panel?.setFrame(Self.parkingFrame, display: false)
-        // Keep the already-built SwiftUI/AppKit shell, but replace the real
-        // session so hidden previews release their captured images.
         content?.reset()
     }
 
@@ -227,9 +203,7 @@ final class DockWindowPreviewPanelController {
         dismiss()
         panel?.orderOut(nil)
         panel?.contentView = nil
-        panel = nil
-        hostingView = nil
-        content = nil
+        panel = nil; hostingView = nil; content = nil
     }
 
     static func makePanel() -> NSPanel {

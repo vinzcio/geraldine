@@ -1,6 +1,5 @@
 import Foundation
 import SwiftUI
-import Darwin
 
 struct AppEntry: Identifiable, Hashable {
     let url: URL
@@ -17,8 +16,6 @@ struct AppEntry: Identifiable, Hashable {
 @MainActor
 final class UninstallerViewModel: ObservableObject {
     @Published var apps: [AppEntry] = []
-    /// Starts true: the view loads on appear, so the first frame reads as
-    /// loading rather than flashing the empty state.
     @Published var loading = true
     @Published var query = ""
     @Published var diagnostics: ScanDiagnostics = .empty
@@ -39,15 +36,13 @@ final class UninstallerViewModel: ObservableObject {
         }
     }
 
-    /// A folder to list, or one app bundle found in a listed folder.
     private enum Probe: Sendable {
         case unreadableFolder(URL, String)
         case app(URL)
     }
 
-    /// Shared by the app and the terminal surface: app bundles are sized
-    /// concurrently (bounded, since each one is a full directory walk), and
-    /// results reassemble in probe-plan order like a sequential pass.
+    /// Shared by the app and the terminal surface: app bundles are sized concurrently
+    /// and reassembled in probe-plan order.
     nonisolated static func discoverConcurrently() async -> UninstallerDiscovery {
         assemble(await ScanWork.map(probePlan(), limit: 6) { measure($0) })
     }
@@ -61,8 +56,7 @@ final class UninstallerViewModel: ObservableObject {
         ]
         return dirs.flatMap { dir -> [Probe] in
             do {
-                return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil,
-                                                  options: [.skipsHiddenFiles])
+                return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
                     .filter { $0.pathExtension == "app" }
                     .map(Probe.app)
             } catch {
@@ -95,8 +89,7 @@ final class UninstallerViewModel: ObservableObject {
         measured.forEach { diagnostics.absorb($0.1) }
         diagnostics.finish()
         return UninstallerDiscovery(
-            apps: measured.compactMap(\.0)
-                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
+            apps: measured.compactMap(\.0).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
             diagnostics: diagnostics
         )
     }
@@ -145,8 +138,7 @@ final class LeftoversModel: ObservableObject {
         guard !items.isEmpty else { return }
         phase = .uninstalling
         Task {
-            let r = await Task.detached { TrashService.clean(items) }.value
-            self.result = r
+            self.result = await Task.detached { TrashService.clean(items) }.value
             self.phase = .done
         }
     }
@@ -160,31 +152,23 @@ final class LeftoversModel: ObservableObject {
         }
 
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
-        let lib = home.appendingPathComponent("Library")
-
-        // The app bundle itself.
+        let lib = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library")
         let appItem = ScanItem(url: app.url, name: app.url.lastPathComponent,
                                detail: app.url.deletingLastPathComponent().path, size: app.size)
 
         let launchAgents = lib.appendingPathComponent("LaunchAgents")
         var launchAgentEntries: [LaunchAgentEntry] = []
         do {
-            let agents = try fm.contentsOfDirectory(at: launchAgents, includingPropertiesForKeys: nil)
-            launchAgentEntries = agents.compactMap { Self.launchAgentEntry(at: $0, within: launchAgents) }
+            launchAgentEntries = try fm.contentsOfDirectory(at: launchAgents, includingPropertiesForKeys: nil)
+                .compactMap { Self.launchAgentEntry(at: $0, within: launchAgents) }
         } catch {
-            if fm.fileExists(atPath: launchAgents.path) {
-                diagnostics.noteSkipped(launchAgents, error)
-            }
+            if fm.fileExists(atPath: launchAgents.path) { diagnostics.noteSkipped(launchAgents, error) }
         }
 
         let located = Self.locateLeftovers(
             identity: UninstallerAppIdentity(bundleID: app.bundleID, displayName: app.name),
-            libraryRoot: lib,
-            launchAgents: launchAgentEntries
+            libraryRoot: lib, launchAgents: launchAgentEntries
         )
-        // Candidates are independent folders (Containers can be large), so they
-        // are measured concurrently and folded back in candidate order.
         let measured = await ScanWork.map(located) { candidate -> (MeasuredLeftover?, ScanDiagnostics) in
             var diagnostics = ScanDiagnostics()
             guard FileManager.default.fileExists(atPath: candidate.url.path) else { return (nil, diagnostics) }
@@ -200,33 +184,12 @@ final class LeftoversModel: ObservableObject {
                           diagnostics: diagnostics)
     }
 
-    private nonisolated static let maximumLaunchAgentPlistBytes = 1_048_576
-
     nonisolated static func launchAgentEntry(at url: URL, within root: URL) -> LaunchAgentEntry? {
-        guard url.pathExtension == "plist", isStrictlyContained(url, in: root) else { return nil }
-
-        // LaunchAgents is user-writable. Open without following symlinks, and reject
-        // pipes/devices plus oversized files before reading or parsing their contents.
-        let descriptor = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-        guard descriptor >= 0 else { return nil }
-        defer { Darwin.close(descriptor) }
-
-        var info = stat()
-        guard fstat(descriptor, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size >= 0,
-              info.st_size <= maximumLaunchAgentPlistBytes else { return nil }
-
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        guard let data = try? handle.read(upToCount: maximumLaunchAgentPlistBytes + 1),
-              data.count <= maximumLaunchAgentPlistBytes,
-              let propertyList = try? PropertyListSerialization.propertyList(
-                from: data, options: [], format: nil
-              ),
-              let dictionary = propertyList as? [String: Any] else {
+        guard url.pathExtension == "plist", isStrictlyContained(url, in: root),
+              let dict = try? SafePlistReader.readDictionary(at: url, requireStableSize: false) else {
             return nil
         }
-        return LaunchAgentEntry(url: url, label: dictionary["Label"] as? String)
+        return LaunchAgentEntry(url: url, label: dict["Label"] as? String)
     }
 }
 
@@ -266,39 +229,30 @@ extension LeftoversModel {
         libraryRoot: URL,
         launchAgents: [LaunchAgentEntry]
     ) -> [LeftoverCandidate] {
-        let bundleID = Self.validatedBundleIdentifier(identity.bundleID)
-        let displayName = Self.validatedDisplayName(identity.displayName)
+        let bundleID = validatedBundleIdentifier(identity.bundleID)
+        let displayName = validatedDisplayName(identity.displayName)
         var candidates: [LeftoverCandidate] = []
 
         for relativeRoot in supportedLeftoverRoots {
             let root = libraryRoot.appendingPathComponent(relativeRoot, isDirectory: true)
+            let ext = fileExtension(for: relativeRoot)
             if let bundleID {
-                appendCandidate(to: &candidates, root: root, leaf: bundleID,
-                                pathExtension: fileExtension(for: relativeRoot),
-                                confidence: .bundleIdentifier)
+                appendCandidate(to: &candidates, root: root, leaf: bundleID, pathExtension: ext, confidence: .bundleIdentifier)
             }
             if let displayName {
-                appendCandidate(to: &candidates, root: root, leaf: displayName,
-                                pathExtension: fileExtension(for: relativeRoot),
-                                confidence: .displayName)
+                appendCandidate(to: &candidates, root: root, leaf: displayName, pathExtension: ext, confidence: .displayName)
             }
         }
 
         if let bundleID {
             let root = libraryRoot.appendingPathComponent("LaunchAgents", isDirectory: true)
-            for entry in launchAgents {
-                guard entry.url.pathExtension == "plist",
-                      isStrictlyContained(entry.url, in: root) else { continue }
+            for entry in launchAgents where entry.url.pathExtension == "plist" && isStrictlyContained(entry.url, in: root) {
                 let basename = entry.url.deletingPathExtension().lastPathComponent
-                // Exact identity is deliberate: prefix/substring matches can select a
-                // different app's helper agent for deletion.
+                // Exact identity avoids selecting another app's helper agent.
                 guard basename == bundleID || entry.label == bundleID else { continue }
-                appendCandidate(to: &candidates, candidate: LeftoverCandidate(
-                    url: entry.url, confidence: .bundleIdentifier
-                ))
+                appendCandidate(to: &candidates, candidate: LeftoverCandidate(url: entry.url, confidence: .bundleIdentifier))
             }
         }
-
         return candidates
     }
 
@@ -306,13 +260,8 @@ extension LeftoversModel {
         var strongestByPath: [String: MeasuredLeftover] = [:]
         for leftover in leftovers {
             let key = leftover.item.id
-            guard let existing = strongestByPath[key] else {
-                strongestByPath[key] = leftover
-                continue
-            }
-            if leftover.confidence.rawValue > existing.confidence.rawValue {
-                strongestByPath[key] = leftover
-            }
+            if let existing = strongestByPath[key], leftover.confidence.rawValue <= existing.confidence.rawValue { continue }
+            strongestByPath[key] = leftover
         }
 
         let sorted = strongestByPath.values.sorted { $0.item.size > $1.item.size }
@@ -332,16 +281,11 @@ extension LeftoversModel {
     }
 
     private nonisolated static func appendCandidate(
-        to candidates: inout [LeftoverCandidate],
-        root: URL,
-        leaf: String,
-        pathExtension: String?,
-        confidence: LeftoverMatchConfidence
+        to candidates: inout [LeftoverCandidate], root: URL, leaf: String,
+        pathExtension: String?, confidence: LeftoverMatchConfidence
     ) {
         var url = root.appendingPathComponent(leaf, isDirectory: pathExtension == nil)
-        if let pathExtension {
-            url.appendPathExtension(pathExtension)
-        }
+        if let pathExtension { url.appendPathExtension(pathExtension) }
         guard isStrictlyContained(url, in: root) else { return }
         appendCandidate(to: &candidates, candidate: LeftoverCandidate(url: url, confidence: confidence))
     }
@@ -352,16 +296,14 @@ extension LeftoversModel {
             candidates.append(candidate)
             return
         }
-        if candidate.confidence.rawValue > candidates[index].confidence.rawValue {
-            candidates[index] = candidate
-        }
+        if candidate.confidence.rawValue > candidates[index].confidence.rawValue { candidates[index] = candidate }
     }
 
     private nonisolated static func fileExtension(for relativeRoot: String) -> String? {
         switch relativeRoot {
-        case "Preferences": return "plist"
-        case "Saved Application State": return "savedState"
-        default: return nil
+        case "Preferences": "plist"
+        case "Saved Application State": "savedState"
+        default: nil
         }
     }
 
@@ -370,37 +312,24 @@ extension LeftoversModel {
         guard components.count >= 2,
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
               !value.hasPrefix("."), !value.hasSuffix("."),
-              value.unicodeScalars.allSatisfy(Self.isAllowedBundleScalar) else {
+              value.unicodeScalars.allSatisfy({ [45, 46].contains($0.value) || (48...57).contains($0.value) || (65...90).contains($0.value) || (97...122).contains($0.value) }) else {
             return nil
         }
         return value
     }
 
-    private nonisolated static func isAllowedBundleScalar(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 45, 46, 48...57, 65...90, 97...122: return true
-        default: return false
-        }
-    }
-
     private nonisolated static func validatedDisplayName(_ value: String) -> String? {
         guard !value.isEmpty, value != ".", value != "..",
-              !value.unicodeScalars.contains(where: { scalar in
-                  scalar == "/" || scalar == ":" || scalar.value == 0
-              }) else { return nil }
+              !value.unicodeScalars.contains(where: { $0 == "/" || $0 == ":" || $0.value == 0 }) else { return nil }
         return value
     }
 
     private nonisolated static func isStrictlyContained(_ candidate: URL, in root: URL) -> Bool {
-        let lexicalCandidate = candidate.standardizedFileURL.pathComponents
-        let lexicalRoot = root.standardizedFileURL.pathComponents
-        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-        return isStrictDescendant(lexicalCandidate, of: lexicalRoot)
-            && isStrictDescendant(resolvedCandidate, of: resolvedRoot)
-    }
-
-    private nonisolated static func isStrictDescendant(_ candidate: [String], of root: [String]) -> Bool {
-        candidate.count > root.count && candidate.prefix(root.count).elementsEqual(root)
+        func isDescendant(_ child: [String], of parent: [String]) -> Bool {
+            child.count > parent.count && child.prefix(parent.count).elementsEqual(parent)
+        }
+        return isDescendant(candidate.standardizedFileURL.pathComponents, of: root.standardizedFileURL.pathComponents)
+            && isDescendant(candidate.resolvingSymlinksInPath().standardizedFileURL.pathComponents,
+                            of: root.resolvingSymlinksInPath().standardizedFileURL.pathComponents)
     }
 }
