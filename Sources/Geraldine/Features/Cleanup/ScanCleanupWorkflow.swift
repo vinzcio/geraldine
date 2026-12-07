@@ -2,9 +2,7 @@ import SwiftUI
 
 enum ScanCleanupPhase: Hashable { case idle, scanning, results, cleaning, done }
 
-/// Shared lifecycle for the review-then-trash scan modules (Cleanup, Privacy,
-/// Large Files): one owned background scan at a time, generation-checked
-/// publishing, a cancel that lands on an empty review, and a Trash-first clean.
+/// Shared lifecycle for review-then-trash scan modules (Cleanup, Privacy, Large Files).
 @MainActor
 class ScanCleanupModel: ObservableObject {
     typealias Phase = ScanCleanupPhase
@@ -18,13 +16,10 @@ class ScanCleanupModel: ObservableObject {
     @Published private(set) var scanProgressText: String?
 
     private var scanTask: Task<ScanReport, Never>?
-    /// Only the newest scan may publish; a cancel or reset retires the old ID.
     private var scanID = UUID()
 
     var selectedItems: [ScanItem] { groups.items(in: selection) }
 
-    /// Runs `work` off the main actor. `preselectSafeItems` pre-checks groups
-    /// marked safe by default; user-file scans pass false so nothing is ticked.
     func startScan(progress initialProgress: String, preselectSafeItems: Bool, _ work: @escaping Work) {
         scanTask?.cancel()
         let id = UUID()
@@ -89,18 +84,15 @@ class ScanCleanupModel: ObservableObject {
     }
 }
 
-/// A destructive confirmation the review step must pass before cleaning.
 struct ScanCleanupConfirmation {
     var title: String
     var confirmTitle: String
     var message: String
     var cancelledNotice: String
-    /// Whether the current selection needs this confirmation at all.
     var isRequired: () -> Bool
 }
 
-/// The neutral "you cancelled, nothing changed" line that briefly follows a
-/// cancelled destructive confirmation. Owns its own auto-dismiss timer.
+/// Auto-dismissing notice following a cancelled destructive confirmation.
 struct CancellationNoticeState: DynamicProperty {
     @State private var message: String?
     @State private var clearTask: Task<Void, Never>?
@@ -108,27 +100,23 @@ struct CancellationNoticeState: DynamicProperty {
     var current: String? { message }
 
     func clear() {
-        clearTask?.cancel()
-        clearTask = nil
-        message = nil
+        clearTask?.cancel(); clearTask = nil; message = nil
     }
 
     func note(_ text: String) {
         clearTask?.cancel()
         message = text
         clearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(for: .milliseconds(1800))
             guard !Task.isCancelled, message == text else { return }
-            message = nil
-            clearTask = nil
+            message = nil; clearTask = nil
         }
     }
 
     func cancelPendingClear() { clearTask?.cancel() }
 }
 
-/// The shared page for review-then-trash scan modules: header, phase host,
-/// scanning, empty, review (with an optional destructive confirmation), and done.
+/// Shared page for review-then-trash scan modules.
 struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: View>: View {
     @ObservedObject var model: Model
     let module: Module
@@ -139,13 +127,11 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
     let emptyMessage: String
     let rescanTitle: String
     let emptyActionTitle: String
-    /// Rescan restarts immediately; Large Files instead returns to its setup.
     let rescanStartsScan: Bool
     let actionTitle: String
     let confirmation: ScanCleanupConfirmation?
     let startScan: () -> Void
     let idle: Idle
-    /// Review copy shown below the results list, or above it with `accessoryOnTop`.
     let accessoryOnTop: Bool
     let reviewAccessory: ReviewAccessory
 
@@ -178,7 +164,6 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
     }
 
     private enum VisualPhase: Hashable { case idle, scanning, review, done }
-
     private var visualPhase: VisualPhase {
         switch model.phase {
         case .idle: .idle
@@ -192,7 +177,7 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
         VStack(spacing: 0) {
             ModuleHeader(module: module) {
                 if model.phase == .results || model.phase == .done {
-                    Button { rescan() } label: { Label(rescanTitle, systemImage: "arrow.clockwise") }
+                    Button(action: rescan) { Label(rescanTitle, systemImage: "arrow.clockwise") }
                         .buttonStyle(.soft(module.tint))
                 }
             }
@@ -202,20 +187,13 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
                 case .idle:
                     idle
                 case .scanning:
-                    ScanningState(tint: module.tint,
-                                  icon: scanningIcon,
-                                  label: scanningLabel,
-                                  progressText: model.scanProgressText,
-                                  onCancel: model.cancelScan)
+                    ScanningState(tint: module.tint, icon: scanningIcon, label: scanningLabel,
+                                  progressText: model.scanProgressText, onCancel: model.cancelScan)
                 case .results, .cleaning:
                     if model.groups.isEmpty {
-                        ScanEmptyState(icon: emptyIcon,
-                                       title: emptyTitle,
-                                       message: emptyMessage,
-                                       tint: module.tint,
-                                       diagnostics: model.diagnostics,
-                                       actionTitle: emptyActionTitle,
-                                       action: rescan)
+                        ScanEmptyState(icon: emptyIcon, title: emptyTitle, message: emptyMessage,
+                                       tint: module.tint, diagnostics: model.diagnostics,
+                                       actionTitle: emptyActionTitle, action: rescan)
                     } else {
                         review
                     }
@@ -226,7 +204,7 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
         }
         .confirmationDialog(confirmation?.title ?? "", isPresented: $showConfirmation) {
             if let confirmation {
-                Button(confirmation.confirmTitle, role: .destructive) { beginClean() }
+                Button(confirmation.confirmTitle, role: .destructive, action: beginClean)
                 Button("Cancel", role: .cancel) { cancellation.note(confirmation.cancelledNotice) }
             }
         } message: {
@@ -239,8 +217,7 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
         VStack(spacing: 0) {
             if accessoryOnTop { reviewAccessory }
             ScanResultsView(groups: model.groups, selection: $model.selection,
-                            diagnostics: model.diagnostics,
-                            actionTitle: actionTitle,
+                            diagnostics: model.diagnostics, actionTitle: actionTitle,
                             isBusy: model.phase == .cleaning) {
                 if confirmation?.isRequired() == true {
                     cancellation.clear()
@@ -250,9 +227,7 @@ struct ScanCleanupFlow<Model: ScanCleanupModel, Idle: View, ReviewAccessory: Vie
                 }
             }
             if let message = cancellation.current {
-                CancellationReturnNotice(message: message)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                CancellationReturnNotice(message: message).padding(.horizontal, 16).padding(.bottom, 8)
             }
             if !accessoryOnTop { reviewAccessory }
         }

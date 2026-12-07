@@ -8,26 +8,28 @@ struct CodingUsageView: View {
     private var history: AIUsageHistoryMonitor { state.usageHistory }
 
     private var accounts: [AIUsageAccount] {
-        usage.accounts.filter { account in
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return usage.accounts }
+        return usage.accounts.filter { account in
             let text = [usage.displayName(for: account.identity), account.name,
                         usage.snapshot(for: account.identity).accountEmail ?? ""].joined(separator: " ")
-            return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || text.localizedStandardContains(query.trimmingCharacters(in: .whitespacesAndNewlines))
+            return text.localizedStandardContains(trimmed)
         }
     }
 
     var body: some View {
+        let accounts = self.accounts
         ModulePage(module: .codingUsage, headerStyle: .data, widthRole: .readable) {
             Button {
                 if showHistory {
                     history.refreshPrices()
                     for account in accounts { history.refresh(account.identity) }
-                } else { usage.refreshConnected() }
-            } label: {
-                Label("Refresh Usage", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.quiet(Module.codingUsage.tint))
-            .disabled(!showHistory && !usage.accounts.contains { usage.isConnected($0.identity) })
+                } else {
+                    usage.refreshConnected()
+                }
+            } label: { Label("Refresh Usage", systemImage: "arrow.clockwise") }
+                .buttonStyle(.quiet(Module.codingUsage.tint))
+                .disabled(!showHistory && !usage.accounts.contains { usage.isConnected($0.identity) })
         } content: {
             Picker("Usage measurement", selection: $showHistory) {
                 Text("Allowances").tag(false)
@@ -35,12 +37,11 @@ struct CodingUsageView: View {
             }.pickerStyle(.segmented)
             if !showHistory {
                 Text("Allowances are reported separately by each provider. Percentages from different plans and windows are not a combined balance.")
-                .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            TextField("Find an account or provider", text: $query)
-                .textFieldStyle(.roundedBorder)
+            TextField("Find an account or provider", text: $query).textFieldStyle(.roundedBorder)
             if showHistory {
-                CodingUsageHistoryView(history: history, accounts: accounts, title: { usage.displayName(for: $0) })
+                CodingUsageHistoryView(history: history, accounts: accounts) { usage.displayName(for: $0) }
             } else {
                 ForEach(accounts) { account in
                     CodingUsageAccountCard(
@@ -52,9 +53,7 @@ struct CodingUsageView: View {
                     )
                 }
             }
-            if accounts.isEmpty {
-                Text("No accounts match your search.").foregroundStyle(.secondary)
-            }
+            if accounts.isEmpty { Text("No accounts match your search.").foregroundStyle(.secondary) }
             if !showHistory {
                 Text("Allowances use existing official CLI sign-ins. Showing allowances also enables a menu-bar tile. OpenCode, Pi, and Muse currently provide token history only; use Tokens & Cost.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -66,8 +65,7 @@ struct CodingUsageView: View {
     }
 }
 
-/// A pure presentation surface so ready, cached, unavailable, and hidden states
-/// can be rendered without accessing real accounts or starting a CLI.
+/// Pure presentation surface for ready, cached, unavailable, and hidden allowance states.
 struct CodingUsageAccountCard: View {
     let title: String
     let snapshot: AIUsageSnapshot
@@ -76,7 +74,7 @@ struct CodingUsageAccountCard: View {
     let show: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        SectionCard(tier: .base, padding: 18, cornerRadius: Theme.Radius.card, spacing: 14) {
             HStack(alignment: .top) {
                 Image(systemName: "terminal").foregroundStyle(snapshot.provider.tint)
                     .font(.title2).accessibilityHidden(true)
@@ -96,16 +94,13 @@ struct CodingUsageAccountCard: View {
                         .disabled(isRefreshing || snapshot.status == .loading)
                 }
             }
-            if let status = statusText {
-                Text(status).font(.callout).foregroundStyle(.secondary)
-            }
+            if let status = statusText { Text(status).font(.callout).foregroundStyle(.secondary) }
             ForEach(snapshot.windows) { window in
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(window.title).font(.callout.weight(.medium))
                         Spacer()
-                        Text(String(format: "%.0f%% remaining", window.remainingPercent))
-                            .font(.callout.monospacedDigit())
+                        Text(String(format: "%.0f%% remaining", window.remainingPercent)).font(.callout.monospacedDigit())
                     }
                     ProgressView(value: window.remainingPercent, total: 100)
                         .tint(snapshot.provider.tint)
@@ -118,17 +113,14 @@ struct CodingUsageAccountCard: View {
                 Text("The provider returned no allowance windows.").font(.callout).foregroundStyle(.secondary)
             }
             if let fetchedAt = snapshot.fetchedAt {
-                TimelineView(.everyMinute) { context in
-                    Text(UsageAge.text(fetchedAt, now: context.date))
+                GeraldinePeriodicTimeline(from: Date(), by: 60) { date in
+                    Text(UsageAge.text(fetchedAt, now: date))
                         .font(.caption).foregroundStyle(.secondary)
                         .help("Last successful update: \(fetchedAt.formatted(date: .abbreviated, time: .standard))")
                 }
             }
-            if let source = snapshot.sourceLabel {
-                Text(source).font(.caption2).foregroundStyle(.secondary)
-            }
+            if let source = snapshot.sourceLabel { Text(source).font(.caption2).foregroundStyle(.secondary) }
         }
-        .card(tier: .base)
     }
 
     private var statusText: String? {

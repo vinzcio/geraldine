@@ -4,15 +4,9 @@ struct UninstallerView: View {
     @StateObject private var vm = UninstallerViewModel()
     @State private var selectedApp: AppEntry?
 
-    private let columns = [GridItem(.adaptive(minimum: 250), spacing: 12)]
-
+    private static let columns = [GridItem(.adaptive(minimum: 250), spacing: 12)]
     private enum ContentPhase: Hashable { case loading, empty, loaded }
-
-    private var contentPhase: ContentPhase {
-        if vm.loading { return .loading }
-        if vm.apps.isEmpty { return .empty }
-        return .loaded
-    }
+    private var contentPhase: ContentPhase { vm.loading ? .loading : (vm.apps.isEmpty ? .empty : .loaded) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,37 +19,33 @@ struct UninstallerView: View {
             WorkflowPhaseHost(phase: contentPhase) {
                 switch contentPhase {
                 case .loading:
-                    ScanningState(tint: Module.uninstaller.tint, icon: "app.badge",
-                                  label: "Finding Installed Apps")
+                    ScanningState(tint: Module.uninstaller.tint, icon: "app.badge", label: "Finding Installed Apps")
                 case .empty:
-                    ScanEmptyState(icon: "app.badge",
-                                   title: "No Apps Found",
-                                   message: vm.diagnostics.hasVisibleIssues
-                                       ? "Geraldine could not read every Applications folder."
-                                       : "No removable apps were found in Applications.",
-                                   tint: Module.uninstaller.tint,
-                                   diagnostics: vm.diagnostics,
-                                   actionTitle: "Check Again",
-                                   action: vm.load)
+                    ScanEmptyState(
+                        icon: "app.badge", title: "No Apps Found",
+                        message: vm.diagnostics.hasVisibleIssues
+                            ? "Geraldine could not read every Applications folder."
+                            : "No removable apps were found in Applications.",
+                        tint: Module.uninstaller.tint, diagnostics: vm.diagnostics,
+                        actionTitle: "Check Again", action: vm.load
+                    )
                 case .loaded:
+                    let filtered = vm.filtered
                     VStack(spacing: 0) {
-                        searchBar
-                        if vm.filtered.isEmpty {
-                            EmptyState(icon: "magnifyingglass",
-                                       title: "No Apps Match",
-                                       message: "Try a different search term.",
-                                       tint: Module.uninstaller.tint)
+                        SearchFieldBar(placeholder: "Search Apps", text: $vm.query, style: .capsule)
+                            .padding(.horizontal, Theme.Layout.pagePadding).padding(.bottom, 4)
+                        if filtered.isEmpty {
+                            EmptyState(icon: "magnifyingglass", title: "No Apps Match",
+                                       message: "Try a different search term.", tint: Module.uninstaller.tint)
                         } else {
                             ScrollView {
                                 if vm.diagnostics.hasVisibleIssues {
                                     ScanDiagnosticsBanner(diagnostics: vm.diagnostics)
-                                        .padding(.horizontal, Theme.Layout.pagePadding)
-                                        .padding(.top, 8)
+                                        .padding(.horizontal, Theme.Layout.pagePadding).padding(.top, 8)
                                 }
-                                LazyVGrid(columns: columns, spacing: 12) {
-                                    ForEach(vm.filtered) { app in
-                                        AppCard(app: app,
-                                                isSelected: selectedApp?.id == app.id) {
+                                LazyVGrid(columns: Self.columns, spacing: 12) {
+                                    ForEach(filtered) { app in
+                                        AppCard(app: app, isSelected: selectedApp?.id == app.id) {
                                             if !app.isProtected { selectedApp = app }
                                         }
                                     }
@@ -76,16 +66,6 @@ struct UninstallerView: View {
             }
         }
     }
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search Apps", text: $vm.query).textFieldStyle(.plain)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .adaptiveMaterialBackground(.ultraThin, in: Capsule())
-        .padding(.horizontal, Theme.Layout.pagePadding).padding(.bottom, 4)
-    }
 }
 
 private struct AppCard: View {
@@ -96,12 +76,7 @@ private struct AppCard: View {
     var body: some View {
         Button(action: onUninstall) {
             HStack(spacing: 12) {
-                AppIconPlate(size: 42) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                        .resizable()
-                        .scaledToFit()
-                        .padding(3)
-                }
+                FileIconPlate(url: app.url, size: 42)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(app.name).font(.rounded(14, .semibold)).lineLimit(1)
                     Text("\(app.version.isEmpty ? "" : "v\(app.version) · ")\(Fmt.size(app.size))")
@@ -111,11 +86,8 @@ private struct AppCard: View {
                     }
                 }
                 Spacer()
-                ContextualSymbol(inactive: "trash",
-                                 active: "lock.fill",
-                                 isActive: app.isProtected,
-                                 tint: app.isProtected ? .secondary : Theme.bad,
-                                 size: 15)
+                ContextualSymbol(inactive: "trash", active: "lock.fill", isActive: app.isProtected,
+                                 tint: app.isProtected ? .secondary : Theme.bad, size: 15)
                     .minimumHitArea()
             }
             .selectionPlate(isSelected: isSelected, tint: Module.uninstaller.tint)
@@ -134,7 +106,6 @@ private struct LeftoversSheet: View {
     private var cancellation = CancellationNoticeState()
 
     private enum VisualPhase: Hashable { case scanning, review, done }
-
     private var visualPhase: VisualPhase {
         switch model.phase {
         case .scanning: .scanning
@@ -152,59 +123,40 @@ private struct LeftoversSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                AppIconPlate(size: 44) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                        .resizable()
-                        .scaledToFit()
-                        .padding(3)
-                }
+                FileIconPlate(url: app.url, size: 44)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Uninstall \(app.name)").font(.rounded(17, .bold))
                     Text("Review what will move to the Trash.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                // Report completion so a close after a finished uninstall still
-                // refreshes the app grid, matching the Done button.
-                Button { onClose(model.phase == .done) } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(.quiet(Module.uninstaller.tint))
-                .disabled(model.phase == .uninstalling)
-                .accessibilityLabel("Close uninstall review")
+                Button { onClose(model.phase == .done) } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.quiet(Module.uninstaller.tint))
+                    .disabled(model.phase == .uninstalling)
+                    .accessibilityLabel("Close uninstall review")
             }
             .padding(16)
 
-            UninstallStepIndicator(phase: model.phase)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-
+            UninstallStepIndicator(phase: model.phase).padding(.horizontal, 16).padding(.bottom, 12)
             Divider()
 
             WorkflowPhaseHost(phase: visualPhase) {
                 switch model.phase {
                 case .scanning:
-                    ScanningState(tint: Module.uninstaller.tint, icon: "doc.on.doc",
-                                  label: "Finding Leftover Files")
+                    ScanningState(tint: Module.uninstaller.tint, icon: "doc.on.doc", label: "Finding Leftover Files")
                 case .results, .uninstalling:
                     if model.groups.isEmpty {
-                        ScanEmptyState(icon: "lock.fill",
-                                       title: "Protected App",
+                        ScanEmptyState(icon: "lock.fill", title: "Protected App",
                                        message: model.diagnostics.failure ?? "Geraldine will not uninstall this app.",
-                                       tint: Module.uninstaller.tint,
-                                       diagnostics: model.diagnostics,
-                                       actionTitle: "Close",
-                                       action: { onClose(false) })
+                                       tint: Module.uninstaller.tint, diagnostics: model.diagnostics,
+                                       actionTitle: "Close") { onClose(false) }
                     } else {
                         VStack(spacing: 0) {
                             if let message = cancellation.current {
-                                CancellationReturnNotice(message: message)
-                                    .padding(.horizontal, 16)
-                                    .padding(.bottom, 8)
+                                CancellationReturnNotice(message: message).padding(.horizontal, 16).padding(.bottom, 8)
                             }
                             ScanResultsView(groups: model.groups, selection: $model.selection,
-                                            diagnostics: model.diagnostics,
-                                            actionTitle: "Uninstall", actionIcon: "trash",
-                                            isBusy: model.phase == .uninstalling) {
+                                            diagnostics: model.diagnostics, actionTitle: "Uninstall",
+                                            actionIcon: "trash", isBusy: model.phase == .uninstalling) {
                                 cancellation.clear()
                                 showUninstallConfirmation = true
                             }
@@ -212,10 +164,7 @@ private struct LeftoversSheet: View {
                         .geraldineAnimation(.standard, value: cancellation.current)
                     }
                 case .done:
-                    CleanDoneState(result: model.result,
-                                   actionTitle: "Done",
-                                   actionIcon: "checkmark",
-                                   again: { onClose(true) })
+                    CleanDoneState(result: model.result, actionTitle: "Done", actionIcon: "checkmark") { onClose(true) }
                 }
             }
             .frame(height: 380)
@@ -223,9 +172,11 @@ private struct LeftoversSheet: View {
         .frame(width: 520)
         .onAppear { model.scan() }
         .onDisappear { cancellation.cancelPendingClear() }
-        .confirmationDialog("Uninstall \(app.name)?",
-                            isPresented: $showUninstallConfirmation) {
-            Button("Move App and Leftovers to Trash", role: .destructive) { beginUninstall() }
+        .confirmationDialog("Uninstall \(app.name)?", isPresented: $showUninstallConfirmation) {
+            Button("Move App and Leftovers to Trash", role: .destructive) {
+                cancellation.clear()
+                model.uninstall()
+            }
             Button("Cancel", role: .cancel) {
                 cancellation.note("Uninstall cancelled · \(app.name) and its leftovers were not changed.")
             }
@@ -233,16 +184,10 @@ private struct LeftoversSheet: View {
             Text("Geraldine will move the selected app bundle and selected leftover files to the Trash. Quit \(app.name) first, and restore from Trash if this was a mistake.")
         }
     }
-
-    private func beginUninstall() {
-        cancellation.clear()
-        model.uninstall()
-    }
 }
 
 private struct UninstallStepIndicator: View {
     let phase: LeftoversModel.Phase
-
     private var step: Int {
         switch phase {
         case .scanning: 1
@@ -253,10 +198,8 @@ private struct UninstallStepIndicator: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            stepView(1, title: "App")
-            connector(after: 1)
-            stepView(2, title: "Leftovers")
-            connector(after: 2)
+            stepView(1, title: "App"); connector(after: 1)
+            stepView(2, title: "Leftovers"); connector(after: 2)
             stepView(3, title: "Complete")
         }
         .accessibilityElement(children: .ignore)
@@ -266,13 +209,10 @@ private struct UninstallStepIndicator: View {
 
     private func stepView(_ index: Int, title: String) -> some View {
         HStack(spacing: 5) {
-            ContextualSymbol(inactive: "\(index).circle",
-                             active: "checkmark.circle.fill",
+            ContextualSymbol(inactive: "\(index).circle", active: "checkmark.circle.fill",
                              isActive: step > index || (step == 3 && index == 3),
-                             tint: step >= index ? Module.uninstaller.tint : .secondary,
-                             size: 14)
-            Text(title)
-                .font(.caption2.weight(step == index ? .semibold : .regular))
+                             tint: step >= index ? Module.uninstaller.tint : .secondary, size: 14)
+            Text(title).font(.caption2.weight(step == index ? .semibold : .regular))
                 .foregroundStyle(step >= index ? Color.primary : .secondary)
         }
     }
@@ -280,8 +220,7 @@ private struct UninstallStepIndicator: View {
     private func connector(after index: Int) -> some View {
         Capsule()
             .fill(step > index ? Module.uninstaller.tint.opacity(0.55) : Theme.separator)
-            .frame(maxWidth: .infinity)
-            .frame(height: 2)
+            .frame(maxWidth: .infinity).frame(height: 2)
             .geraldineAnimation(.standard, value: step)
     }
 }

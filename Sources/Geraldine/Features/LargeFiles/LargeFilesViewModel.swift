@@ -27,29 +27,28 @@ final class LargeFilesViewModel: ScanCleanupModel {
     func scan() {
         let root = self.root
         let minBytes = UInt64(minSizeMB * 1_000_000)
-        let progress = "Reading \(root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent) for files over \(thresholdLabel). Packages and hidden files stay out of scope."
+        let label = root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent
+        let progress = "Reading \(label) for files over \(thresholdLabel). Packages and hidden files stay out of scope."
         // Never pre-select user files.
-        startScan(progress: progress, preselectSafeItems: false) { _ in
-            Self.scan(root: root, minBytes: minBytes)
-        }
+        startScan(progress: progress, preselectSafeItems: false) { _ in Self.scan(root: root, minBytes: minBytes) }
     }
 
     nonisolated static func scan(root: URL, minBytes: UInt64) -> ScanReport {
-        let fm = FileManager.default
         let now = Date()
         let cutoff = now.addingTimeInterval(-365 * 24 * 3600)
-        // One formatter for the whole scan — building one per old file is needless work.
         let relativeFormatter = RelativeDateTimeFormatter()
         relativeFormatter.unitsStyle = .full
-        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey,
-                                      .fileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey, .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey, .fileSizeKey, .contentModificationDateKey
+        ]
+        let keySet = Set(keys)
         var diagnostics = ScanDiagnostics()
-        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: keys,
-                                     options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                                     errorHandler: { skippedURL, error in
-                                         diagnostics.noteSkipped(skippedURL, error)
-                                         return true
-                                     }) else {
+        guard let en = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { skippedURL, error in diagnostics.noteSkipped(skippedURL, error); return true }
+        ) else {
             diagnostics.failure = "Geraldine could not open \(root.path)."
             diagnostics.finish(cancelled: Task.isCancelled)
             return ScanReport(groups: [], diagnostics: diagnostics)
@@ -60,23 +59,19 @@ final class LargeFilesViewModel: ScanCleanupModel {
         while let url = en.nextObject() as? URL {
             if Task.isCancelled { break }
             diagnostics.noteScanned()
-            guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
-            // The enumerator already prefetched the size keys; reuse them rather
-            // than issuing a second resource lookup per file (DiskScan.fileSize order).
+            guard let v = try? url.resourceValues(forKeys: keySet), v.isRegularFile == true else { continue }
             let size = UInt64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? v.fileSize ?? 0)
-            let modified = v.contentModificationDate ?? Date()
+            let modified = v.contentModificationDate ?? now
             let detail = url.deletingLastPathComponent().path
             if size >= minBytes {
                 large.append(ScanItem(url: url, detail: detail, size: size))
             } else if modified < cutoff && size > 5_000_000 {
                 let changed = relativeFormatter.localizedString(for: modified, relativeTo: now)
-                old.append(ScanItem(url: url,
-                                    detail: "Last changed \(changed) · \(detail)",
-                                    size: size))
+                old.append(ScanItem(url: url, detail: "Last changed \(changed) · \(detail)", size: size))
             }
         }
         large.sort { $0.size > $1.size }; large = Array(large.prefix(400))
-        old.sort { $0.size > $1.size };   old = Array(old.prefix(200))
+        old.sort { $0.size > $1.size }; old = Array(old.prefix(200))
 
         var groups: [ScanGroup] = []
         if !large.isEmpty {

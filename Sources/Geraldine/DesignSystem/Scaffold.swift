@@ -1,9 +1,7 @@
 import SwiftUI
 
 enum ScreenWidthRole {
-    case fluid
-    case readable
-    case focused
+    case fluid, readable, focused
 
     var maximum: CGFloat {
         switch self {
@@ -15,20 +13,12 @@ enum ScreenWidthRole {
 }
 
 enum PageHeaderStyle {
-    case standard
-    case data
-    case utility
+    case standard, data, utility
 
-    var iconSize: CGFloat {
-        switch self {
-        case .standard, .utility: 46
-        case .data: 52
-        }
-    }
+    var iconSize: CGFloat { self == .data ? 52 : 46 }
 }
 
-/// The shared page hero family. It keeps title, supporting copy, glyph, and
-/// trailing actions aligned across dashboard, workflow, and utility screens.
+/// The shared page hero family keeping title, supporting copy, glyph, and trailing actions aligned.
 struct PageHeader<Trailing: View>: View {
     let module: Module
     let title: String
@@ -65,7 +55,6 @@ struct PageHeader<Trailing: View>: View {
                 ModuleGlyph(systemImage: systemImage, tint: tint, size: style.iconSize)
                     .geraldineEntrance()
             }
-
             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
                 Text(title)
                     .font(style == .data ? .geraldineHero : .geraldineTitle)
@@ -79,9 +68,7 @@ struct PageHeader<Trailing: View>: View {
             .geraldineEntrance(delay: 0.08)
 
             Spacer(minLength: Theme.Spacing.md)
-
-            trailing
-                .geraldineEntrance(delay: 0.16, distance: 6)
+            trailing.geraldineEntrance(delay: 0.16, distance: 6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
@@ -98,15 +85,8 @@ extension PageHeader where Trailing == EmptyView {
         tint: Color? = nil,
         showsGlyph: Bool = true
     ) {
-        self.init(
-            module: module,
-            title: title,
-            subtitle: subtitle,
-            systemImage: systemImage,
-            style: style,
-            tint: tint,
-            showsGlyph: showsGlyph
-        ) { EmptyView() }
+        self.init(module: module, title: title, subtitle: subtitle, systemImage: systemImage,
+                  style: style, tint: tint, showsGlyph: showsGlyph) { EmptyView() }
     }
 }
 
@@ -129,9 +109,7 @@ struct ModuleHeader<Trailing: View>: View {
 }
 
 extension ModuleHeader where Trailing == EmptyView {
-    init(module: Module) {
-        self.init(module: module) { EmptyView() }
-    }
+    init(module: Module) { self.init(module: module) { EmptyView() } }
 }
 
 /// Standard page insets and wide-window behavior without forcing a scroll view.
@@ -153,8 +131,7 @@ struct ScreenContent<Content: View>: View {
     }
 }
 
-/// The default scrolling page scaffold. Feature-specific state stays in the
-/// feature view; this component owns only layout, hierarchy, and page rhythm.
+/// The default scrolling page scaffold. Owns only layout, hierarchy, and page rhythm.
 struct ModulePage<Trailing: View, Content: View>: View {
     let module: Module
     let title: String?
@@ -194,22 +171,12 @@ struct ModulePage<Trailing: View, Content: View>: View {
     var body: some View {
         ScrollView {
             ScreenContent(widthRole: widthRole) {
-                // Plain VStack, deliberately: pages are bounded, so laziness buys
-                // nothing — and a lazy container re-runs its layout for every
-                // per-second metric text change, which profiling showed as the
-                // dominant visible-window cost, scaling with machine load.
+                // Plain VStack: pages are bounded, and a lazy container re-runs
+                // layout on every per-second metric text change.
                 VStack(alignment: .leading, spacing: Theme.Layout.pageSpacing) {
-                    PageHeader(
-                        module: module,
-                        title: title,
-                        subtitle: subtitle,
-                        systemImage: systemImage,
-                        style: headerStyle,
-                        tint: headerTint,
-                        showsGlyph: showsHeaderGlyph
-                    ) {
-                        trailing
-                    }
+                    PageHeader(module: module, title: title, subtitle: subtitle,
+                               systemImage: systemImage, style: headerStyle,
+                               tint: headerTint, showsGlyph: showsHeaderGlyph) { trailing }
                     content
                 }
             }
@@ -230,17 +197,8 @@ extension ModulePage where Trailing == EmptyView {
         showsHeaderGlyph: Bool = true,
         @ViewBuilder content: () -> Content
     ) {
-        self.init(
-            module: module,
-            title: title,
-            subtitle: subtitle,
-            systemImage: systemImage,
-            headerTint: headerTint,
-            headerStyle: headerStyle,
-            widthRole: widthRole,
-            showsHeaderGlyph: showsHeaderGlyph,
-            trailing: { EmptyView() },
-            content: content
-        )
+        self.init(module: module, title: title, subtitle: subtitle, systemImage: systemImage,
+                  headerTint: headerTint, headerStyle: headerStyle, widthRole: widthRole,
+                  showsHeaderGlyph: showsHeaderGlyph, trailing: { EmptyView() }, content: content)
     }
 }

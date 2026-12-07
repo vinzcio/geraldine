@@ -12,8 +12,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Decorative motion runs only while Reduce Motion is off *and* its surface is
-/// visible. Reading both here keeps views from pairing the two by hand.
+/// Decorative motion runs only while Reduce Motion is off *and* its surface is visible.
 struct MotionGate: DynamicProperty {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.geraldineSurfaceActive) private var surfaceActive
@@ -22,33 +21,20 @@ struct MotionGate: DynamicProperty {
     var isReduced: Bool { reduceMotion || !surfaceActive }
 }
 
-/// One interruption-safe motion grammar for Geraldine.
-///
-/// Motion communicates continuity or state. It never exists just to make a
-/// screen busy, and every path has a quiet Reduce Motion equivalent.
+/// One interruption-safe motion grammar for Geraldine, with a quiet Reduce Motion path.
 enum GeraldineMotion {
-    enum Style {
-        case quick
-        case standard
-        case emphasis
-        case gentleSpring
-        case ambient
-    }
+    enum Style { case quick, standard, emphasis, gentleSpring, ambient }
 
     static let pressScale: CGFloat = 0.96
     static let iconSwapScale: CGFloat = 0.25
     static let iconSwapBlur: CGFloat = 4
 
     /// Minimum spacing between animated updates of a per-second live metric
-    /// (number rolls, ring trims, bar widths). Every in-flight animation runs
-    /// the full window render pipeline per frame, so a metric that ticked an
-    /// animation every sample kept that pipeline hot ~continuously. Samples
-    /// between animated updates apply instantly.
+    /// (number rolls, ring trims, bar widths). Samples between animated updates apply instantly.
     static let liveMetricAnimationInterval: TimeInterval = 2.5
 
     /// Applies a live-metric update on the shared cadence: animated when the
-    /// interval since `lastAnimatedAt` has elapsed (and motion is allowed),
-    /// instantly otherwise. `animation` overrides the standard curve.
+    /// interval since `lastAnimatedAt` has elapsed (and motion is allowed), instantly otherwise.
     static func withLiveMetricCadence(_ lastAnimatedAt: Binding<TimeInterval>,
                                       reduceMotion: Bool,
                                       surfaceActive: Bool,
@@ -68,35 +54,29 @@ enum GeraldineMotion {
     static func animation(_ style: Style, reduceMotion: Bool) -> Animation? {
         guard !reduceMotion else { return nil }
         switch style {
-        case .quick:
-            return .timingCurve(0.20, 0, 0, 1, duration: 0.14)
-        case .standard:
-            return .timingCurve(0.20, 0, 0, 1, duration: 0.22)
-        case .emphasis:
-            return .timingCurve(0.16, 0.78, 0.28, 1, duration: 0.38)
-        case .gentleSpring:
-            return .spring(duration: 0.34, bounce: 0)
-        case .ambient:
-            return .easeInOut(duration: 0.9)
+        case .quick: return .timingCurve(0.20, 0, 0, 1, duration: 0.14)
+        case .standard: return .timingCurve(0.20, 0, 0, 1, duration: 0.22)
+        case .emphasis: return .timingCurve(0.16, 0.78, 0.28, 1, duration: 0.38)
+        case .gentleSpring: return .spring(duration: 0.34, bounce: 0)
+        case .ambient: return .easeInOut(duration: 0.9)
+        }
+    }
+
+    /// Runs `updates` with the shared animation when motion is allowed, or directly otherwise.
+    static func perform(_ style: Style, reduceMotion: Bool, _ updates: () -> Void) {
+        if let anim = animation(style, reduceMotion: reduceMotion) {
+            withAnimation(anim, updates)
+        } else {
+            updates()
         }
     }
 
     static func spinner(reduceMotion: Bool) -> Animation? {
-        guard !reduceMotion else { return nil }
-        return .linear(duration: 1.1).repeatForever(autoreverses: false)
+        reduceMotion ? nil : .linear(duration: 1.1).repeatForever(autoreverses: false)
     }
 
     static func breathing(reduceMotion: Bool) -> Animation? {
-        guard !reduceMotion else { return nil }
-        return .easeInOut(duration: 0.9).repeatForever(autoreverses: true)
-    }
-
-    static func pageTransition(reduceMotion: Bool) -> AnyTransition {
-        guard !reduceMotion else { return .opacity }
-        return .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: 10)),
-            removal: .opacity.combined(with: .offset(y: -5))
-        )
+        reduceMotion ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true)
     }
 
     static func moduleTransition(direction: Int, reduceMotion: Bool) -> AnyTransition {
@@ -120,9 +100,7 @@ enum GeraldineMotion {
     }
 }
 
-/// Periodic UI updates exist only while their owning window or popover is
-/// visible. The frozen branch preserves a readable state without an off-screen
-/// timeline continuing to invalidate the SwiftUI tree.
+/// Periodic UI updates run only while their owning window or popover is visible.
 struct GeraldinePeriodicTimeline<Content: View>: View {
     @Environment(\.geraldineSurfaceActive) private var surfaceActive
     let start: Date
@@ -141,9 +119,7 @@ struct GeraldinePeriodicTimeline<Content: View>: View {
     var body: some View {
         Group {
             if surfaceActive {
-                TimelineView(.periodic(from: start, by: interval)) { context in
-                    content(context.date)
-                }
+                TimelineView(.periodic(from: start, by: interval)) { content($0.date) }
             } else {
                 content(frozenDate)
             }
@@ -167,14 +143,9 @@ private struct GeraldineEntranceModifier: ViewModifier {
             .opacity(isVisible ? 1 : 0)
             .offset(y: reduceMotion || isVisible ? 0 : distance)
             .blur(radius: reduceMotion || isVisible ? 0 : 4)
-            .onAppear {
-                if surfaceActive { revealIfNeeded() }
-            }
+            .onAppear { if surfaceActive { revealIfNeeded() } }
             .onChange(of: surfaceActive) { _, active in
-                // Reveal-once: only animate in when the surface first becomes
-                // active. Don't reset on inactive — that replayed the entrance
-                // every time the window was occluded and re-revealed. Genuine
-                // teardown resets @State (isVisible) on its own.
+                // Reveal-once: don't reset on inactive so occlusion never replays entrances.
                 if active { revealIfNeeded() }
             }
     }
@@ -185,9 +156,7 @@ private struct GeraldineEntranceModifier: ViewModifier {
             isVisible = true
             return
         }
-        withAnimation(animation.delay(delay)) {
-            isVisible = true
-        }
+        withAnimation(animation.delay(delay)) { isVisible = true }
     }
 }
 
@@ -197,10 +166,7 @@ private struct GeraldineStateChangeModifier<Value: Equatable>: ViewModifier {
     let style: GeraldineMotion.Style
 
     func body(content: Content) -> some View {
-        content.animation(
-            GeraldineMotion.animation(style, reduceMotion: motion.isReduced),
-            value: value
-        )
+        content.animation(GeraldineMotion.animation(style, reduceMotion: motion.isReduced), value: value)
     }
 }
 
@@ -209,8 +175,7 @@ extension View {
         environment(\.geraldineSurfaceActive, isActive)
     }
 
-    /// A small, split-friendly page entrance. Apply to semantic chunks with
-    /// 80–100 ms increments instead of animating one giant container.
+    /// A small, split-friendly page entrance applied to semantic chunks.
     func geraldineEntrance(delay: Double = 0, distance: CGFloat = 10) -> some View {
         modifier(GeraldineEntranceModifier(delay: delay, distance: distance))
     }

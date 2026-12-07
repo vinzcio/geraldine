@@ -10,18 +10,12 @@ struct MaintenanceTask: Identifiable {
 
     var confirmationMessage: String {
         switch id {
-        case "dns":
-            return "This restarts DNS cache services. Existing network activity may briefly pause."
-        case "purge":
-            return "This asks macOS to release cached memory and purgeable disk space. Apps may feel slower while caches rebuild."
-        case "periodic":
-            return "This runs macOS daily, weekly, and monthly maintenance scripts now. It can take several minutes."
-        case "spotlight":
-            return "This erases and rebuilds the Spotlight index for the startup volume. Search results may be incomplete until indexing finishes."
-        case "launchservices":
-            return "This rebuilds the Open With application registry. Finder and app launch menus may refresh while it runs."
-        default:
-            return detail
+        case "dns": "This restarts DNS cache services. Existing network activity may briefly pause."
+        case "purge": "This asks macOS to release cached memory and purgeable disk space. Apps may feel slower while caches rebuild."
+        case "periodic": "This runs macOS daily, weekly, and monthly maintenance scripts now. It can take several minutes."
+        case "spotlight": "This erases and rebuilds the Spotlight index for the startup volume. Search results may be incomplete until indexing finishes."
+        case "launchservices": "This rebuilds the Open With application registry. Finder and app launch menus may refresh while it runs."
+        default: detail
         }
     }
 }
@@ -50,34 +44,22 @@ struct LiveMaintenanceCommandRunner: MaintenanceCommandRunning {
     func run(_ launchPath: String, arguments: [String]) async -> MaintenanceCommandResult {
         await Task.detached {
             let result = Shell.run(launchPath, arguments)
-            return MaintenanceCommandResult(
-                ok: result.status == 0,
-                output: result.output,
-                finishedAt: result.finishedAt
-            )
+            return MaintenanceCommandResult(ok: result.status == 0, output: result.output, finishedAt: result.finishedAt)
         }.value
     }
 
     func runAdmin(_ command: String) async -> MaintenanceCommandResult {
         await Task.detached {
             let result = Shell.runAdmin(command)
-            return MaintenanceCommandResult(
-                ok: result.ok,
-                output: result.output,
-                finishedAt: result.finishedAt
-            )
+            return MaintenanceCommandResult(ok: result.ok, output: result.output, finishedAt: result.finishedAt)
         }.value
     }
 }
 
-protocol MaintenanceClock: Sendable {
-    func waitForIdleRevert() async
-}
+protocol MaintenanceClock: Sendable { func waitForIdleRevert() async }
 
 struct SystemMaintenanceClock: MaintenanceClock {
-    func waitForIdleRevert() async {
-        try? await Task.sleep(nanoseconds: 2_500_000_000)
-    }
+    func waitForIdleRevert() async { try? await Task.sleep(for: .milliseconds(2500)) }
 }
 
 @MainActor
@@ -87,13 +69,10 @@ final class MaintenanceViewModel: ObservableObject {
 
     private let runner: any MaintenanceCommandRunning
     private let clock: any MaintenanceClock
-
     let tasks: [MaintenanceTask]
 
-    init(
-        runner: any MaintenanceCommandRunning = LiveMaintenanceCommandRunner(),
-        clock: any MaintenanceClock = SystemMaintenanceClock()
-    ) {
+    init(runner: any MaintenanceCommandRunning = LiveMaintenanceCommandRunner(),
+         clock: any MaintenanceClock = SystemMaintenanceClock()) {
         self.runner = runner
         self.clock = clock
         self.tasks = Self.defaultTasks
@@ -106,16 +85,13 @@ final class MaintenanceViewModel: ObservableObject {
               command: "dscacheutil -flushcache; killall -HUP mDNSResponder"),
         .init(id: "purge", title: "Free Purgeable Space",
               detail: "Releases cached memory and disk that macOS is holding.",
-              icon: "internaldrive", needsAdmin: true,
-              command: "/usr/sbin/purge"),
+              icon: "internaldrive", needsAdmin: true, command: "/usr/sbin/purge"),
         .init(id: "periodic", title: "Run Maintenance Scripts",
               detail: "Runs macOS's built-in daily, weekly and monthly upkeep.",
-              icon: "calendar", needsAdmin: true,
-              command: "periodic daily weekly monthly"),
+              icon: "calendar", needsAdmin: true, command: "periodic daily weekly monthly"),
         .init(id: "spotlight", title: "Rebuild Spotlight Index",
               detail: "Fixes search when results are missing or wrong.",
-              icon: "magnifyingglass", needsAdmin: true,
-              command: "mdutil -E /"),
+              icon: "magnifyingglass", needsAdmin: true, command: "mdutil -E /"),
         .init(id: "launchservices", title: "Rebuild \u{201C}Open With\u{201D} Menu",
               detail: "Clears duplicate app entries in the Open With menu.",
               icon: "square.and.arrow.up.on.square", needsAdmin: false,
@@ -128,29 +104,14 @@ final class MaintenanceViewModel: ObservableObject {
     func run(_ task: MaintenanceTask) {
         status[task.id] = .running
         Task {
-            let result: MaintenanceCommandResult
-            if task.needsAdmin {
-                result = await runner.runAdmin(task.command)
-            } else {
-                result = await runner.run("/bin/sh", arguments: ["-c", task.command])
-            }
-            let run = MaintenanceRun(
-                ok: result.ok,
-                command: task.command,
-                output: result.output,
-                finishedAt: result.finishedAt
-            )
+            let result = task.needsAdmin
+                ? await runner.runAdmin(task.command)
+                : await runner.run("/bin/sh", arguments: ["-c", task.command])
+            let run = MaintenanceRun(ok: result.ok, command: task.command,
+                                     output: result.output, finishedAt: result.finishedAt)
             self.lastRuns[task.id] = run
             self.status[task.id] = run.ok ? .done : .failed
-            if run.ok { self.scheduleIdleRevert(task.id) }
-        }
-    }
-
-    /// A successful task shows .done briefly, then returns to .idle so its button
-    /// stays tappable. lastRuns is left intact so the completion time still reads.
-    private func scheduleIdleRevert(_ id: String) {
-        Task {
-            await resetSuccessfulStateAfterDelay(id)
+            if run.ok { Task { await self.resetSuccessfulStateAfterDelay(task.id) } }
         }
     }
 
