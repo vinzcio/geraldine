@@ -4,52 +4,29 @@ import IOKit.pwr_mgt
 
 // MARK: - JSON helpers
 
-/// One JSON representation for every control response. Doubles are sanitized
-/// because JSONEncoder throws on NaN and infinity, and live metrics can
-/// legitimately arrive empty before the first sample.
+/// Sanitizes live metrics for JSON encoding (NaN/infinity become `.null`).
 enum ControlJSON {
-    static func number(_ value: Double) -> JSONValue {
-        value.isFinite ? .double(value) : .null
-    }
+    static func number(_ value: Double) -> JSONValue { value.isFinite ? .double(value) : .null }
+    static func optionalNumber(_ value: Double?) -> JSONValue { value.map(number) ?? .null }
+    static func bytes(_ value: UInt64) -> JSONValue { .int(Int(clamping: value)) }
+    static func bytes(_ value: Double) -> JSONValue { bytes(uint64(value)) }
+    static func date(_ value: Date?) -> JSONValue { value.map { .string(ControlFormat.iso($0)) } ?? .null }
+    static func string(_ value: String?) -> JSONValue { value.map(JSONValue.string) ?? .null }
 
-    static func optionalNumber(_ value: Double?) -> JSONValue {
-        value.map(number) ?? .null
-    }
-
-    static func bytes(_ value: UInt64) -> JSONValue {
-        .int(Int(clamping: value))
-    }
-
-    /// Safe Double → UInt64 for live measurements. Never traps on NaN or an
-    /// out-of-range value; those become zero.
+    /// Safe Double → UInt64 for live measurements; NaN or out-of-range values become zero.
     static func uint64(_ value: Double) -> UInt64 {
         guard value.isFinite, value > 0 else { return 0 }
         return UInt64(exactly: value.rounded(.towardZero)) ?? 0
     }
-
-    static func date(_ value: Date?) -> JSONValue {
-        value.map { .string(ControlFormat.iso($0)) } ?? .null
-    }
-
-    static func string(_ value: String?) -> JSONValue {
-        value.map(JSONValue.string) ?? .null
-    }
 }
 
 enum ControlFormat {
-    private static let isoFormatter = ISO8601DateFormatter()
-
-    static func iso(_ date: Date) -> String {
-        isoFormatter.string(from: date)
-    }
-
-    static func plural(_ count: Int, _ noun: String) -> String {
-        "\(count) \(noun)\(count == 1 ? "" : "s")"
-    }
+    /// Thread-safe UTC `yyyy-MM-dd'T'HH:mm:ssZ` formatting (safe across detached scan tasks).
+    static func iso(_ date: Date) -> String { date.ISO8601Format() }
+    static func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
 }
 
-/// A finished command's machine and human renderings. Both are Sendable, so
-/// heavy scans build them entirely off the main actor.
+/// A finished command's Sendable machine and human renderings.
 struct ControlOutput: Sendable {
     var result: JSONValue
     var text: [String]
@@ -57,8 +34,7 @@ struct ControlOutput: Sendable {
 
 // MARK: - Power assertions
 
-/// A read-only view of Geraldine's own IOPM assertions. The API is queried on
-/// demand, never polled, so the control surface adds no idle wakeups.
+/// On-demand read-only snapshot of Geraldine's own IOPM assertions (zero idle polling).
 struct PowerAssertionSnapshot: Sendable {
     var available: Bool
     var idleSleep: Bool
@@ -66,17 +42,12 @@ struct PowerAssertionSnapshot: Sendable {
     var names: [String]
 
     static let unavailable = PowerAssertionSnapshot(available: false, idleSleep: false, displaySleep: false, names: [])
-
     var count: Int { names.count }
 
     static func current(pid: pid_t = getpid()) -> PowerAssertionSnapshot {
         var raw: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
-              let dictionary = raw?.takeRetainedValue() as NSDictionary? else {
-            return .unavailable
-        }
-        // No entry for this process is a valid empty result once the API has
-        // succeeded; only an API failure is "unavailable".
+              let dictionary = raw?.takeRetainedValue() as NSDictionary? else { return .unavailable }
         var snapshot = PowerAssertionSnapshot(available: true, idleSleep: false, displaySleep: false, names: [])
         for (key, value) in dictionary {
             let owner = (key as? NSNumber)?.int32Value ?? (key as? String).flatMap { Int32($0) }
@@ -87,11 +58,8 @@ struct PowerAssertionSnapshot: Sendable {
                 guard name == "Geraldine Keep Awake" else { continue }
                 snapshot.names.append(name)
                 let type = assertion["AssertType"] as? String ?? assertion[kIOPMAssertionTypeKey as String] as? String ?? ""
-                if type == (kIOPMAssertionTypeNoIdleSleep as String) {
-                    snapshot.idleSleep = true
-                } else if type == (kIOPMAssertionTypePreventUserIdleDisplaySleep as String) {
-                    snapshot.displaySleep = true
-                }
+                if type == (kIOPMAssertionTypeNoIdleSleep as String) { snapshot.idleSleep = true }
+                else if type == (kIOPMAssertionTypePreventUserIdleDisplaySleep as String) { snapshot.displaySleep = true }
             }
         }
         return snapshot
@@ -99,10 +67,8 @@ struct PowerAssertionSnapshot: Sendable {
 
     var json: JSONValue {
         .object([
-            "available": .bool(available),
-            "systemSleepPrevented": .bool(idleSleep),
-            "displaySleepPrevented": .bool(displaySleep),
-            "assertionCount": .int(count)
+            "available": .bool(available), "systemSleepPrevented": .bool(idleSleep),
+            "displaySleepPrevented": .bool(displaySleep), "assertionCount": .int(count)
         ])
     }
 
@@ -119,8 +85,7 @@ struct PowerAssertionSnapshot: Sendable {
 
 // MARK: - Scan reports
 
-/// The control view of a scanner's grouped report. Every item and diagnostic
-/// reaches the JSON; only the human summary abbreviates.
+/// Control view of a grouped scan report: full items/diagnostics in JSON, preview in text.
 struct ControlScanReport {
     var groups: [ScanGroup]
     var diagnostics: ScanDiagnostics
@@ -138,13 +103,11 @@ struct ControlScanReport {
         var object: [String: JSONValue] = [
             "groups": .array(groups.map { group in
                 .object([
-                    "title": .string(group.title),
-                    "itemCount": .int(group.items.count),
-                    "totalBytes": ControlJSON.bytes(group.totalSize),
-                    "safeByDefault": .bool(group.safeByDefault),
-                    "items": .array(group.items.map { item in
-                        .object(["name": .string(item.name), "path": .string(item.url.path),
-                                 "detail": .string(item.detail), "bytes": ControlJSON.bytes(item.size)])
+                    "title": .string(group.title), "itemCount": .int(group.items.count),
+                    "totalBytes": ControlJSON.bytes(group.totalSize), "safeByDefault": .bool(group.safeByDefault),
+                    "items": .array(group.items.map {
+                        .object(["name": .string($0.name), "path": .string($0.url.path),
+                                 "detail": .string($0.detail), "bytes": ControlJSON.bytes($0.size)])
                     })
                 ])
             }),
@@ -178,8 +141,6 @@ struct ControlScanReport {
         ControlOutput(result: json, text: humanLines(title: title))
     }
 
-    /// Scans report every diagnostic field; application and launch-item lists
-    /// keep their established subset.
     static func diagnostics(_ diagnostics: ScanDiagnostics, complete: Bool) -> JSONValue {
         var object: [String: JSONValue] = [
             "skippedTotal": .int(diagnostics.skippedTotal),

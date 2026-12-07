@@ -2,40 +2,33 @@ import Foundation
 import GeraldineControl
 
 enum ControlSettingsError: Error, LocalizedError {
-    case readOnly(String)
-    case unknownKey(String)
-    case invalidValue(key: String, message: String)
-    case failed(String)
+    case readOnly(String), unknownKey(String), invalidValue(key: String, message: String), failed(String)
 
     var errorDescription: String? {
         switch self {
-        case .readOnly(let key): return "\"\(key)\" is read-only."
-        case .unknownKey(let key): return "Unknown setting \"\(key)\"."
-        case .invalidValue(let key, let message): return "Invalid value for \(key): \(message)"
-        case .failed(let message): return message
+        case .readOnly(let key): "\"\(key)\" is read-only."
+        case .unknownKey(let key): "Unknown setting \"\(key)\"."
+        case .invalidValue(let key, let message): "Invalid value for \(key): \(message)"
+        case .failed(let message): message
         }
     }
 }
 
 enum ControlWidgetError: Error, LocalizedError {
-    case unknownWidget(String)
-    case unknownSize(String)
-    case unknownTarget(String)
-    case notResizable(String)
+    case unknownWidget(String), unknownSize(String), unknownTarget(String), notResizable(String)
 
     var errorDescription: String? {
         switch self {
-        case .unknownWidget(let id): return "Unknown widget \"\(id)\"."
-        case .unknownSize(let size): return "Unknown widget size \"\(size)\"."
-        case .unknownTarget(let id): return "The layout has no widget \"\(id)\"."
-        case .notResizable(let id): return "Widget \"\(id)\" cannot be resized."
+        case .unknownWidget(let id): "Unknown widget \"\(id)\"."
+        case .unknownSize(let size): "Unknown widget size \"\(size)\"."
+        case .unknownTarget(let id): "The layout has no widget \"\(id)\"."
+        case .notResizable(let id): "Widget \"\(id)\" cannot be resized."
         }
     }
 }
 
-/// The live settings surface. Every setter goes through the same controller the
-/// UI uses, so it applies immediately and persists through the existing didSet
-/// hooks. Nothing here writes a preference behind a live object's back.
+/// Live settings and widget layout adapter. Every write flows through the same
+/// controllers and `didSet` hooks the UI uses.
 @MainActor
 final class ControlSettings {
     private var state: AppState { .shared }
@@ -55,9 +48,6 @@ final class ControlSettings {
 
     // MARK: - Accessors
 
-    /// How one catalog key reads from and writes to its live controller. Values
-    /// reaching `write` already passed `SettingsCatalog.parse`; the guards here
-    /// only defend the controller's own types.
     private struct Accessor {
         var read: @MainActor (ControlSettings, SettingDefinition) -> JSONValue
         var write: @MainActor (ControlSettings, JSONValue, SettingDefinition) throws -> Void
@@ -70,23 +60,39 @@ final class ControlSettings {
     }
 
     private static func flag<Object>(_ owner: @escaping Owner<Object>, _ path: ReferenceWritableKeyPath<Object, Bool>) -> Accessor {
-        Accessor(
-            read: { settings, _ in .bool(owner(settings)[keyPath: path]) },
-            write: { settings, value, definition in
-                guard let flag = value.boolValue else { throw invalid(definition, "expected true or false") }
-                owner(settings)[keyPath: path] = flag
-            })
+        Accessor(read: { s, _ in .bool(owner(s)[keyPath: path]) },
+                 write: { s, v, d in
+                     guard let flag = v.boolValue else { throw invalid(d, "expected true or false") }
+                     owner(s)[keyPath: path] = flag
+                 })
+    }
+
+    private static func intAccessor<Object>(_ owner: @escaping Owner<Object>, _ path: ReferenceWritableKeyPath<Object, Int>) -> Accessor {
+        Accessor(read: { s, _ in .int(owner(s)[keyPath: path]) },
+                 write: { s, v, d in
+                     guard let number = v.intValue else { throw invalid(d, "expected an integer") }
+                     owner(s)[keyPath: path] = number
+                 })
+    }
+
+    private static func stringAccessor<Object>(
+        _ owner: @escaping Owner<Object>, _ path: ReferenceWritableKeyPath<Object, String>, expected: String
+    ) -> Accessor {
+        Accessor(read: { s, _ in .string(owner(s)[keyPath: path]) },
+                 write: { s, v, d in
+                     guard let text = v.stringValue else { throw invalid(d, "expected \(expected)") }
+                     owner(s)[keyPath: path] = text
+                 })
     }
 
     private static func choice<Object, Value: RawRepresentable>(
         _ owner: @escaping Owner<Object>, _ path: ReferenceWritableKeyPath<Object, Value>, expected: String
     ) -> Accessor where Value.RawValue == String {
-        Accessor(
-            read: { settings, _ in .string(owner(settings)[keyPath: path].rawValue) },
-            write: { settings, value, definition in
-                guard let parsed = value.stringValue.flatMap(Value.init(rawValue:)) else { throw invalid(definition, "expected \(expected)") }
-                owner(settings)[keyPath: path] = parsed
-            })
+        Accessor(read: { s, _ in .string(owner(s)[keyPath: path].rawValue) },
+                 write: { s, v, d in
+                     guard let parsed = v.stringValue.flatMap(Value.init(rawValue:)) else { throw invalid(d, "expected \(expected)") }
+                     owner(s)[keyPath: path] = parsed
+                 })
     }
 
     private static let accessors: [String: Accessor] = {
@@ -100,48 +106,34 @@ final class ControlSettings {
             "keepAwake.deactivateOnBattery": flag(awake, \.deactivateOnBattery),
             "keepAwake.pauseWhenScreenLocked": flag(awake, \.pauseWhenScreenLocked),
             "keepAwake.simulateIdleActivity": flag(awake, \.simulateIdleActivity),
-            "keepAwake.idleActivityDelayMinutes": Accessor(
-                read: { settings, _ in .int(settings.keepAwake.idleActivityDelayMinutes) },
-                write: { settings, value, definition in
-                    guard let minutes = value.intValue else { throw invalid(definition, "expected an integer") }
-                    settings.keepAwake.idleActivityDelayMinutes = minutes
-                }),
+            "keepAwake.idleActivityDelayMinutes": intAccessor(awake, \.idleActivityDelayMinutes),
             "appShape": choice(app, \.appShape, expected: "an app shape"),
             "networkRateUnit": Accessor(
-                read: { settings, _ in .string(settings.networkRateUnit.rawValue) },
-                write: { settings, value, definition in
-                    guard let raw = value.stringValue, NetworkRateUnit(rawValue: raw) != nil else {
-                        throw invalid(definition, "expected bytesPerSecond or bitsPerSecond")
+                read: { s, _ in .string(s.networkRateUnit.rawValue) },
+                write: { s, v, d in
+                    guard let raw = v.stringValue, NetworkRateUnit(rawValue: raw) != nil else {
+                        throw invalid(d, "expected bytesPerSecond or bitsPerSecond")
                     }
-                    settings.defaults.set(raw, forKey: "networkRateUnit")
+                    s.defaults.set(raw, forKey: "networkRateUnit")
                 }),
-            // ControlHost refreshes the launch-at-login cache off the main
-            // actor before `settings get` or `set` reads this key.
+            // ControlHost refreshes LaunchAtLogin off-actor before `settings get|set` reads this key.
             "launchAtLogin": Accessor(
                 read: { _, _ in .bool(LaunchAtLogin.cachedIsEnabled) },
-                write: { _, value, definition in
-                    guard let enabled = value.boolValue else { throw invalid(definition, "expected true or false") }
+                write: { _, v, d in
+                    guard let enabled = v.boolValue else { throw invalid(d, "expected true or false") }
                     guard LaunchAtLogin.set(enabled) else {
-                        throw ControlSettingsError.failed(
-                            "macOS rejected the login-item change. Allow Geraldine in System Settings > General > Login Items."
-                        )
+                        throw ControlSettingsError.failed("macOS rejected the login-item change. Allow Geraldine in System Settings > General > Login Items.")
                     }
                 }),
             "menuBar.metric": Accessor(
-                read: { settings, _ in .string(settings.menuBarMetric.rawValue) },
-                write: { settings, value, definition in
-                    guard let metric = value.stringValue.flatMap(MetricKind.init(rawValue:)) else { throw invalid(definition, "expected a metric") }
-                    settings.state.layout.setShown(.metric(metric), true)
-                    settings.state.layout.moveToFront(.metric(metric))
+                read: { s, _ in .string(s.menuBarMetric.rawValue) },
+                write: { s, v, d in
+                    guard let metric = v.stringValue.flatMap(MetricKind.init(rawValue:)) else { throw invalid(d, "expected a metric") }
+                    s.state.layout.setShown(.metric(metric), true)
+                    s.state.layout.moveToFront(.metric(metric))
                 }),
-            "geraldine.widgetLayout.v3": Accessor(
-                read: { settings, _ in settings.layoutValue() },
-                write: { settings, value, _ in try settings.applyLayout(value) }),
-            "geraldine.aiUsage.connected": Accessor(
-                read: { settings, _ in settings.connectedUsageValue() },
-                write: { _, _, definition in
-                    throw ControlSettingsError.readOnly(definition.key)
-                }),
+            "geraldine.widgetLayout.v3": Accessor(read: { s, _ in s.layoutValue() }, write: { s, v, _ in try s.applyLayout(v) }),
+            "geraldine.aiUsage.connected": Accessor(read: { s, _ in s.connectedUsageValue() }, write: { _, _, d in throw ControlSettingsError.readOnly(d.key) }),
             "powerTools.dock.actionsEnabled": flag(tools, \.dockActionsEnabled),
             "powerTools.dock.windowPreviewsEnabled": flag(tools, \.dockWindowPreviewsEnabled),
             "powerTools.dock.activeClickBehavior": choice(tools, \.activeDockClickBehavior, expected: "a Dock active-click behavior"),
@@ -158,35 +150,26 @@ final class ControlSettings {
             "powerTools.finder.optionNNewFile": flag(tools, \.finderOptionNNewFile),
             "powerTools.finder.backspaceMovesToTrash": flag(tools, \.finderBackspaceMovesToTrash),
             "calendar.showCalendar": flag(calendar, \.showCalendar),
-            // Stored as the weekday number, exposed by name.
             "calendar.firstWeekday": Accessor(
-                read: { settings, definition in
-                    SettingsCatalog.exposedValue(.int(settings.calendar.firstWeekday.rawValue), for: definition)
-                },
-                write: { settings, value, definition in
-                    let stored = SettingsCatalog.storedValue(value, for: definition).intValue
-                    guard let weekday = stored.flatMap(FirstWeekday.init(rawValue:)) else { throw invalid(definition, "expected a weekday") }
-                    settings.calendar.firstWeekday = weekday
+                read: { s, d in SettingsCatalog.exposedValue(.int(s.calendar.firstWeekday.rawValue), for: d) },
+                write: { s, v, d in
+                    guard let weekday = SettingsCatalog.storedValue(v, for: d).intValue.flatMap(FirstWeekday.init(rawValue:)) else {
+                        throw invalid(d, "expected a weekday")
+                    }
+                    s.calendar.firstWeekday = weekday
                 }),
             "calendar.showWeekNumbers": flag(calendar, \.showWeekNumbers),
             "calendar.highlightWeekends": flag(calendar, \.highlightWeekends),
             "calendar.clockStyle": choice(calendar, \.clockStyle, expected: "a clock style"),
             "calendar.showSeconds": flag(calendar, \.showSeconds),
             "calendar.dateStyle": choice(calendar, \.dateStyle, expected: "a date style"),
-            "calendar.customDateFormat": Accessor(
-                read: { settings, _ in .string(settings.calendar.customDateFormat) },
-                write: { settings, value, definition in
-                    guard let format = value.stringValue else { throw invalid(definition, "expected a date format") }
-                    settings.calendar.customDateFormat = format
-                }),
+            "calendar.customDateFormat": stringAccessor(calendar, \.customDateFormat, expected: "a date format"),
             "calendar.showWorldClocks": flag(calendar, \.showWorldClocks),
             "calendar.showDayNightIcons": flag(calendar, \.showDayNightIcons),
             "calendar.showTimeTravel": flag(calendar, \.showTimeTravel),
             "calendar.worldClocks.v1": Accessor(
-                read: { settings, _ in
-                    .array(settings.calendar.clocks.map { .object(["timeZoneID": .string($0.timeZoneID), "label": .string($0.label)]) })
-                },
-                write: { settings, value, _ in settings.calendar.clocks = try settings.clocks(from: value) })
+                read: { s, _ in .array(s.calendar.clocks.map { .object(["timeZoneID": .string($0.timeZoneID), "label": .string($0.label)]) }) },
+                write: { s, v, _ in s.calendar.clocks = try s.clocks(from: v) })
         ]
     }()
 
@@ -194,35 +177,26 @@ final class ControlSettings {
         defaults.string(forKey: "networkRateUnit").flatMap(NetworkRateUnit.init(rawValue:)) ?? .bytesPerSecond
     }
 
-    private var menuBarMetric: MetricKind {
-        state.layout.menuBarKind(hasBattery: state.monitor.hasBattery)
-    }
+    private var menuBarMetric: MetricKind { state.layout.menuBarKind(hasBattery: state.monitor.hasBattery) }
 
     // MARK: - Reading and writing
 
     func snapshot() -> [String: JSONValue] {
-        SettingsCatalog.definitions.reduce(into: [:]) { values, definition in
-            values[definition.key] = value(for: definition)
-        }
+        SettingsCatalog.definitions.reduce(into: [:]) { $0[$1.key] = value(for: $1) }
     }
 
     func value(for definition: SettingDefinition) -> JSONValue {
         Self.accessors[definition.key]?.read(self, definition) ?? definition.defaultValue
     }
 
-    func definitionsValue() -> JSONValue {
-        .array(SettingsCatalog.definitions.map(\.json))
-    }
+    func definitionsValue() -> JSONValue { SettingsCatalog.definitionsJSON }
 
     func set(key: String, rawValue: String) throws -> (previous: JSONValue, current: JSONValue) {
         guard let definition = SettingsCatalog.definition(for: key) else { throw ControlSettingsError.unknownKey(key) }
         guard !definition.readOnly else { throw ControlSettingsError.readOnly(key) }
         let value: JSONValue
-        do {
-            value = try SettingsCatalog.parse(rawValue, for: definition)
-        } catch {
-            throw ControlSettingsError.invalidValue(key: key, message: error.localizedDescription)
-        }
+        do { value = try SettingsCatalog.parse(rawValue, for: definition) }
+        catch { throw ControlSettingsError.invalidValue(key: key, message: error.localizedDescription) }
         guard let accessor = Self.accessors[key] else { throw ControlSettingsError.unknownKey(key) }
         let previous = accessor.read(self, definition)
         try accessor.write(self, value, definition)
@@ -233,12 +207,10 @@ final class ControlSettings {
         let key = "calendar.worldClocks.v1"
         guard let array = value.arrayValue else { throw ControlSettingsError.invalidValue(key: key, message: "expected a JSON array of {timeZoneID,label}") }
         return try array.map { element in
-            guard let object = element.objectValue,
-                  let identifier = object["timeZoneID"]?.stringValue,
-                  TimeZone(identifier: identifier) != nil else {
+            guard let object = element.objectValue, let id = object["timeZoneID"]?.stringValue, TimeZone(identifier: id) != nil else {
                 throw ControlSettingsError.invalidValue(key: key, message: "each clock needs a valid IANA timeZoneID")
             }
-            return WorldClock(timeZoneID: identifier, label: object["label"]?.stringValue ?? "")
+            return WorldClock(timeZoneID: id, label: object["label"]?.stringValue ?? "")
         }
     }
 
@@ -248,8 +220,7 @@ final class ControlSettings {
             throw ControlSettingsError.invalidValue(key: key, message: "expected a non-empty JSON array of {kind,size,isShown}")
         }
         let items = try array.map { element -> WidgetItem in
-            guard let object = element.objectValue,
-                  let kind = object["kind"]?.stringValue.flatMap(WidgetKind.init(id:)) else {
+            guard let object = element.objectValue, let kind = object["kind"]?.stringValue.flatMap(WidgetKind.init(id:)) else {
                 throw ControlSettingsError.invalidValue(key: key, message: "each item needs a known kind")
             }
             var size: WidgetSize = kind.canResize ? .small : .large
@@ -262,17 +233,13 @@ final class ControlSettings {
         state.layout.replaceItems(items)
     }
 
-    // MARK: - Layout values
+    // MARK: - Layout and widgets
 
     func layoutValue() -> JSONValue {
         .array(state.layout.items.map { item in
-            .object([
-                "kind": .string(item.kind.id),
-                "title": .string(item.kind.title),
-                "size": .string(item.size.rawValue),
-                "isShown": .bool(item.isShown),
-                "canResize": .bool(item.kind.canResize)
-            ])
+            .object(["kind": .string(item.kind.id), "title": .string(item.kind.title),
+                     "size": .string(item.size.rawValue), "isShown": .bool(item.isShown),
+                     "canResize": .bool(item.kind.canResize)])
         })
     }
 
@@ -283,8 +250,6 @@ final class ControlSettings {
         }
         return .array(identities.sorted().map(JSONValue.string))
     }
-
-    // MARK: - Widgets
 
     func widgetsListText() -> [String] {
         let barKind = menuBarMetric
@@ -301,24 +266,16 @@ final class ControlSettings {
         .object(["items": layoutValue(), "menuBarMetric": .string(menuBarMetric.rawValue)])
     }
 
-    /// Arguments and options were already checked against the shared grammar,
-    /// so only the live layout can still reject them.
-    func widgetsAction(
-        subcommand: String,
-        arguments: [String],
-        options: [String: String]
-    ) throws -> (result: JSONValue, text: [String]) {
+    func widgetsAction(subcommand: String, arguments: [String], options: [String: String]) throws -> (result: JSONValue, text: [String]) {
         let layout = state.layout
         func kind(_ identifier: String) throws -> WidgetKind {
             guard let kind = WidgetKind(id: identifier) else { throw ControlWidgetError.unknownWidget(identifier) }
             guard layout.items.contains(where: { $0.kind == kind }) else { throw ControlWidgetError.unknownTarget(identifier) }
             return kind
         }
-
         let message: String
         switch subcommand {
-        case "list":
-            return (widgetsListResult(), widgetsListText())
+        case "list": return (widgetsListResult(), widgetsListText())
         case "show", "hide":
             let target = try kind(arguments[1])
             layout.setShown(target, subcommand == "show")
@@ -344,8 +301,7 @@ final class ControlSettings {
         case "reset":
             layout.reset()
             message = "Reset the popover layout to Geraldine's defaults."
-        default:
-            throw ControlWidgetError.unknownWidget(subcommand)
+        default: throw ControlWidgetError.unknownWidget(subcommand)
         }
         return (widgetsListResult(), [message, "Menu bar: \(menuBarMetric.title)."] + widgetsListText())
     }

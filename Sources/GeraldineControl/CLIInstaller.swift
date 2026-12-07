@@ -4,9 +4,7 @@ import Darwin
 enum CLIInstaller {
     static func install(source: URL, directory: URL) throws {
         let files = FileManager.default
-        guard files.isExecutableFile(atPath: source.path) else {
-            throw failure("The source helper is not executable.")
-        }
+        guard files.isExecutableFile(atPath: source.path) else { throw failure("The source helper is not executable.") }
         try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         let destination = directory.appendingPathComponent("geraldine")
         var existing = stat()
@@ -19,13 +17,10 @@ enum CLIInstaller {
             let rawTarget = try files.destinationOfSymbolicLink(atPath: destination.path)
             let target = URL(fileURLWithPath: rawTarget, relativeTo: directory).standardizedFileURL
             if target == source { return }
-            guard isBundledHelper(target) else {
-                throw failure("The destination is an unrelated symbolic link.")
-            }
+            guard bundledAppURL(for: target) != nil else { throw failure("The destination is an unrelated symbolic link.") }
         }
 
-        // Build the link beside its destination so replacement is atomic.
-        // Never write executable bytes or alter the helper's permissions.
+        // Build the symlink beside its destination for atomic replacement without touching helper bytes.
         let temporary = directory.appendingPathComponent(".geraldine-\(UUID().uuidString)")
         try files.createSymbolicLink(atPath: temporary.path, withDestinationPath: source.path)
         defer { try? files.removeItem(at: temporary) }
@@ -38,17 +33,18 @@ enum CLIInstaller {
             }
             guard Darwin.rename(temporary.path, destination.path) == 0 else { throw posixFailure() }
         } else {
-            // RENAME_EXCL prevents a concurrently created regular file from
-            // being overwritten after the initial existence check.
+            // RENAME_EXCL prevents overwriting a concurrently created regular file.
             guard renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 else { throw posixFailure() }
         }
     }
 
-    private static func isBundledHelper(_ url: URL) -> Bool {
-        url.lastPathComponent == "geraldine"
-            && url.deletingLastPathComponent().lastPathComponent == "Helpers"
-            && url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "Contents"
-            && url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().pathExtension == "app"
+    static func bundledAppURL(for executable: URL) -> URL? {
+        let helpers = executable.deletingLastPathComponent()
+        let contents = helpers.deletingLastPathComponent()
+        let app = contents.deletingLastPathComponent()
+        guard executable.lastPathComponent == "geraldine", helpers.lastPathComponent == "Helpers",
+              contents.lastPathComponent == "Contents", app.pathExtension == "app" else { return nil }
+        return app
     }
 
     private static func failure(_ message: String) -> NSError {

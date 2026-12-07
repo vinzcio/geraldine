@@ -1,11 +1,7 @@
 import Foundation
 
 public enum SettingKind: String, Codable, Sendable {
-    case bool
-    case int
-    case enumeration
-    case string
-    case json
+    case bool, int, enumeration, string, json
 }
 
 public struct SettingDefinition: Codable, Equatable, Sendable {
@@ -13,8 +9,7 @@ public struct SettingDefinition: Codable, Equatable, Sendable {
     public var summary: String
     public var kind: SettingKind
     public var options: [String]
-    /// Optional mapping from an agent-facing option name to the value the app
-    /// actually persists. Calendar weekdays use this to keep their legacy Int.
+    /// Optional mapping from agent-facing option names to persisted storage values.
     public var optionStorage: [String: JSONValue]?
     public var defaultValue: JSONValue
     public var requiresRunningApp: Bool
@@ -22,28 +17,15 @@ public struct SettingDefinition: Codable, Equatable, Sendable {
     public var sideEffects: [String]
 
     public init(
-        key: String,
-        summary: String,
-        kind: SettingKind,
-        options: [String] = [],
-        optionStorage: [String: JSONValue]? = nil,
-        defaultValue: JSONValue,
-        requiresRunningApp: Bool = false,
-        readOnly: Bool = false,
-        sideEffects: [String] = []
+        key: String, summary: String, kind: SettingKind, options: [String] = [],
+        optionStorage: [String: JSONValue]? = nil, defaultValue: JSONValue,
+        requiresRunningApp: Bool = false, readOnly: Bool = false, sideEffects: [String] = []
     ) {
-        self.key = key
-        self.summary = summary
-        self.kind = kind
-        self.options = options
-        self.optionStorage = optionStorage
-        self.defaultValue = defaultValue
-        self.requiresRunningApp = requiresRunningApp
-        self.readOnly = readOnly
-        self.sideEffects = sideEffects
+        self.key = key; self.summary = summary; self.kind = kind; self.options = options
+        self.optionStorage = optionStorage; self.defaultValue = defaultValue
+        self.requiresRunningApp = requiresRunningApp; self.readOnly = readOnly; self.sideEffects = sideEffects
     }
 
-    /// The agent-facing description shared by `settings list` and its catalog.
     public var json: JSONValue {
         .object([
             "key": .string(key), "summary": .string(summary), "kind": .string(kind.rawValue),
@@ -55,17 +37,14 @@ public struct SettingDefinition: Codable, Equatable, Sendable {
 }
 
 public enum SettingError: Error, LocalizedError, Equatable {
-    case unknownKey(String)
-    case readOnly(String)
-    case invalidValue(key: String, message: String)
-    case needsRunningApp(String)
+    case unknownKey(String), readOnly(String), invalidValue(key: String, message: String), needsRunningApp(String)
 
     public var errorDescription: String? {
         switch self {
-        case .unknownKey(let key): return "Unknown setting \"\(key)\"."
-        case .readOnly(let key): return "\"\(key)\" is read-only."
-        case .invalidValue(let key, let message): return "Invalid value for \(key): \(message)"
-        case .needsRunningApp(let key): return "\"\(key)\" is only available while Geraldine is running."
+        case .unknownKey(let key): "Unknown setting \"\(key)\"."
+        case .readOnly(let key): "\"\(key)\" is read-only."
+        case .invalidValue(let key, let message): "Invalid value for \(key): \(message)"
+        case .needsRunningApp(let key): "\"\(key)\" is only available while Geraldine is running."
         }
     }
 }
@@ -77,16 +56,24 @@ public enum SettingsCatalog {
     private static let powerToolEffects = ["Reloads the active Power Tools event hooks immediately."]
     private static let calendarEffects = ["Refreshes the calendar and world clocks immediately."]
 
-    private static func flag(_ key: String, _ summary: String, _ value: Bool, _ effects: [String]) -> SettingDefinition {
-        SettingDefinition(key: key, summary: summary, kind: .bool, defaultValue: .bool(value), sideEffects: effects)
+    private static func def(
+        _ key: String, _ summary: String, _ kind: SettingKind, _ defaultValue: JSONValue,
+        options: [String] = [], storage: [String: JSONValue]? = nil,
+        app: Bool = false, readOnly: Bool = false, effects: [String] = []
+    ) -> SettingDefinition {
+        SettingDefinition(key: key, summary: summary, kind: kind, options: options, optionStorage: storage,
+                          defaultValue: defaultValue, requiresRunningApp: app, readOnly: readOnly, sideEffects: effects)
+    }
+
+    private static func flag(_ key: String, _ summary: String, _ value: Bool, _ effects: [String], app: Bool = false) -> SettingDefinition {
+        def(key, summary, .bool, .bool(value), app: app, effects: effects)
     }
 
     private static func choice(
         _ key: String, _ summary: String, _ options: [String], _ value: String, _ effects: [String],
         storage: [String: JSONValue]? = nil, app: Bool = false
     ) -> SettingDefinition {
-        SettingDefinition(key: key, summary: summary, kind: .enumeration, options: options, optionStorage: storage,
-                          defaultValue: .string(value), requiresRunningApp: app, sideEffects: effects)
+        def(key, summary, .enumeration, .string(value), options: options, storage: storage, app: app, effects: effects)
     }
 
     public static let definitions: [SettingDefinition] = [
@@ -102,26 +89,23 @@ public enum SettingsCatalog {
              ["May pause or resume the active Keep Awake session."]),
         flag("keepAwake.simulateIdleActivity", "Stay Active: pulse synthetic input while Keep Awake is running.", false,
              ["Starts or stops the Stay Active simulator."]),
-        SettingDefinition(key: "keepAwake.idleActivityDelayMinutes", summary: "Minutes of user idle time before Stay Active pulses.",
-                          kind: .int, options: ["1", "2", "5"], defaultValue: .int(2),
-                          sideEffects: ["Restarts the Stay Active timer with the new delay."]),
+        def("keepAwake.idleActivityDelayMinutes", "Minutes of user idle time before Stay Active pulses.", .int, .int(2),
+            options: ["1", "2", "5"], effects: ["Restarts the Stay Active timer with the new delay."]),
 
         // App behavior
         choice("appShape", "Where Geraldine appears: menu bar, Dock, or both.", ["menuBarAndWindow", "menuBarOnly", "windowOnly"],
                "menuBarAndWindow", ["Changes the activation policy and may show or hide the main window."]),
         choice("networkRateUnit", "Unit used for live network rates.", ["bytesPerSecond", "bitsPerSecond"], "bytesPerSecond",
                ["Updates the dashboard, popover, and menu bar immediately."]),
-        SettingDefinition(key: "launchAtLogin", summary: "Whether Geraldine registers itself to open at login.", kind: .bool,
-                          defaultValue: .bool(false), requiresRunningApp: true,
-                          sideEffects: ["Registers or unregisters the main app with ServiceManagement."]),
+        flag("launchAtLogin", "Whether Geraldine registers itself to open at login.", false,
+             ["Registers or unregisters the main app with ServiceManagement."], app: true),
         choice("menuBar.metric", "Metric shown live in the menu-bar status item.",
                ["temperature", "cpu", "gpu", "memory", "storage", "battery", "network"], "temperature",
                ["Shows the widget and moves it to the front of the layout."], app: true),
-        SettingDefinition(key: "geraldine.widgetLayout.v3", summary: "Full widget layout as a JSON array of {kind,size,isShown}.",
-                          kind: .json, defaultValue: .null, requiresRunningApp: true,
-                          sideEffects: ["Replaces the popover layout and may change the menu-bar metric."]),
-        SettingDefinition(key: "geraldine.aiUsage.connected", summary: "Identities currently feeding coding-usage tiles. Derived from the layout.",
-                          kind: .json, defaultValue: .array([]), requiresRunningApp: true, readOnly: true),
+        def("geraldine.widgetLayout.v3", "Full widget layout as a JSON array of {kind,size,isShown}.", .json, .null,
+            app: true, effects: ["Replaces the popover layout and may change the menu-bar metric."]),
+        def("geraldine.aiUsage.connected", "Identities currently feeding coding-usage tiles. Derived from the layout.",
+            .json, .array([]), app: true, readOnly: true),
 
         // Power Tools
         flag("powerTools.dock.actionsEnabled", "Enable custom Dock click actions.", false, powerToolEffects),
@@ -152,23 +136,20 @@ public enum SettingsCatalog {
                "system", calendarEffects),
         flag("calendar.showSeconds", "Show seconds in the live clock.", false, calendarEffects),
         choice("calendar.dateStyle", "Date format above the month grid.", ["full", "long", "medium", "custom"], "full", calendarEffects),
-        SettingDefinition(key: "calendar.customDateFormat", summary: "DateFormatter pattern used when dateStyle is custom.",
-                          kind: .string, defaultValue: .string("EEEE, MMM d"), sideEffects: calendarEffects),
+        def("calendar.customDateFormat", "DateFormatter pattern used when dateStyle is custom.",
+            .string, .string("EEEE, MMM d"), effects: calendarEffects),
         flag("calendar.showWorldClocks", "Show configured world clocks below the calendar.", true, calendarEffects),
         flag("calendar.showDayNightIcons", "Show day and night icons beside world clocks.", true, calendarEffects),
         flag("calendar.showTimeTravel", "Show the time-travel controls in the calendar.", true, calendarEffects),
-        SettingDefinition(key: "calendar.worldClocks.v1", summary: "World clocks as a JSON array of {timeZoneID,label}.",
-                          kind: .json, defaultValue: .array([]), sideEffects: calendarEffects)
+        def("calendar.worldClocks.v1", "World clocks as a JSON array of {timeZoneID,label}.",
+            .json, .array([]), effects: calendarEffects)
     ]
 
+    public static let definitionsJSON: JSONValue = .array(definitions.map(\.json))
     private static let byKey = Dictionary(uniqueKeysWithValues: definitions.map { ($0.key, $0) })
 
-    public static func definition(for key: String) -> SettingDefinition? {
-        byKey[key]
-    }
+    public static func definition(for key: String) -> SettingDefinition? { byKey[key] }
 
-    /// Text from the command line becomes a typed candidate, then takes the one
-    /// validation path that socket values take too.
     public static func parse(_ raw: String, for definition: SettingDefinition) throws -> JSONValue {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         switch definition.kind {
@@ -178,10 +159,8 @@ public enum SettingsCatalog {
             case "false", "no", "off", "0": return .bool(false)
             default: throw SettingError.invalidValue(key: definition.key, message: "expected true or false")
             }
-        case .int:
-            return try validate(Int(trimmed).map(JSONValue.int) ?? .string(trimmed), for: definition)
-        case .enumeration, .string:
-            return try validate(.string(trimmed), for: definition)
+        case .int: return try validate(Int(trimmed).map(JSONValue.int) ?? .string(trimmed), for: definition)
+        case .enumeration, .string: return try validate(.string(trimmed), for: definition)
         case .json:
             guard let value = try? ControlCoding.decoder.decode(JSONValue.self, from: Data(trimmed.utf8)) else {
                 throw SettingError.invalidValue(key: definition.key, message: "expected valid JSON")
@@ -210,17 +189,14 @@ public enum SettingsCatalog {
         case .string:
             guard value.stringValue != nil else { throw invalid("expected a string") }
             return value
-        case .json:
-            return value
+        case .json: return value
         }
     }
 
-    /// The value written to `UserDefaults` for a validated agent-facing value.
     public static func storedValue(_ value: JSONValue, for definition: SettingDefinition) -> JSONValue {
         value.stringValue.flatMap { definition.optionStorage?[$0] } ?? value
     }
 
-    /// Turn a persisted value back into the agent-facing form.
     public static func exposedValue(_ stored: JSONValue, for definition: SettingDefinition) -> JSONValue {
         definition.optionStorage?.first { $0.value == stored }.map { .string($0.key) } ?? stored
     }
