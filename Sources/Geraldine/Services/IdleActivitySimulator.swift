@@ -5,11 +5,7 @@ import Foundation
 import IOKit
 
 enum IdleActivitySimulationPhase: Equatable {
-    case off
-    case waiting
-    case pulsing
-    case needsAccessibility
-    case failed
+    case off, waiting, pulsing, needsAccessibility, failed
 }
 
 struct IdleActivitySimulationSnapshot: Equatable {
@@ -19,19 +15,15 @@ struct IdleActivitySimulationSnapshot: Equatable {
     var errorMessage: String?
 }
 
-/// Simulates activity with mouse nudges and Control-key presses once the user has been
-/// idle for a configurable delay. Idleness comes from polling the system's
-/// HIDIdleTime counter — deliberately not a CGEvent tap, so Geraldine never
-/// sits in the delivery path of real keyboard or mouse input.
+/// Simulates activity with randomized mouse nudges and paired Control-key presses
+/// once the user has been idle for `idleDelay`. Reads `HIDIdleTime` rather than
+/// installing a CGEvent tap, keeping Geraldine off the real input path.
 @MainActor
 final class IdleActivitySimulationService {
     var onSnapshotChange: ((IdleActivitySimulationSnapshot) -> Void)?
 
     private static let mouseNudgeDistanceRange = 4.0...14.0
-    // Our own pulses reset HIDIdleTime. Date is kept for the UI, while uptime
-    // gives the detector the same monotonic clock semantics as HIDIdleTime.
-    // The small tolerance covers event-delivery skew without swallowing real
-    // input that arrives shortly after Geraldine's synthetic pulse.
+    // Monotonic tolerance covers event-delivery skew without swallowing real input.
     private static let realInputTolerance: TimeInterval = 0.05
 
     private var idleDelay: TimeInterval
@@ -47,10 +39,7 @@ final class IdleActivitySimulationService {
     private let currentIdleDuration: () -> TimeInterval?
     private let injectedPulsePoster: (() -> Bool)?
     private let uptime: () -> TimeInterval
-    // Random spacing targets the requested 24–30 active seconds per minute.
-    // Reserve 0.1s below the 2.5s maximum gap for ordinary timer lateness.
-    // Multiple events in one pulse still count as only one active second.
-    // Real input and controller pauses take priority.
+    // 2.0–2.4 s spacing targets 24–30 active seconds/min (0.1 s margin below 2.5 s).
     private let nextPulseInterval: () -> TimeInterval
 
     init(
@@ -71,33 +60,15 @@ final class IdleActivitySimulationService {
 
     var hasScheduledTimer: Bool { timer != nil }
     var nextFireDate: Date? { timer?.fireDate }
-
-    /// The system-uptime stamp of the latest pulse while pulsing, so an update
-    /// relaunch can continue the same idle stretch. Nil while waiting.
     var pulsingSinceUptime: TimeInterval? { isPulsing ? lastPulseUptime : nil }
 
-    /// `resumingPulseAt` continues pulsing straight away when the idle clock
-    /// shows nothing but that earlier pulse since then: the user is still away,
-    /// so the idle delay already elapsed before the relaunch. Any real input in
-    /// between falls back to the ordinary wait.
     func start(idleDelay newIdleDelay: TimeInterval? = nil,
                resumingPulseAt previousPulseUptime: TimeInterval? = nil,
                lastUserInput previousUserInput: Date? = nil) {
-        if let newIdleDelay {
-            idleDelay = max(1, newIdleDelay)
-        }
+        if let newIdleDelay { idleDelay = max(1, newIdleDelay) }
         isEnabled = true
         errorMessage = nil
-
-        guard accessibilityAvailable() else {
-            stopRuntime(phase: .needsAccessibility)
-            return
-        }
-
-        guard let currentIdle = currentIdleDuration() else {
-            stopRuntime(phase: .failed, errorMessage: "Could Not Read System Idle Time")
-            return
-        }
+        guard let currentIdle = readIdleOrStop() else { return }
 
         lastUserInput = Date().addingTimeInterval(-currentIdle)
         lastPulse = nil
@@ -112,18 +83,33 @@ final class IdleActivitySimulationService {
                 return
             }
         }
-
-        if currentIdle >= idleDelay {
-            beginPulsing()
-        } else {
-            setPhase(.waiting)
-            schedule(after: idleDelay - currentIdle)
-        }
+        advanceFromIdle(currentIdle)
     }
 
     func stop() {
         isEnabled = false
         stopRuntime(phase: .off)
+    }
+
+    private func readIdleOrStop() -> TimeInterval? {
+        guard accessibilityAvailable() else {
+            stopRuntime(phase: .needsAccessibility)
+            return nil
+        }
+        guard let idle = currentIdleDuration() else {
+            stopRuntime(phase: .failed, errorMessage: "Could Not Read System Idle Time")
+            return nil
+        }
+        return idle
+    }
+
+    private func advanceFromIdle(_ idle: TimeInterval) {
+        if idle >= idleDelay {
+            beginPulsing()
+        } else {
+            setPhase(.waiting)
+            schedule(after: idleDelay - idle)
+        }
     }
 
     private func stopRuntime(phase: IdleActivitySimulationPhase, errorMessage: String? = nil) {
@@ -138,40 +124,22 @@ final class IdleActivitySimulationService {
     private func schedule(after interval: TimeInterval) {
         timer?.invalidate()
         let timer = Timer(timeInterval: max(0.25, interval), repeats: false) { [weak self] _ in
-            Self.deliverMainRunLoopTimerCallback {
-                self?.timerFired()
-            }
+            Self.deliverMainRunLoopTimerCallback { self?.timerFired() }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
-    nonisolated static func deliverMainRunLoopTimerCallback(
-        _ callback: @MainActor () -> Void
-    ) {
+    nonisolated static func deliverMainRunLoopTimerCallback(_ callback: @MainActor () -> Void) {
         precondition(Thread.isMainThread, "Idle activity timers must run on the main run loop")
         MainActor.assumeIsolated(callback)
     }
 
     func timerFired() {
-        guard isEnabled else { return }
-
-        guard accessibilityAvailable() else {
-            stopRuntime(phase: .needsAccessibility)
-            return
-        }
-
-        guard let idle = currentIdleDuration() else {
-            stopRuntime(phase: .failed, errorMessage: "Could Not Read System Idle Time")
-            return
-        }
-
+        guard isEnabled, let idle = readIdleOrStop() else { return }
         if isPulsing {
-            // The idle clock restarts at every event, including our own pulses.
-            // An idle time noticeably younger than our last pulse therefore
-            // means real input arrived since then: the user is back.
-            let nowUptime = uptime()
-            let sinceLastPulse = lastPulseUptime.map { nowUptime - $0 } ?? .greatestFiniteMagnitude
+            // Idle time noticeably younger than our last pulse means real user input arrived.
+            let sinceLastPulse = lastPulseUptime.map { uptime() - $0 } ?? .greatestFiniteMagnitude
             if idle + Self.realInputTolerance < sinceLastPulse {
                 isPulsing = false
                 lastUserInput = Date().addingTimeInterval(-idle)
@@ -182,14 +150,8 @@ final class IdleActivitySimulationService {
             performPulseCycle()
             return
         }
-
         lastUserInput = Date().addingTimeInterval(-idle)
-        if idle >= idleDelay {
-            beginPulsing()
-        } else {
-            setPhase(.waiting)
-            schedule(after: idleDelay - idle)
-        }
+        advanceFromIdle(idle)
     }
 
     private func beginPulsing() {
@@ -199,8 +161,7 @@ final class IdleActivitySimulationService {
     }
 
     func performPulseCycle() {
-        guard isEnabled, isPulsing else { return }
-        guard pulse() else { return }
+        guard isEnabled, isPulsing, pulse() else { return }
         schedule(after: nextPulseInterval())
     }
 
@@ -210,7 +171,6 @@ final class IdleActivitySimulationService {
             stopRuntime(phase: .failed, errorMessage: "Could Not Post Input Events")
             return false
         }
-
         lastPulse = Date()
         lastPulseUptime = uptime()
         setPhase(.pulsing)
@@ -218,14 +178,10 @@ final class IdleActivitySimulationService {
     }
 
     private func postPulse() -> Bool {
-        if let injectedPulsePoster {
-            return injectedPulsePoster()
-        }
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
-
-        // A bare Control press adds keyboard activity without typing text or
-        // navigating with arrow keys. Always construct both events before posting.
-        guard let keys = Self.makeControlKeyPulse(source: source),
+        if let injectedPulsePoster { return injectedPulsePoster() }
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              // Bare Control press adds keyboard activity without typing text or arrow keys.
+              let keys = Self.makeControlKeyPulse(source: source),
               postMouseNudge(source: source) else { return false }
         keys.down.post(tap: .cghidEventTap)
         keys.up.post(tap: .cghidEventTap)
@@ -244,38 +200,31 @@ final class IdleActivitySimulationService {
     private func postMouseNudge(source: CGEventSource) -> Bool {
         let current = Self.currentMouseLocation()
         let nudge = Self.randomMouseNudge()
-
-        let target = Self.clampedMousePoint(CGPoint(x: current.x + nudge.x,
-                                                    y: current.y + nudge.y),
-                                            near: current)
-        guard CGWarpMouseCursorPosition(target) == .success else { return false }
-        guard postMouseMove(to: target, source: source) else { return false }
-        guard CGWarpMouseCursorPosition(current) == .success else { return false }
+        let target = Self.clampedMousePoint(CGPoint(x: current.x + nudge.x, y: current.y + nudge.y), near: current)
+        guard CGWarpMouseCursorPosition(target) == .success,
+              postMouseMove(to: target, source: source),
+              CGWarpMouseCursorPosition(current) == .success else { return false }
         return postMouseMove(to: current, source: source)
     }
 
     private func postMouseMove(to point: CGPoint, source: CGEventSource) -> Bool {
-        guard let event = CGEvent(mouseEventSource: source,
-                                  mouseType: .mouseMoved,
-                                  mouseCursorPosition: point,
-                                  mouseButton: .left) else {
-            return false
-        }
+        guard let event = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                                  mouseCursorPosition: point, mouseButton: .left) else { return false }
         event.post(tap: .cghidEventTap)
         return true
     }
 
     private func setPhase(_ phase: IdleActivitySimulationPhase) {
         self.phase = phase
-        onSnapshotChange?(.init(phase: phase,
-                                lastPulse: lastPulse,
-                                lastUserInput: lastUserInput,
-                                errorMessage: errorMessage))
+        onSnapshotChange?(.init(phase: phase, lastPulse: lastPulse,
+                                lastUserInput: lastUserInput, errorMessage: errorMessage))
     }
 
     private static func currentMouseLocation() -> CGPoint {
-        CGEvent(source: nil)?.location ?? CGPoint(x: CGFloat(CGDisplayPixelsWide(CGMainDisplayID())) / 2,
-                                                  y: CGFloat(CGDisplayPixelsHigh(CGMainDisplayID())) / 2)
+        CGEvent(source: nil)?.location ?? CGPoint(
+            x: CGFloat(CGDisplayPixelsWide(CGMainDisplayID())) / 2,
+            y: CGFloat(CGDisplayPixelsHigh(CGMainDisplayID())) / 2
+        )
     }
 
     private static func randomMouseNudge() -> CGPoint {
@@ -293,19 +242,10 @@ final class IdleActivitySimulationService {
 
     private static func displayBounds(containing point: CGPoint) -> CGRect? {
         var displayCount: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success,
-              displayCount > 0 else {
-            return nil
-        }
-
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else { return nil }
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
-        guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
-            return nil
-        }
-
-        return displays
-            .prefix(Int(displayCount))
-            .map { CGDisplayBounds($0) }
+        guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else { return nil }
+        return displays.prefix(Int(displayCount)).map(CGDisplayBounds)
             .first { $0.insetBy(dx: 4, dy: 4).contains(point) }
     }
 
@@ -313,14 +253,9 @@ final class IdleActivitySimulationService {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-
-        guard let property = IORegistryEntryCreateCFProperty(service,
-                                                            "HIDIdleTime" as CFString,
-                                                            kCFAllocatorDefault,
-                                                            0)?.takeRetainedValue(),
-              let idleNanos = property as? NSNumber else {
-            return nil
-        }
+        guard let idleNanos = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString,
+                                                              kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? NSNumber else { return nil }
         return idleNanos.doubleValue / 1_000_000_000
     }
 }

@@ -8,15 +8,8 @@ protocol MonitorHistoryStoring {
 struct MonitorHistorySnapshot: Codable, Equatable {
     static let currentVersion = 1
 
-    private struct SampleIdentity: Hashable {
-        var timestamp: TimeInterval
-        var sessionID: UUID?
-    }
-
-    private struct CadenceBucket: Hashable {
-        var index: Int64
-        var sessionID: UUID?
-    }
+    private struct SampleIdentity: Hashable { var timestamp: TimeInterval; var sessionID: UUID? }
+    private struct CadenceBucket: Hashable { var index: Int64; var sessionID: UUID? }
 
     var version: Int = Self.currentVersion
     var savedAt: TimeInterval
@@ -32,97 +25,55 @@ struct MonitorHistorySnapshot: Codable, Equatable {
     }
 
     func normalized(now: TimeInterval) -> Self {
-        Self(
+        let live = SystemMonitor.liveHistoryWindow
+        let long = SystemMonitor.longHistoryWindow
+        let cadence = SystemMonitor.longHistorySampleInterval
+        return Self(
             savedAt: min(savedAt, now),
-            cpu: Self.normalize(cpu, now: now, window: SystemMonitor.liveHistoryWindow),
-            memory: Self.normalize(memory, now: now, window: SystemMonitor.liveHistoryWindow),
-            battery: Self.normalize(
-                battery,
-                now: now,
-                window: SystemMonitor.longHistoryWindow,
-                minimumInterval: SystemMonitor.longHistorySampleInterval
-            ),
-            disk: Self.normalize(
-                disk,
-                now: now,
-                window: SystemMonitor.longHistoryWindow,
-                minimumInterval: SystemMonitor.longHistorySampleInterval
-            ),
-            network: Self.normalizeNetwork(network, now: now),
-            thermal: Self.normalize(thermal, now: now, window: SystemMonitor.liveHistoryWindow)
+            cpu: Self.normalize(cpu, now: now, window: live),
+            memory: Self.normalize(memory, now: now, window: live),
+            battery: Self.normalize(battery, now: now, window: long, minimumInterval: cadence),
+            disk: Self.normalize(disk, now: now, window: long, minimumInterval: cadence),
+            network: Self.normalize(network, now: now, window: live),
+            thermal: Self.normalize(thermal, now: now, window: live)
         )
     }
 
-    private static func normalize(
-        _ samples: [MetricSample],
-        now: TimeInterval,
-        window: TimeInterval,
-        minimumInterval: TimeInterval = 0
-    ) -> [MetricSample] {
+    /// Drops non-finite/out-of-window samples, keeps last per (timestamp, session),
+    /// sorts chronologically, and bounds count.
+    private static func normalize<S: FiniteTimelineSample>(
+        _ samples: [S], now: TimeInterval, window: TimeInterval, minimumInterval: TimeInterval = 0
+    ) -> [S] {
         let cutoff = now - window
-        var byIdentity: [SampleIdentity: MetricSample] = [:]
-        for sample in samples where sample.timestamp.isFinite
-            && sample.value.isFinite
-            && sample.timestamp >= cutoff
-            && sample.timestamp <= now {
-            byIdentity[SampleIdentity(timestamp: sample.timestamp, sessionID: sample.sessionID)] = MetricSample(
-                timestamp: sample.timestamp,
-                value: sample.value,
-                sessionID: sample.sessionID
-            )
+        var byIdentity: [SampleIdentity: S] = [:]
+        for sample in samples where sample.timestamp.isFinite && sample.hasFiniteValues
+            && sample.timestamp >= cutoff && sample.timestamp <= now {
+            byIdentity[SampleIdentity(timestamp: sample.timestamp, sessionID: sample.sessionID)] = sample
         }
-
-        let sorted = byIdentity.values.sorted(by: compareMetricSamples)
-        guard minimumInterval > 0 else {
-            return Array(sorted.suffix(SystemMonitor.maximumLiveHistorySamples))
-        }
-
-        // Keep one real measurement per cadence bucket. This bounds a 24-hour
-        // history even if an older build persisted a value every second.
-        var byBucket: [CadenceBucket: MetricSample] = [:]
+        let sorted = byIdentity.values.sorted(by: chronological)
+        guard minimumInterval > 0 else { return Array(sorted.suffix(SystemMonitor.maximumLiveHistorySamples)) }
+        var byBucket: [CadenceBucket: S] = [:]
         for sample in sorted {
             let bucket = Int64((sample.timestamp / minimumInterval).rounded(.down))
             byBucket[CadenceBucket(index: bucket, sessionID: sample.sessionID)] = sample
         }
-        return Array(
-            byBucket.values
-                .sorted(by: compareMetricSamples)
-                .suffix(SystemMonitor.maximumLongHistorySamples)
-        )
+        return Array(byBucket.values.sorted(by: chronological).suffix(SystemMonitor.maximumLongHistorySamples))
     }
 
-    private static func compareMetricSamples(_ lhs: MetricSample, _ rhs: MetricSample) -> Bool {
+    private static func chronological<S: TimelineSample>(_ lhs: S, _ rhs: S) -> Bool {
         if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
         return (lhs.sessionID?.uuidString ?? "") < (rhs.sessionID?.uuidString ?? "")
     }
-
-    private static func normalizeNetwork(_ samples: [NetworkSample], now: TimeInterval) -> [NetworkSample] {
-        let cutoff = now - SystemMonitor.liveHistoryWindow
-        var byIdentity: [SampleIdentity: NetworkSample] = [:]
-        for sample in samples where sample.timestamp.isFinite
-            && sample.down.isFinite
-            && sample.up.isFinite
-            && sample.timestamp >= cutoff
-            && sample.timestamp <= now {
-            byIdentity[SampleIdentity(timestamp: sample.timestamp, sessionID: sample.sessionID)] = NetworkSample(
-                timestamp: sample.timestamp,
-                down: sample.down,
-                up: sample.up,
-                sessionID: sample.sessionID
-            )
-        }
-        return Array(
-            byIdentity.values
-                .sorted {
-                    if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
-                    return ($0.sessionID?.uuidString ?? "") < ($1.sessionID?.uuidString ?? "")
-                }
-                .suffix(SystemMonitor.maximumLiveHistorySamples)
-        )
-    }
 }
 
+protocol FiniteTimelineSample: TimelineSample { var hasFiniteValues: Bool { get } }
+extension MetricSample: FiniteTimelineSample { var hasFiniteValues: Bool { value.isFinite } }
+extension NetworkSample: FiniteTimelineSample { var hasFiniteValues: Bool { down.isFinite && up.isFinite } }
+
 struct MonitorHistoryStore: MonitorHistoryStoring {
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+
     let fileURL: URL
     private let fileManager: FileManager
 
@@ -133,20 +84,14 @@ struct MonitorHistoryStore: MonitorHistoryStoring {
 
     func load() -> MonitorHistorySnapshot? {
         guard let data = try? Data(contentsOf: fileURL),
-              let snapshot = try? JSONDecoder().decode(MonitorHistorySnapshot.self, from: data),
-              snapshot.version == MonitorHistorySnapshot.currentVersion else {
-            return nil
-        }
+              let snapshot = try? Self.decoder.decode(MonitorHistorySnapshot.self, from: data),
+              snapshot.version == MonitorHistorySnapshot.currentVersion else { return nil }
         return snapshot
     }
 
     func save(_ snapshot: MonitorHistorySnapshot) throws {
-        try fileManager.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        let data = try JSONEncoder().encode(snapshot)
-        try data.write(to: fileURL, options: .atomic)
+        try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.encoder.encode(snapshot).write(to: fileURL, options: .atomic)
     }
 
     private static func defaultFileURL(fileManager: FileManager) -> URL {

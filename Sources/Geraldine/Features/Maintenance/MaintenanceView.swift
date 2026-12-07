@@ -9,34 +9,20 @@ struct MaintenanceView: View {
         ModulePage(module: .maintenance, headerStyle: .utility, widthRole: .readable) {
             LazyVStack(spacing: Theme.Spacing.md) {
                 ForEach(vm.tasks) { task in
-                    TaskCard(
-                        task: task,
-                        status: vm.status(task.id),
-                        lastRun: vm.lastRun(task.id),
-                        recentlyCancelled: recentlyCancelledTaskID == task.id
-                    ) {
+                    TaskCard(task: task, status: vm.status(task.id), lastRun: vm.lastRun(task.id),
+                             recentlyCancelled: recentlyCancelledTaskID == task.id) {
                         pendingTask = task
                     }
                 }
             }
         }
-        // `presenting:` hands the task to the buttons directly. SwiftUI writes
-        // isPresented back to false *before* running the chosen button's
-        // action, so the buttons must not depend on reading `pendingTask`.
         .confirmationDialog(pendingTask.map { "Run \($0.title)?" } ?? "Run maintenance task?",
-                            isPresented: Binding(
-                                get: { pendingTask != nil },
-                                set: { if !$0 { pendingTask = nil } }
-                            ),
-                            presenting: pendingTask) { task in
-            Button(task.needsAdmin ? "Run with Password" : "Run Task",
-                   role: .destructive) {
+                            isPresented: .isPresent($pendingTask), presenting: pendingTask) { task in
+            Button(task.needsAdmin ? "Run with Password" : "Run Task", role: .destructive) {
                 recentlyCancelledTaskID = nil
                 vm.run(task)
             }
-            Button("Cancel", role: .cancel) {
-                markCancelled(task.id)
-            }
+            Button("Cancel", role: .cancel) { markCancelled(task.id) }
         } message: { task in
             Text(task.confirmationMessage)
         }
@@ -45,10 +31,8 @@ struct MaintenanceView: View {
     private func markCancelled(_ id: String) {
         recentlyCancelledTaskID = id
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_600_000_000)
-            if recentlyCancelledTaskID == id {
-                recentlyCancelledTaskID = nil
-            }
+            try? await Task.sleep(for: .milliseconds(1600))
+            if recentlyCancelledTaskID == id { recentlyCancelledTaskID = nil }
         }
     }
 }
@@ -62,6 +46,9 @@ private struct TaskCard: View {
 
     @State private var showsFailureOutput = false
 
+    private enum Phase: Hashable { case cancelled, status(TaskStatus) }
+    private var phase: Phase { recentlyCancelled ? .cancelled : .status(status) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack(spacing: 14) {
@@ -70,33 +57,32 @@ private struct TaskCard: View {
                     HStack(spacing: 6) {
                         Text(task.title).font(.rounded(15, .semibold))
                         if task.needsAdmin {
-                            Label("Password", systemImage: "lock.fill")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Theme.warn.opacity(0.12), in: Capsule())
-                                .foregroundStyle(Theme.warn)
+                            StatusPill(title: "Password", icon: "lock.fill", tint: Theme.warn,
+                                       horizontalPadding: 7, verticalPadding: 2)
                         }
                     }
                     Text(task.detail).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                control
+                StatefulActionButton(
+                    state: actionState, idleTitle: "Run", workingTitle: "Running",
+                    successTitle: "Done", failureTitle: "Retry",
+                    idleIcon: task.needsAdmin ? "lock.fill" : "play.fill",
+                    tint: Module.maintenance.tint, action: run
+                )
+                .allowsHitTesting(status != .done)
             }
 
             Divider().opacity(0.45)
 
-            WorkflowPhaseHost(phase: phase) {
-                phaseSummary
-            }
-            .frame(height: 40, alignment: .leading)
+            WorkflowPhaseHost(phase: phase) { phaseSummary }
+                .frame(height: 40, alignment: .leading)
 
             if showsFailureOutput, let lastRun, !lastRun.ok {
-                Text(outputText(lastRun))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(5)
-                    .textSelection(.enabled)
+                let trimmed = lastRun.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(trimmed.isEmpty ? "Command failed without output: \(lastRun.command)" : trimmed)
+                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(5).textSelection(.enabled)
                     .padding(Theme.Spacing.xs)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Theme.surfaceMuted,
@@ -104,72 +90,42 @@ private struct TaskCard: View {
                     .transition(.opacity)
             }
         }
-        .interactiveCard(
-            padding: Theme.Spacing.md,
-            tier: cardTier
-        )
-        .onChange(of: status) { _, newStatus in
-            if newStatus != .failed { showsFailureOutput = false }
-        }
+        .interactiveCard(padding: Theme.Spacing.md, tier: cardTier)
+        .onChange(of: status) { _, newStatus in if newStatus != .failed { showsFailureOutput = false } }
         .geraldineAnimation(.standard, value: showsFailureOutput)
-    }
-
-    private var control: some View {
-        StatefulActionButton(
-            state: actionState,
-            idleTitle: "Run",
-            workingTitle: "Running",
-            successTitle: "Done",
-            failureTitle: "Retry",
-            idleIcon: task.needsAdmin ? "lock.fill" : "play.fill",
-            tint: Module.maintenance.tint,
-            action: run
-        )
-        .allowsHitTesting(status != .done)
     }
 
     @ViewBuilder private var phaseSummary: some View {
         switch phase {
         case .cancelled:
             Label("Cancelled · Nothing changed", systemImage: "arrow.uturn.backward.circle")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary)
         case .status(.idle):
             Label(task.needsAdmin ? "Ready · macOS will ask for your password" : "Ready to run",
                   systemImage: task.needsAdmin ? "lock.shield" : "checkmark.circle")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary)
         case .status(.running):
             HStack(spacing: Theme.Spacing.xs) {
                 ProgressView().controlSize(.small)
-                Text("Running \(task.title.lowercased())…")
-                    .font(.caption.weight(.medium))
+                Text("Running \(task.title.lowercased())…").font(.caption.weight(.medium))
             }
             .foregroundStyle(Module.maintenance.tint)
         case .status(.done):
-            Label(lastRun.map { "Completed at \($0.finishedAt.formatted(date: .omitted, time: .shortened))" }
-                  ?? "Completed", systemImage: "checkmark.circle.fill")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Theme.good)
+            Label(lastRun.map { "Completed at \(CachedTimeFormat.shortTime($0.finishedAt))" } ?? "Completed",
+                  systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.medium)).foregroundStyle(Theme.good)
         case .status(.failed):
             HStack(spacing: Theme.Spacing.xs) {
-                Label(lastRun.map { "Failed at \($0.finishedAt.formatted(date: .omitted, time: .shortened))" }
-                      ?? "Task failed", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Theme.bad)
+                Label(lastRun.map { "Failed at \(CachedTimeFormat.shortTime($0.finishedAt))" } ?? "Task failed",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium)).foregroundStyle(Theme.bad)
                 Spacer()
                 if lastRun != nil {
-                    Button(showsFailureOutput ? "Hide Details" : "Details") {
-                        showsFailureOutput.toggle()
-                    }
-                    .buttonStyle(.quiet(Theme.bad))
+                    Button(showsFailureOutput ? "Hide Details" : "Details") { showsFailureOutput.toggle() }
+                        .buttonStyle(.quiet(Theme.bad))
                 }
             }
         }
-    }
-
-    private var phase: TaskCardPhase {
-        recentlyCancelled ? .cancelled : .status(status)
     }
 
     private var actionState: StatefulActionState {
@@ -183,21 +139,10 @@ private struct TaskCard: View {
 
     private var cardTier: CardTier {
         switch status {
-        case .running: return .tinted(Module.maintenance.tint)
-        case .done: return .tinted(Theme.good)
-        case .failed: return .tinted(Theme.bad)
-        case .idle: return .raised
+        case .running: .tinted(Module.maintenance.tint)
+        case .done: .tinted(Theme.good)
+        case .failed: .tinted(Theme.bad)
+        case .idle: .raised
         }
     }
-
-    private func outputText(_ run: MaintenanceRun) -> String {
-        let trimmed = run.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return trimmed }
-        return "Command failed without output: \(run.command)"
-    }
-}
-
-private enum TaskCardPhase: Hashable {
-    case cancelled
-    case status(TaskStatus)
 }

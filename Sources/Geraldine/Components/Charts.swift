@@ -1,24 +1,38 @@
 import SwiftUI
 
-/// Shared path assembly for the spark graphs: a polyline through the points and
-/// a closed area path from the same points down to the baseline.
+/// Shared path and coordinate assembly for the spark graphs.
 private enum SparkPath {
-    static func line(through points: [CGPoint]) -> Path {
-        Path { p in
-            for (i, pt) in points.enumerated() {
-                i == 0 ? p.move(to: pt) : p.addLine(to: pt)
-            }
+    /// A polyline through the points and the closed area from the same points down
+    /// to the baseline, built together in one pass over the points.
+    static func run(through points: [CGPoint], baselineY: CGFloat) -> (line: Path, area: Path) {
+        var line = Path()
+        var area = Path()
+        guard let first = points.first, let last = points.last else { return (line, area) }
+        line.move(to: first)
+        area.move(to: CGPoint(x: first.x, y: baselineY))
+        area.addLine(to: first)
+        for point in points.dropFirst() {
+            line.addLine(to: point)
+            area.addLine(to: point)
+        }
+        area.addLine(to: CGPoint(x: last.x, y: baselineY))
+        area.closeSubpath()
+        return (line, area)
+    }
+
+    static func line(from start: CGPoint, to end: CGPoint) -> Path {
+        Path {
+            $0.move(to: start)
+            $0.addLine(to: end)
         }
     }
 
-    static func area(underSegment points: [CGPoint], baselineY: CGFloat) -> Path {
-        Path { p in
-            guard let first = points.first, let last = points.last else { return }
-            p.move(to: CGPoint(x: first.x, y: baselineY))
-            for pt in points { p.addLine(to: pt) }
-            p.addLine(to: CGPoint(x: last.x, y: baselineY))
-            p.closeSubpath()
-        }
+    static func point(timestamp: TimeInterval, value: Double, timeline: TimelineWindow,
+                      domain: ClosedRange<Double>, minSpan: Double, in size: CGSize) -> CGPoint {
+        let span = max(domain.upperBound - domain.lowerBound, minSpan)
+        let normalized = min(max((value - domain.lowerBound) / span, 0), 1)
+        return CGPoint(x: size.width * CGFloat(timeline.fraction(for: timestamp)),
+                       y: size.height * (1 - CGFloat(normalized)))
     }
 }
 
@@ -29,6 +43,11 @@ private enum ChartAccessibility {
         formatter.timeStyle = .medium
         return formatter
     }()
+
+    static func sample<S>(_ samples: [S], at index: Int?) -> S? {
+        guard let index, samples.indices.contains(index) else { return nil }
+        return samples[index]
+    }
 }
 
 /// Prepares timeline data without allowing point reduction to erase a real
@@ -36,13 +55,59 @@ private enum ChartAccessibility {
 /// the samples on both sides of every gap.
 enum TimelineChartRendering {
     static func segments<S: TimelineSample>(
-        samples: [S],
-        timeline: TimelineWindow,
-        gapThreshold: TimeInterval,
-        maximumPointCount: Int?
+        samples: [S], timeline: TimelineWindow, gapThreshold: TimeInterval, maximumPointCount: Int?
     ) -> [[S]] {
-        timeline.segments(samples, gapThreshold: gapThreshold).map { segment in
-            timeline.downsample(segment, maximumCount: maximumPointCount)
+        timeline.segments(samples, gapThreshold: gapThreshold).map {
+            timeline.downsample($0, maximumCount: maximumPointCount)
+        }
+    }
+
+    fileprivate static func prepare<S: TimelineSample>(
+        samples: [S], now: Date, window: TimeInterval, gapThreshold: TimeInterval, maximumPointCount: Int?
+    ) -> (timeline: TimelineWindow, visible: [S], segments: [[S]]) {
+        let timeline = TimelineWindow(end: now.timeIntervalSinceReferenceDate, duration: window)
+        let visible = timeline.visible(samples)
+        let segments = segments(samples: visible, timeline: timeline,
+                                gapThreshold: gapThreshold, maximumPointCount: maximumPointCount)
+        return (timeline, visible, segments)
+    }
+}
+
+/// Shared empty-state / plot-field / overlay canvas for `TimelineSparkGraph` and `NetworkTimelineGraph`.
+private struct TimelinePlotFrame<Series: View, Overlay: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.geraldineSurfaceActive) private var surfaceActive
+    let isEmpty: Bool
+    let fieldTint: Color
+    @ViewBuilder let series: (CGSize) -> Series
+    @ViewBuilder let overlay: () -> Overlay
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if isEmpty {
+                    VStack(spacing: 4) {
+                        Image(systemName: "chart.line.uptrend.xyaxis").font(.system(size: 13, weight: .semibold))
+                        Text("Collecting History…").font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(fieldTint.opacity(0.75))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.primary.opacity(0.025),
+                                in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Collecting History")
+                    .transition(.opacity)
+                } else {
+                    ZStack {
+                        ChartPlotField(tint: fieldTint)
+                        series(geo.size)
+                    }
+                    .transition(.opacity)
+                }
+                overlay()
+            }
+            .animation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion || !surfaceActive),
+                       value: isEmpty)
         }
     }
 }
@@ -50,9 +115,6 @@ enum TimelineChartRendering {
 /// Filled single-series sparkline on a fixed time domain. Values retain their actual
 /// timestamps, so partial history enters at the right edge and scrolls left over time.
 struct TimelineSparkGraph: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
-    @FocusState private var accessibilityFocused: Bool
     @State private var accessibilityIndex: Int?
     var samples: [MetricSample]
     var window: TimeInterval
@@ -68,114 +130,64 @@ struct TimelineSparkGraph: View {
     var inspectionAccessibilityLabel: String = "Metric history"
     var inspectionTime: Binding<TimeInterval?>? = nil
 
-    @ViewBuilder
-    var body: some View {
-        if let inspectionValueFormatter {
-            chart
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                        .strokeBorder(accessibilityFocused ? Theme.focusRing : .clear,
-                                      lineWidth: 2)
-                }
-                .contentShape(Rectangle())
-                .focusable()
-                .focused($accessibilityFocused)
-                .focusEffectDisabled()
-                .onMoveCommand(perform: moveAccessibilitySelection)
-                .onChange(of: accessibilityFocused) { _, isFocused in
-                    if isFocused, accessibilityIndex == nil {
-                        accessibilityIndex = renderedSamples.indices.last
-                    } else if !isFocused {
-                        accessibilityIndex = nil
-                    }
-                }
-                .onChange(of: renderedSamples.count) { _, _ in clampAccessibilitySelection() }
-                .onChange(of: accessibilityIndex) { _, _ in
-                    inspectionTime?.wrappedValue = selectedAccessibilitySample?.timestamp
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(inspectionAccessibilityLabel)
-                .accessibilityValue(accessibilityValue(formatter: inspectionValueFormatter))
-                .accessibilityHint("Use left and right arrow keys, or increment and decrement, to inspect samples.")
-                .accessibilityAdjustableAction(adjustAccessibilitySelection)
-        } else {
-            chart
-        }
-    }
-
-    private var chart: some View {
-        GeometryReader { geo in
-            ZStack {
-                content(in: geo.size)
-                if let inspectionValueFormatter {
-                    TimelineInspectionOverlay(
-                        samples: visibleSamples,
-                        timeline: timeline,
-                        domain: resolvedDomain,
-                        tint: tint,
-                        sampleColor: sampleColor,
-                        valueFormatter: inspectionValueFormatter,
-                        accessibilitySample: selectedAccessibilitySample,
-                        gapThreshold: gapThreshold,
-                        sharedTime: inspectionTime
-                    )
-                }
+    @ViewBuilder var body: some View {
+        let (timeline, visible, segments) = TimelineChartRendering.prepare(
+            samples: samples, now: now, window: window,
+            gapThreshold: gapThreshold, maximumPointCount: maximumPointCount
+        )
+        let resolvedDomain = domain ?? Self.fittedDomain(visible)
+        let rendered = inspectionValueFormatter != nil ? segments.flatMap { $0 } : []
+        let frame = TimelinePlotFrame(isEmpty: segments.isEmpty, fieldTint: tint) { size in
+            TimelineSeries(
+                runs: segments.map { segment in
+                    ChartRun(points: segment.map {
+                        SparkPath.point(timestamp: $0.timestamp, value: $0.value, timeline: timeline,
+                                        domain: resolvedDomain, minSpan: 1, in: size)
+                    }, tint: segment.last.flatMap { sampleColor?($0.value) } ?? tint)
+                },
+                baselineY: size.height, area: areaShading, line: lineShading,
+                showsLatestEndpoint: showsLatestEndpoint
+            )
+        } overlay: {
+            if let inspectionValueFormatter {
+                TimelineInspectionOverlay(
+                    samples: visible, timeline: timeline, domain: resolvedDomain,
+                    tint: tint, sampleColor: sampleColor, valueFormatter: inspectionValueFormatter,
+                    accessibilitySample: ChartAccessibility.sample(rendered, at: accessibilityIndex),
+                    gapThreshold: gapThreshold, sharedTime: inspectionTime
+                )
             }
-            .animation(GeraldineMotion.animation(.standard,
-                                                 reduceMotion: reduceMotion || !surfaceActive),
-                       value: renderedSegments.isEmpty)
         }
-    }
 
-    private var selectedAccessibilitySample: MetricSample? {
-        guard let accessibilityIndex, renderedSamples.indices.contains(accessibilityIndex) else { return nil }
-        return renderedSamples[accessibilityIndex]
-    }
-
-    private func accessibilityValue(formatter: (Double) -> String) -> String {
-        guard !renderedSamples.isEmpty else { return "Collecting history" }
-        let index = min(max(accessibilityIndex ?? (renderedSamples.count - 1), 0), renderedSamples.count - 1)
-        let sample = renderedSamples[index]
-        return "\(formatter(sample.value)) at \(ChartAccessibility.timeFormatter.string(from: sample.date)), sample \(index + 1) of \(renderedSamples.count)"
-    }
-
-    private func adjustAccessibilitySelection(_ direction: AccessibilityAdjustmentDirection) {
-        switch direction {
-        case .increment: stepAccessibilitySelection(by: 1)
-        case .decrement: stepAccessibilitySelection(by: -1)
-        @unknown default: break
-        }
-    }
-
-    private func moveAccessibilitySelection(_ direction: MoveCommandDirection) {
-        switch direction {
-        case .right, .down: stepAccessibilitySelection(by: 1)
-        case .left, .up: stepAccessibilitySelection(by: -1)
-        @unknown default: break
-        }
-    }
-
-    private func stepAccessibilitySelection(by offset: Int) {
-        guard !renderedSamples.isEmpty else { return }
-        let current = accessibilityIndex ?? (renderedSamples.count - 1)
-        accessibilityIndex = min(max(current + offset, 0), renderedSamples.count - 1)
-    }
-
-    private func clampAccessibilitySelection() {
-        guard let accessibilityIndex else { return }
-        if renderedSamples.isEmpty {
-            self.accessibilityIndex = nil
+        if let inspectionValueFormatter {
+            frame
+                .onChange(of: accessibilityIndex) { _, index in
+                    inspectionTime?.wrappedValue = ChartAccessibility.sample(rendered, at: index)?.timestamp
+                }
+                .modifier(ChartSampleSelection(index: $accessibilityIndex, samples: rendered,
+                                               label: inspectionAccessibilityLabel) {
+                    inspectionValueFormatter($0.value)
+                })
         } else {
-            self.accessibilityIndex = min(accessibilityIndex, renderedSamples.count - 1)
+            frame
         }
+    }
+
+    private static func fittedDomain(_ samples: [MetricSample]) -> ClosedRange<Double> {
+        guard let first = samples.first else { return 0...1 }
+        var low = first.value
+        var high = first.value
+        for sample in samples.dropFirst() {
+            if sample.value < low { low = sample.value }
+            if sample.value > high { high = sample.value }
+        }
+        let padding = max(max(high - low, 1) * 0.18, 1)
+        return (low - padding)...(high + padding)
     }
 
     private var lineShading: AnyShapeStyle {
-        if let gradient {
-            return AnyShapeStyle(LinearGradient(gradient: gradient.swiftUI,
-                                                startPoint: .top, endPoint: .bottom))
-        }
-        return AnyShapeStyle(tint.gradient)
+        gradient.map { AnyShapeStyle(LinearGradient(gradient: $0.swiftUI, startPoint: .top, endPoint: .bottom)) }
+            ?? AnyShapeStyle(tint.gradient)
     }
 
     private var areaShading: AnyShapeStyle {
@@ -186,102 +198,11 @@ struct TimelineSparkGraph: View {
         return AnyShapeStyle(LinearGradient(colors: [tint.opacity(0.32), tint.opacity(0.03)],
                                             startPoint: .top, endPoint: .bottom))
     }
-
-    @ViewBuilder
-    private func content(in size: CGSize) -> some View {
-        let segments = renderedSegments
-        if !segments.isEmpty {
-            ZStack {
-                ChartPlotField(tint: tint)
-                series(segments: segments, in: size)
-            }
-            .transition(.opacity)
-        } else {
-            CollectingHistoryState(tint: tint)
-                .transition(.opacity)
-        }
-    }
-
-    private var resolvedDomain: ClosedRange<Double> {
-        if let domain { return domain }
-        guard let low = visibleSamples.map(\.value).min(), let high = visibleSamples.map(\.value).max() else {
-            return 0...1
-        }
-        let span = max(high - low, 1)
-        let padding = max(span * 0.18, 1)
-        return (low - padding)...(high + padding)
-    }
-
-    private var timeline: TimelineWindow {
-        TimelineWindow(end: now.timeIntervalSinceReferenceDate, duration: window)
-    }
-
-    private var visibleSamples: [MetricSample] {
-        timeline.visible(samples)
-    }
-
-    private var sampledSegments: [[MetricSample]] {
-        TimelineChartRendering.segments(
-            samples: visibleSamples,
-            timeline: timeline,
-            gapThreshold: gapThreshold,
-            maximumPointCount: maximumPointCount
-        )
-    }
-
-    private var renderedSamples: [MetricSample] {
-        sampledSegments.flatMap { $0 }
-    }
-
-    private var renderedSegments: [[MetricSample]] {
-        sampledSegments
-    }
-
-    private func point(_ sample: MetricSample, in size: CGSize) -> CGPoint {
-        let domain = resolvedDomain
-        let span = max(domain.upperBound - domain.lowerBound, 1)
-        let normalized = min(max((sample.value - domain.lowerBound) / span, 0), 1)
-        return CGPoint(x: size.width * CGFloat(timeline.fraction(for: sample.timestamp)),
-                       y: size.height * (1 - CGFloat(normalized)))
-    }
-
-    @ViewBuilder
-    private func series(segments: [[MetricSample]], in size: CGSize) -> some View {
-        ForEach(segments.indices, id: \.self) { index in
-            let samples = segments[index]
-            let points = samples.map { point($0, in: size) }
-            let isLatestSegment = index == segments.indices.last
-            if samples.count == 1, let sample = samples.first, let point = points.first {
-                // No .id(timestamp): endpoints move to the new sample instead of
-                // being recreated (and re-animated) once per tick.
-                if isLatestSegment, showsLatestEndpoint {
-                    ChartEndpoint(point: point, tint: sampleColor?(sample.value) ?? tint)
-                } else {
-                    ChartSamplePoint(point: point, tint: sampleColor?(sample.value) ?? tint)
-                }
-            } else {
-                SparkPath.area(underSegment: points, baselineY: size.height).fill(areaShading)
-                // One stroked polyline. The old draw-in of the newest segment
-                // recreated an animating view every sample — a permanent ~25%
-                // animation duty cycle for an effect invisible at 1-2px scale.
-                SparkPath.line(through: points)
-                    .stroke(lineShading, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-
-                if isLatestSegment, showsLatestEndpoint, let last = samples.last {
-                    ChartEndpoint(point: point(last, in: size), tint: sampleColor?(last.value) ?? tint)
-                }
-            }
-        }
-    }
 }
 
-/// Two overlaid network throughput series on a fixed time domain. Unlike the
-/// count-based spark graphs, this chart uses sample timestamps for x-positioning
+/// Two overlaid network throughput series on a fixed time domain. Uses sample timestamps
 /// so a 5-minute window starts scrolling immediately and preserves sampling gaps.
 struct NetworkTimelineGraph: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.geraldineSurfaceActive) private var surfaceActive
-    @FocusState private var accessibilityFocused: Bool
     @State private var accessibilityIndex: Int?
     var samples: [NetworkSample]
     var window: TimeInterval
@@ -294,224 +215,170 @@ struct NetworkTimelineGraph: View {
     var showsInspection = false
     var rateUnit: NetworkRateUnit = .bytesPerSecond
     /// Cap rendered points per segment. Always-visible charts should downsample:
-    /// path assembly over the full 5-minute history was the hottest app symbol
-    /// in profiles, and the extra points are invisible at chart heights.
+    /// path assembly over the full 5-minute history was the hottest app symbol in profiles.
     var maximumPointCount: Int? = nil
 
-    @ViewBuilder
-    var body: some View {
+    @ViewBuilder var body: some View {
+        let (timeline, visible, segments) = TimelineChartRendering.prepare(
+            samples: samples, now: now, window: window,
+            gapThreshold: gapThreshold, maximumPointCount: maximumPointCount
+        )
+        let scale = max(visible.reduce(0) { max($0, $1.down, $1.up) }, downReference ?? 0, upReference ?? 0, 1)
+        let frame = TimelinePlotFrame(isEmpty: segments.isEmpty, fieldTint: downTint) { size in
+            referenceLine(downReference, scale: scale, tint: downTint, in: size)
+            referenceLine(upReference, scale: scale, tint: upTint, in: size)
+            series(segments, timeline: timeline, scale: scale, value: \.down, tint: downTint, in: size)
+            series(segments, timeline: timeline, scale: scale, value: \.up, tint: upTint, in: size)
+        } overlay: {
+            if showsInspection {
+                NetworkInspectionOverlay(
+                    samples: visible, timeline: timeline, downTint: downTint, upTint: upTint,
+                    accessibilitySample: ChartAccessibility.sample(visible, at: accessibilityIndex),
+                    rateUnit: rateUnit
+                )
+            }
+        }
+
         if showsInspection {
-            chart
-                .overlay {
-                    RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                        .strokeBorder(accessibilityFocused ? Theme.focusRing : .clear,
-                                      lineWidth: 2)
-                }
-                .contentShape(Rectangle())
-                .focusable()
-                .focused($accessibilityFocused)
-                .focusEffectDisabled()
-                .onMoveCommand(perform: moveAccessibilitySelection)
-                .onChange(of: accessibilityFocused) { _, isFocused in
-                    if isFocused, accessibilityIndex == nil {
-                        accessibilityIndex = visibleSamples.indices.last
-                    } else if !isFocused {
-                        accessibilityIndex = nil
-                    }
-                }
-                .onChange(of: visibleSamples.count) { _, _ in clampAccessibilitySelection() }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Network throughput history")
-                .accessibilityValue(accessibilityValue)
-                .accessibilityHint("Use left and right arrow keys, or increment and decrement, to inspect samples.")
-                .accessibilityAdjustableAction(adjustAccessibilitySelection)
+            frame.modifier(ChartSampleSelection(index: $accessibilityIndex, samples: visible,
+                                                label: "Network throughput history") {
+                "Download \(Fmt.compactRate($0.down, unit: rateUnit)), upload \(Fmt.compactRate($0.up, unit: rateUnit))"
+            })
         } else {
-            chart
+            frame
         }
     }
 
-    private var chart: some View {
-        GeometryReader { geo in
-            ZStack {
-                content(in: geo.size)
-                if showsInspection {
-                    NetworkInspectionOverlay(
-                        samples: visibleSamples,
-                        timeline: timeline,
-                        downTint: downTint,
-                        upTint: upTint,
-                        accessibilitySample: selectedAccessibilitySample,
-                        rateUnit: rateUnit
-                    )
-                }
-            }
-            .animation(GeraldineMotion.animation(.standard,
-                                                 reduceMotion: reduceMotion || !surfaceActive),
-                       value: segments.isEmpty)
-        }
-    }
-
-    private var selectedAccessibilitySample: NetworkSample? {
-        guard let accessibilityIndex, visibleSamples.indices.contains(accessibilityIndex) else { return nil }
-        return visibleSamples[accessibilityIndex]
-    }
-
-    private var accessibilityValue: String {
-        guard !visibleSamples.isEmpty else { return "Collecting history" }
-        let index = min(max(accessibilityIndex ?? (visibleSamples.count - 1), 0), visibleSamples.count - 1)
-        let sample = visibleSamples[index]
-        return "Download \(Fmt.compactRate(sample.down, unit: rateUnit)), upload \(Fmt.compactRate(sample.up, unit: rateUnit)) at \(ChartAccessibility.timeFormatter.string(from: sample.date)), sample \(index + 1) of \(visibleSamples.count)"
-    }
-
-    private func adjustAccessibilitySelection(_ direction: AccessibilityAdjustmentDirection) {
-        switch direction {
-        case .increment: stepAccessibilitySelection(by: 1)
-        case .decrement: stepAccessibilitySelection(by: -1)
-        @unknown default: break
-        }
-    }
-
-    private func moveAccessibilitySelection(_ direction: MoveCommandDirection) {
-        switch direction {
-        case .right, .down: stepAccessibilitySelection(by: 1)
-        case .left, .up: stepAccessibilitySelection(by: -1)
-        @unknown default: break
-        }
-    }
-
-    private func stepAccessibilitySelection(by offset: Int) {
-        guard !visibleSamples.isEmpty else { return }
-        let current = accessibilityIndex ?? (visibleSamples.count - 1)
-        accessibilityIndex = min(max(current + offset, 0), visibleSamples.count - 1)
-    }
-
-    private func clampAccessibilitySelection() {
-        guard let accessibilityIndex else { return }
-        if visibleSamples.isEmpty {
-            self.accessibilityIndex = nil
-        } else {
-            self.accessibilityIndex = min(accessibilityIndex, visibleSamples.count - 1)
-        }
-    }
-
-    private var timeline: TimelineWindow {
-        TimelineWindow(end: now.timeIntervalSinceReferenceDate, duration: window)
-    }
-
-    private var visibleSamples: [NetworkSample] {
-        timeline.visible(samples)
-    }
-
-    private func scale(for samples: [NetworkSample]) -> Double {
-        let samplePeak = samples.reduce(0) { peak, sample in
-            max(peak, sample.down, sample.up)
-        }
-        return max(samplePeak, downReference ?? 0, upReference ?? 0, 1)
-    }
-
-    @ViewBuilder
-    private func content(in size: CGSize) -> some View {
-        let visibleSamples = visibleSamples
-        let sampleSegments = TimelineChartRendering.segments(
-            samples: visibleSamples,
-            timeline: timeline,
-            gapThreshold: gapThreshold,
-            maximumPointCount: maximumPointCount
+    private func series(_ segments: [[NetworkSample]], timeline: TimelineWindow, scale: Double,
+                        value: KeyPath<NetworkSample, Double>, tint: Color, in size: CGSize) -> some View {
+        TimelineSeries(
+            runs: segments.map { segment in
+                ChartRun(points: segment.map {
+                    SparkPath.point(timestamp: $0.timestamp, value: $0[keyPath: value],
+                                    timeline: timeline, domain: 0...scale, minSpan: 1, in: size)
+                }, tint: tint)
+            },
+            baselineY: size.height,
+            area: LinearGradient(colors: [tint.opacity(0.22), tint.opacity(0.02)], startPoint: .top, endPoint: .bottom),
+            line: tint,
+            showsLatestEndpoint: true
         )
-        let chartScale = scale(for: visibleSamples)
-
-        if sampleSegments.isEmpty {
-            CollectingHistoryState(tint: downTint)
-                .transition(.opacity)
-        } else {
-            ZStack {
-                ChartPlotField(tint: downTint)
-                referenceLine(downReference, scale: chartScale, tint: downTint, in: size)
-                referenceLine(upReference, scale: chartScale, tint: upTint, in: size)
-                series(segments: sampleSegments, value: \.down, scale: chartScale,
-                       tint: downTint, in: size)
-                series(segments: sampleSegments, value: \.up, scale: chartScale,
-                       tint: upTint, in: size)
-            }
-            .transition(.opacity)
-        }
-    }
-
-    private var segments: [[NetworkSample]] {
-        TimelineChartRendering.segments(
-            samples: visibleSamples,
-            timeline: timeline,
-            gapThreshold: gapThreshold,
-            maximumPointCount: maximumPointCount
-        )
-    }
-
-    @ViewBuilder
-    private func series(segments: [[NetworkSample]], value: KeyPath<NetworkSample, Double>,
-                        scale: Double, tint: Color, in size: CGSize) -> some View {
-        ForEach(segments.indices, id: \.self) { index in
-            let samples = segments[index]
-            let points = samples.map { point($0, value: $0[keyPath: value], scale: scale, in: size) }
-            let isLatestSegment = index == segments.indices.last
-            if samples.count == 1, let point = points.first {
-                // No .id(timestamp): see TimelineSparkGraph — move, don't recreate.
-                if isLatestSegment {
-                    ChartEndpoint(point: point, tint: tint)
-                } else {
-                    ChartSamplePoint(point: point, tint: tint)
-                }
-            } else {
-                SparkPath.area(underSegment: points, baselineY: size.height)
-                    .fill(LinearGradient(colors: [tint.opacity(0.22), tint.opacity(0.02)],
-                                         startPoint: .top, endPoint: .bottom))
-                // One stroked polyline — see TimelineSparkGraph for why the
-                // per-sample draw-in segment was retired.
-                SparkPath.line(through: points)
-                    .stroke(tint,
-                            style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                if isLatestSegment, let last = points.last {
-                    ChartEndpoint(point: last, tint: tint)
-                }
-            }
-        }
     }
 
     @ViewBuilder
     private func referenceLine(_ value: Double?, scale: Double, tint: Color, in size: CGSize) -> some View {
         if let value, value.isFinite, value > 0 {
             let y = size.height * (1 - CGFloat(min(max(value / scale, 0), 1)))
-            Path { p in
-                p.move(to: CGPoint(x: 0, y: y))
-                p.addLine(to: CGPoint(x: size.width, y: y))
-            }
-            .stroke(tint.opacity(0.34),
-                    style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 4]))
+            SparkPath.line(from: CGPoint(x: 0, y: y), to: CGPoint(x: size.width, y: y))
+                .stroke(tint.opacity(0.34), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 4]))
         }
     }
+}
 
-    private func point(_ sample: NetworkSample, value: Double, scale: Double, in size: CGSize) -> CGPoint {
-        let x = timeline.fraction(for: sample.timestamp)
-        let y = min(max(value / scale, 0), 1)
-        return CGPoint(x: size.width * CGFloat(x),
-                       y: size.height * (1 - CGFloat(y)))
+/// Keyboard and VoiceOver stepping through a chart's samples: arrow keys or
+/// increment/decrement move the selection, which the inspection overlay shows.
+private struct ChartSampleSelection<Sample: TimelineSample>: ViewModifier {
+    @FocusState private var focused: Bool
+    @Binding var index: Int?
+    let samples: [Sample]
+    let label: String
+    let describe: (Sample) -> String
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
+                    .strokeBorder(focused ? Theme.focusRing : .clear, lineWidth: 2)
+            }
+            .contentShape(Rectangle())
+            .focusable().focused($focused).focusEffectDisabled()
+            .onMoveCommand { direction in
+                switch direction {
+                case .right, .down: step(by: 1)
+                case .left, .up: step(by: -1)
+                @unknown default: break
+                }
+            }
+            .onChange(of: focused) { _, isFocused in index = isFocused ? (index ?? samples.indices.last) : nil }
+            .onChange(of: samples.count) { _, count in
+                if let index { self.index = count == 0 ? nil : min(index, count - 1) }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(value)
+            .accessibilityHint("Use left and right arrow keys, or increment and decrement, to inspect samples.")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: step(by: 1)
+                case .decrement: step(by: -1)
+                @unknown default: break
+                }
+            }
+    }
+
+    private var value: String {
+        guard !samples.isEmpty else { return "Collecting history" }
+        let selected = min(max(index ?? (samples.count - 1), 0), samples.count - 1)
+        let sample = samples[selected]
+        let time = ChartAccessibility.timeFormatter.string(from: Date(timeIntervalSinceReferenceDate: sample.timestamp))
+        return "\(describe(sample)) at \(time), sample \(selected + 1) of \(samples.count)"
+    }
+
+    private func step(by offset: Int) {
+        guard !samples.isEmpty else { return }
+        index = min(max((index ?? (samples.count - 1)) + offset, 0), samples.count - 1)
+    }
+}
+
+private struct ChartRun {
+    let points: [CGPoint]
+    let tint: Color
+}
+
+/// A series as its runs: filled area + stroked polyline per run, isolated sample dot, and endpoint mark.
+private struct TimelineSeries<Area: ShapeStyle, Line: ShapeStyle>: View {
+    let runs: [ChartRun]
+    let baselineY: CGFloat
+    let area: Area
+    let line: Line
+    let showsLatestEndpoint: Bool
+
+    var body: some View {
+        ForEach(runs.indices, id: \.self) { index in
+            let run = runs[index]
+            let marksEndpoint = showsLatestEndpoint && index == runs.indices.last
+            if run.points.count == 1, let point = run.points.first {
+                // No .id(timestamp): endpoints move to the new sample instead of re-animating every tick.
+                if marksEndpoint {
+                    ChartEndpoint(point: point, tint: run.tint)
+                } else {
+                    Circle().fill(run.tint).frame(width: 4, height: 4).position(point).accessibilityHidden(true)
+                }
+            } else {
+                let paths = SparkPath.run(through: run.points, baselineY: baselineY)
+                paths.area.fill(area)
+                // One stroked polyline avoids recreating an animating newest-segment view on every sample.
+                paths.line.stroke(line, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                if marksEndpoint, let last = run.points.last {
+                    ChartEndpoint(point: last, tint: run.tint)
+                }
+            }
+        }
     }
 }
 
 private struct ChartPlotField: View {
+    private static let gridFractions: [CGFloat] = [0.33, 0.66]
     let tint: Color
 
     var body: some View {
         GeometryReader { proxy in
             ZStack {
-                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .fill(tint.opacity(0.025))
-                ForEach([CGFloat(0.33), CGFloat(0.66)], id: \.self) { fraction in
-                    Path { path in
-                        let y = proxy.size.height * fraction
-                        path.move(to: CGPoint(x: 0, y: y))
-                        path.addLine(to: CGPoint(x: proxy.size.width, y: y))
-                    }
-                    .stroke(Theme.separator.opacity(0.7), style: StrokeStyle(lineWidth: 0.7, dash: [2, 4]))
+                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).fill(tint.opacity(0.025))
+                ForEach(Self.gridFractions, id: \.self) { fraction in
+                    let y = proxy.size.height * fraction
+                    SparkPath.line(from: CGPoint(x: 0, y: y), to: CGPoint(x: proxy.size.width, y: y))
+                        .stroke(Theme.separator.opacity(0.7), style: StrokeStyle(lineWidth: 0.7, dash: [2, 4]))
                 }
             }
         }
@@ -519,46 +386,45 @@ private struct ChartPlotField: View {
     }
 }
 
-private struct ChartSamplePoint: View {
-    let point: CGPoint
-    let tint: Color
-
-    var body: some View {
-        Circle()
-            .fill(tint)
-            .frame(width: 4, height: 4)
-            .position(point)
-            .accessibilityHidden(true)
-    }
-}
-
 private struct ChartEndpoint: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.geraldineSurfaceActive) private var surfaceActive
     @State private var revealed = false
-
     let point: CGPoint
     let tint: Color
 
     var body: some View {
-        Circle()
-            .fill(tint)
-            .frame(width: 6, height: 6)
+        let visible = reduceMotion || !surfaceActive || revealed
+        Circle().fill(tint).frame(width: 6, height: 6)
             .overlay(Circle().stroke(tint.opacity(0.28), lineWidth: 5))
             .shadow(color: tint.opacity(0.30), radius: 4)
-            .scaleEffect(reduceMotion || !surfaceActive || revealed ? 1 : 0.72)
-            .opacity(reduceMotion || !surfaceActive || revealed ? 1 : 0)
+            .scaleEffect(visible ? 1 : 0.72)
+            .opacity(visible ? 1 : 0)
             .position(point)
             .onAppear {
-                guard surfaceActive,
-                      let animation = GeraldineMotion.animation(.standard, reduceMotion: reduceMotion) else {
+                guard surfaceActive, let anim = GeraldineMotion.animation(.standard, reduceMotion: reduceMotion) else {
                     revealed = true
                     return
                 }
-                withAnimation(animation) { revealed = true }
+                withAnimation(anim) { revealed = true }
             }
             .accessibilityHidden(true)
     }
+}
+
+private extension View {
+    /// Floating readout chrome shared by both inspection overlays.
+    func inspectionBubble() -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
+        return padding(.horizontal, 8).padding(.vertical, 5)
+            .adaptiveMaterialBackground(.regular, in: shape)
+            .overlay(shape.strokeBorder(Theme.separator))
+    }
+}
+
+private func inspectionGuide(x: CGFloat, height: CGFloat, tint: Color) -> some View {
+    SparkPath.line(from: CGPoint(x: x, y: 0), to: CGPoint(x: x, y: height))
+        .stroke(tint, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
 }
 
 private struct TimelineInspectionOverlay: View {
@@ -571,7 +437,6 @@ private struct TimelineInspectionOverlay: View {
     let accessibilitySample: MetricSample?
     let gapThreshold: TimeInterval
     let sharedTime: Binding<TimeInterval?>?
-
     @State private var pointerTime: TimeInterval?
 
     private var inspectedTime: TimeInterval? {
@@ -587,34 +452,21 @@ private struct TimelineInspectionOverlay: View {
                                                         timeline: timeline, gapThreshold: gapThreshold)
                     let x = proxy.size.width * timeline.fraction(for: time)
                     let pointTint = sample.map { sampleColor?($0.value) ?? tint } ?? tint
-                    Path { path in
-                        path.move(to: CGPoint(x: x, y: 0))
-                        path.addLine(to: CGPoint(x: x, y: proxy.size.height))
-                    }
-                    .stroke(pointTint.opacity(0.42), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
+                    inspectionGuide(x: x, height: proxy.size.height, tint: pointTint.opacity(0.42))
                     if let sample {
-                        Circle()
-                            .fill(pointTint)
-                            .frame(width: 8, height: 8)
-                            .position(point(for: sample, in: proxy.size))
+                        Circle().fill(pointTint).frame(width: 8, height: 8)
+                            .position(SparkPath.point(timestamp: sample.timestamp, value: sample.value,
+                                                      timeline: timeline, domain: domain,
+                                                      minSpan: 0.0001, in: proxy.size))
                     }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(sample.map { valueFormatter($0.value) } ?? "No sample")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(pointTint)
+                            .font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(pointTint)
                         Text(Date(timeIntervalSinceReferenceDate: sample?.timestamp ?? time),
                              format: .dateTime.hour().minute().second())
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .adaptiveMaterialBackground(
-                        .regular,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    )
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).strokeBorder(Theme.separator))
+                    .inspectionBubble()
                     .position(x: min(max(x, 54), max(54, proxy.size.width - 54)), y: 24)
                 }
             }
@@ -640,28 +492,17 @@ private struct TimelineInspectionOverlay: View {
     }
 
     private func clearPointer() {
-        if let pointerTime, sharedTime?.wrappedValue == pointerTime {
-            sharedTime?.wrappedValue = nil
-        }
+        if let pointerTime, sharedTime?.wrappedValue == pointerTime { sharedTime?.wrappedValue = nil }
         pointerTime = nil
-    }
-
-    private func point(for sample: MetricSample, in size: CGSize) -> CGPoint {
-        let span = max(domain.upperBound - domain.lowerBound, 0.0001)
-        let y = min(max((sample.value - domain.lowerBound) / span, 0), 1)
-        return CGPoint(x: size.width * CGFloat(timeline.fraction(for: sample.timestamp)),
-                       y: size.height * (1 - CGFloat(y)))
     }
 }
 
 private struct NetworkInspectionOverlay: View {
     let samples: [NetworkSample]
     let timeline: TimelineWindow
-    let downTint: Color
-    let upTint: Color
+    let downTint, upTint: Color
     let accessibilitySample: NetworkSample?
     let rateUnit: NetworkRateUnit
-
     @State private var location: CGPoint?
 
     var body: some View {
@@ -669,12 +510,7 @@ private struct NetworkInspectionOverlay: View {
             ZStack {
                 if let sample = inspectedSample(width: proxy.size.width) {
                     let x = proxy.size.width * CGFloat(timeline.fraction(for: sample.timestamp))
-                    Path { path in
-                        path.move(to: CGPoint(x: x, y: 0))
-                        path.addLine(to: CGPoint(x: x, y: proxy.size.height))
-                    }
-                    .stroke(Theme.focusRing.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
+                    inspectionGuide(x: x, height: proxy.size.height, tint: Theme.focusRing.opacity(0.45))
                     VStack(alignment: .leading, spacing: 2) {
                         Label(Fmt.compactRate(sample.down, unit: rateUnit), systemImage: "arrow.down")
                             .foregroundStyle(downTint)
@@ -684,13 +520,7 @@ private struct NetworkInspectionOverlay: View {
                             .foregroundStyle(.secondary)
                     }
                     .font(.caption2.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .adaptiveMaterialBackground(
-                        .regular,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    )
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous).strokeBorder(Theme.separator))
+                    .inspectionBubble()
                     .position(x: min(max(x, 58), proxy.size.width - 58), y: 30)
                 }
             }
@@ -704,33 +534,14 @@ private struct NetworkInspectionOverlay: View {
         }
     }
 
+    /// Hover snaps to the nearest sample even across gaps; arrow keys fall back to accessibility selection.
     private func inspectedSample(width: CGFloat) -> NetworkSample? {
-        if let location { return nearestSample(to: location.x, width: width) }
-        return accessibilitySample
-    }
-
-    private func nearestSample(to x: CGFloat, width: CGFloat) -> NetworkSample? {
-        guard width > 0 else { return nil }
-        let target = timeline.start + (Double(min(max(x / width, 0), 1)) * timeline.duration)
-        return samples.min { abs($0.timestamp - target) < abs($1.timestamp - target) }
-    }
-}
-
-private struct CollectingHistoryState: View {
-    var tint: Color
-
-    var body: some View {
-        VStack(spacing: 4) {
-            Image(systemName: "chart.line.uptrend.xyaxis")
-                .font(.system(size: 13, weight: .semibold))
-            Text("Collecting History…")
-                .font(.caption2.weight(.medium))
+        guard let location else { return accessibilitySample }
+        guard width > 0,
+              let target = ChartInspection.timestamp(fraction: Double(location.x / width), in: timeline) else {
+            return nil
         }
-        .foregroundStyle(tint.opacity(0.75))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Collecting History")
+        return ChartInspection.nearest(to: target, in: samples)
     }
 }
 
@@ -738,7 +549,6 @@ struct DonutSegment: Identifiable {
     var label: String
     var value: Double
     var color: Color
-
     var id: String { label }
 }
 
@@ -769,12 +579,9 @@ struct DonutChart: View {
             Circle().stroke(Color.primary.opacity(0.06), lineWidth: lineWidth)
             ForEach(ranges, id: \.seg.id) { r in
                 Circle()
-                    .trim(
-                        from: r.start * revealProgress,
-                        to: max((r.start * revealProgress) + 0.001, r.end * revealProgress)
-                    )
-                    .stroke(r.seg.color.gradient,
-                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
+                    .trim(from: r.start * revealProgress,
+                          to: max((r.start * revealProgress) + 0.001, r.end * revealProgress))
+                    .stroke(r.seg.color.gradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
                     .rotationEffect(.degrees(-90))
             }
             VStack(spacing: 2) {
@@ -784,11 +591,11 @@ struct DonutChart: View {
         }
         .onAppear {
             guard surfaceActive, !reduceMotion,
-                  let animation = GeraldineMotion.animation(.emphasis, reduceMotion: false) else {
+                  let anim = GeraldineMotion.animation(.emphasis, reduceMotion: false) else {
                 revealProgress = 1
                 return
             }
-            withAnimation(animation) { revealProgress = 1 }
+            withAnimation(anim) { revealProgress = 1 }
         }
         .onDisappear { revealProgress = 0 }
         .accessibilityElement(children: .ignore)

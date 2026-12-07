@@ -3,9 +3,7 @@ import SwiftUI
 enum MemoryActions {
     /// Reclaims inactive memory via `purge` (needs one admin prompt).
     static func freeUpRAM() async -> Bool {
-        await Task.detached {
-            Shell.runAdmin("/usr/sbin/purge").ok
-        }.value
+        await Task.detached { Shell.runAdmin("/usr/sbin/purge").ok }.value
     }
 }
 
@@ -31,12 +29,9 @@ struct FreeRAMView: View {
                             .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         PrimaryButton(title: "Free Up Memory", icon: "wand.and.sparkles", action: run)
                     case .working:
-                        Text("Reclaiming Memory")
-                            .font(.rounded(18, .semibold))
+                        Text("Reclaiming Memory").font(.rounded(18, .semibold))
                         Text("macOS is releasing inactive memory. Geraldine will show a result only after the command returns.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+                            .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     case .done:
                         if freed > 0 {
                             HStack(spacing: 5) {
@@ -52,16 +47,13 @@ struct FreeRAMView: View {
                             AnimatedNumberText(Fmt.size(monitor.memoryUsed), value: monitor.memoryUsed)
                             Text("in use.")
                         }
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        Button("Done") { dismiss() }
-                            .buttonStyle(.soft(Theme.good))
+                        .font(.callout).foregroundStyle(.secondary)
+                        Button("Done") { dismiss() }.buttonStyle(.soft(Theme.good))
                     case .failed:
                         Text("Couldn't Free Memory").font(.rounded(20, .semibold))
                         Text("The action was cancelled or denied. No successful result was recorded.")
                             .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        Button("Close") { dismiss() }
-                            .buttonStyle(.soft(Theme.bad))
+                        Button("Close") { dismiss() }.buttonStyle(.soft(Theme.bad))
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -85,8 +77,7 @@ struct FreeRAMView: View {
     }
 }
 
-/// A fixed-footprint workflow mark whose memory chip never gets replaced.
-/// Only the surrounding activity arc and the local result treatment change.
+/// Fixed-footprint workflow mark whose memory chip stays anchored while ring and badge update.
 private struct MemoryChipWorkflowMark: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.geraldineSurfaceActive) private var surfaceActive
@@ -103,34 +94,21 @@ private struct MemoryChipWorkflowMark: View {
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(Theme.decorativeFill(resultTint ?? Theme.accent, strength: .subtle))
-
-            Circle()
-                .stroke(Theme.separator, lineWidth: 2)
-                .padding(4)
-
+            Circle().fill(Theme.decorativeFill(resultTint ?? Theme.accent, strength: .subtle))
+            Circle().stroke(Theme.separator, lineWidth: 2).padding(4)
             Circle()
                 .trim(from: 0, to: 0.28)
-                .stroke(
-                    AngularGradient(
-                        colors: [Theme.accent.opacity(0.05), Theme.accent],
-                        center: .center
-                    ),
-                    style: StrokeStyle(lineWidth: 3, lineCap: .round)
-                )
+                .stroke(AngularGradient(colors: [Theme.accent.opacity(0.05), Theme.accent], center: .center),
+                        style: StrokeStyle(lineWidth: 3, lineCap: .round))
                 .rotationEffect(.degrees(arcRotated ? 270 : -90))
                 .opacity(isWorking ? 1 : 0)
                 .padding(4)
-
             Circle()
                 .stroke(resultTint ?? .clear, lineWidth: 3)
                 .scaleEffect(isResult ? 1 : 0.88)
                 .opacity(isResult ? 0.46 : 0)
                 .padding(4)
-
             ModuleGlyph(systemImage: "memorychip", tint: Theme.accent, size: size * 0.63)
-
             ZStack {
                 resultBadge(icon: "checkmark", tint: Theme.good, isVisible: phase == .done)
                 resultBadge(icon: "xmark", tint: Theme.bad, isVisible: phase == .failed)
@@ -138,15 +116,9 @@ private struct MemoryChipWorkflowMark: View {
             .offset(x: size * 0.34, y: size * 0.34)
         }
         .frame(width: size, height: size)
-        .animation(
-            GeraldineMotion.animation(.gentleSpring, reduceMotion: motionDisabled),
-            value: phase
-        )
+        .animation(GeraldineMotion.animation(.gentleSpring, reduceMotion: motionDisabled), value: phase)
         .onAppear(perform: updateActivityArc)
-        .onDisappear {
-            arcGeneration &+= 1
-            arcRotated = false
-        }
+        .onDisappear { arcGeneration &+= 1; arcRotated = false }
         .onChange(of: phase) { _, _ in updateActivityArc() }
         .onChange(of: surfaceActive) { _, _ in updateActivityArc() }
         .onChange(of: reduceMotion) { _, _ in updateActivityArc() }
@@ -173,12 +145,8 @@ private struct MemoryChipWorkflowMark: View {
 
     private func resultBadge(icon: String, tint: Color, isVisible: Bool) -> some View {
         ZStack {
-            Circle()
-                .fill(Theme.surfaceRaised)
-                .shadow(color: tint.opacity(0.18), radius: 4, y: 2)
-            Image(systemName: icon)
-                .font(.system(size: size * 0.13, weight: .bold))
-                .foregroundStyle(tint)
+            Circle().fill(Theme.surfaceRaised).shadow(color: tint.opacity(0.18), radius: 4, y: 2)
+            Image(systemName: icon).font(.system(size: size * 0.13, weight: .bold)).foregroundStyle(tint)
         }
         .frame(width: size * 0.28, height: size * 0.28)
         .opacity(isVisible ? 1 : 0)
@@ -189,18 +157,12 @@ private struct MemoryChipWorkflowMark: View {
     private func updateActivityArc() {
         arcGeneration &+= 1
         let generation = arcGeneration
-        guard isWorking, !motionDisabled else {
-            arcRotated = false
-            return
-        }
         arcRotated = false
+        guard isWorking, !motionDisabled else { return }
         DispatchQueue.main.async {
-            guard generation == arcGeneration,
-                  isWorking, !motionDisabled,
+            guard generation == arcGeneration, isWorking, !motionDisabled,
                   let animation = GeraldineMotion.spinner(reduceMotion: false) else { return }
-            withAnimation(animation) {
-                arcRotated = true
-            }
+            withAnimation(animation) { arcRotated = true }
         }
     }
 }

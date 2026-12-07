@@ -11,6 +11,27 @@ extension EnvironmentValues {
     }
 }
 
+/// Wraps a COW history array so snapshot structs get synthesized `Equatable`
+/// with an O(1) buffer-pointer fast path before falling back to element equality.
+private struct SampleSeries<Element: Equatable>: Equatable {
+    let elements: [Element]
+
+    init(_ elements: [Element] = []) { self.elements = elements }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.elements.count == rhs.elements.count else { return false }
+        if lhs.elements.isEmpty { return true }
+        let sameBuffer = lhs.elements.withUnsafeBufferPointer { l in
+            rhs.elements.withUnsafeBufferPointer { r in l.baseAddress == r.baseAddress }
+        }
+        return sameBuffer || lhs.elements == rhs.elements
+    }
+}
+
+private func continuousRect(_ radius: CGFloat) -> RoundedRectangle {
+    RoundedRectangle(cornerRadius: radius, style: .continuous)
+}
+
 // MARK: - Grid geometry
 
 /// One source of truth for the popover grid. Both the `Layout` that places tiles and the
@@ -38,9 +59,7 @@ enum WidgetGridMetrics {
         let frame: CGRect
     }
 
-    static func columns(for width: CGFloat) -> Int {
-        width >= compactBreakpoint ? 4 : 2
-    }
+    static func columns(for width: CGFloat) -> Int { width >= compactBreakpoint ? 4 : 2 }
 
     /// Packs entries in order onto the grid — unit-height rows for small/medium tiles,
     /// natural height for full-width rows. Returns one slot per entry, in entry order.
@@ -48,22 +67,22 @@ enum WidgetGridMetrics {
         let columns = columns(for: width)
         let track = max(0, (width - spacing * CGFloat(columns - 1)) / CGFloat(columns))
         var slots: [Slot] = []
+        slots.reserveCapacity(entries.count)
         var row: [(entry: Entry, start: Int, span: Int)] = []
         var used = 0
         var y: CGFloat = 0
 
         func flush() {
             guard !row.isEmpty else { return }
-            let natural = row.filter { $0.entry.span >= 4 }.map(\.entry.naturalHeight).max()
-            let height = natural.map { max(unitHeight, $0) } ?? unitHeight
+            var height = unitHeight
+            for cell in row where cell.entry.span >= 4 { height = max(height, cell.entry.naturalHeight) }
             for cell in row {
                 let x = CGFloat(cell.start) * (track + spacing)
                 let cellWidth = track * CGFloat(cell.span) + spacing * CGFloat(cell.span - 1)
-                slots.append(Slot(id: cell.entry.id,
-                                  frame: CGRect(x: x, y: y, width: cellWidth, height: height)))
+                slots.append(Slot(id: cell.entry.id, frame: CGRect(x: x, y: y, width: cellWidth, height: height)))
             }
             y += height + spacing
-            row = []
+            row.removeAll(keepingCapacity: true)
             used = 0
         }
 
@@ -79,7 +98,7 @@ enum WidgetGridMetrics {
     }
 
     static func height(of slots: [Slot]) -> CGFloat {
-        slots.map(\.frame.maxY).max() ?? 0
+        slots.reduce(0) { max($0, $1.frame.maxY) }
     }
 }
 
@@ -90,271 +109,231 @@ private struct WidgetSpanKey: LayoutValueKey {
 /// Places each widget at the frame `WidgetGridMetrics` computes for it. Subviews keep a
 /// stable identity across reorders, so array mutations reflow with the driving animation.
 struct WidgetPackingLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct Cache {
+        var measuredWidth: CGFloat?
+        var packedWidth: CGFloat?
+        var entries: [WidgetGridMetrics.Entry] = []
+        var slots: [WidgetGridMetrics.Slot] = []
+        var height: CGFloat = 0
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.measuredWidth = nil
+        cache.packedWidth = nil
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let width = proposal.width ?? 292
-        return CGSize(width: width,
-                      height: WidgetGridMetrics.height(of: slots(width: width, subviews: subviews)))
+        ensureSlots(width: width, subviews: subviews, cache: &cache)
+        return CGSize(width: width, height: cache.height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
-                       subviews: Subviews, cache: inout ()) {
-        for (subview, slot) in zip(subviews, slots(width: bounds.width, subviews: subviews)) {
-            subview.place(
-                at: CGPoint(x: bounds.minX + slot.frame.minX, y: bounds.minY + slot.frame.minY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: slot.frame.width, height: slot.frame.height)
-            )
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        ensureSlots(width: bounds.width, subviews: subviews, cache: &cache)
+        for (subview, slot) in zip(subviews, cache.slots) {
+            subview.place(at: CGPoint(x: bounds.minX + slot.frame.minX, y: bounds.minY + slot.frame.minY),
+                          anchor: .topLeading,
+                          proposal: ProposedViewSize(width: slot.frame.width, height: slot.frame.height))
         }
     }
 
-    private func slots(width: CGFloat, subviews: Subviews) -> [WidgetGridMetrics.Slot] {
-        // Placement zips positionally, so the packing ids are unused here.
-        let entries = subviews.map { subview in
-            let span = subview[WidgetSpanKey.self]
-            let naturalHeight = span >= 4
-                ? subview.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-                : WidgetGridMetrics.unitHeight
-            return WidgetGridMetrics.Entry(id: "", span: span, naturalHeight: naturalHeight)
+    private func ensureSlots(width: CGFloat, subviews: Subviews, cache: inout Cache) {
+        if cache.measuredWidth != width || cache.entries.count != subviews.count {
+            cache.entries.removeAll(keepingCapacity: true)
+            cache.entries.reserveCapacity(subviews.count)
+            // Placement zips positionally, so the packing ids are unused here.
+            for subview in subviews {
+                let span = subview[WidgetSpanKey.self]
+                let height = span >= 4
+                    ? subview.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+                    : WidgetGridMetrics.unitHeight
+                cache.entries.append(WidgetGridMetrics.Entry(id: "", span: span, naturalHeight: height))
+            }
+            cache.measuredWidth = width
+            cache.packedWidth = nil
         }
-        return WidgetGridMetrics.slots(for: entries, width: width)
-    }
-}
-
-// MARK: - Drag state
-
-/// Reports a tile's frame (in grid space) into the drag controller on every layout pass.
-private struct WidgetFrameRecorder: View {
-    @EnvironmentObject private var drag: WidgetDragController
-    let kind: WidgetKind
-
-    var body: some View {
-        GeometryReader { proxy in
-            let frame = proxy.frame(in: .named(WidgetGridMetrics.spaceName))
-            Color.clear
-                .onChange(of: frame, initial: true) { _, newFrame in
-                    drag.liveFrames[kind] = newFrame
-                    if !drag.isDragging {
-                        drag.settledHeights[kind] = newFrame.height
-                    }
-                }
+        if cache.packedWidth != width {
+            cache.slots = WidgetGridMetrics.slots(for: cache.entries, width: width)
+            cache.height = WidgetGridMetrics.height(of: cache.slots)
+            cache.packedWidth = width
         }
     }
 }
 
 // MARK: - Grid
 
-/// The popover's widget dashboard: a uniform four-column grid of 1×1, 2×1, and full-width
-/// tiles, with iOS-style drag-to-reorder and per-tile resizing while editing.
+/// The popover's widget dashboard: observes `SystemMonitor` solely for `hasBattery` so
+/// 1 Hz vitals ticks skip `WidgetPackingLayout`, `KeepAwakeWidget`, `CalendarWidget`,
+/// and every `AIUsageWidget` tile.
 struct WidgetGrid: View {
-    @EnvironmentObject var layout: WidgetLayoutStore
     @EnvironmentObject private var monitor: SystemMonitor
+    var body: some View { WidgetGridContent(hasBattery: monitor.hasBattery).equatable() }
+}
+
+private struct WidgetGridContent: View, Equatable {
+    private static let panelColumns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+
+    let hasBattery: Bool
+    @EnvironmentObject private var layout: WidgetLayoutStore
     @EnvironmentObject private var calendar: CalendarSettingsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.geraldineSurfaceActive) private var surfaceActive
     @State private var customizing = false
     @StateObject private var drag = WidgetDragController()
 
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.hasBattery == rhs.hasBattery }
+
     var body: some View {
+        let items = layout.visibleItems(hasBattery: hasBattery, calendarInPopover: calendar.appearsInPopover)
         VStack(spacing: 8) {
             customizationToolbar
             if customizing { customizationPanel }
-            widgetRows
+            widgetRows(items)
         }
         .environment(\.widgetCustomizationActive, customizing)
         .environmentObject(drag)
-        .onAppear { configureDragController() }
-        .onChange(of: reduceMotion, initial: true) { _, isReduced in
-            drag.reduceMotion = isReduced
-        }
-        .onChange(of: customizing) { _, isCustomizing in
-            if !isCustomizing { drag.finalizeIfNeeded() }
-        }
+        .onChange(of: hasBattery, initial: true) { _, battery in configureDragController(hasBattery: battery) }
+        .onChange(of: reduceMotion, initial: true) { _, isReduced in drag.reduceMotion = isReduced }
+        .onChange(of: customizing) { _, isCustomizing in if !isCustomizing { drag.finalizeIfNeeded() } }
         // The popover panel is orderOut-hidden, not torn down, so onDisappear never fires
         // on close — surfaceActive is the reliable "panel closed" signal. A DragGesture
         // cancelled that way calls neither onChanged nor onEnded.
-        .onChange(of: surfaceActive) { _, isActive in
-            if !isActive { drag.finalizeIfNeeded() }
-        }
+        .onChange(of: surfaceActive) { _, isActive in if !isActive { drag.finalizeIfNeeded() } }
         // If the dragged tile itself vanishes (widget hidden from another window, battery
         // removed), its gesture dies without onEnded; clear the stuck drag.
-        .onChange(of: visibleItems) { _, items in
-            if let active = drag.active, !items.contains(where: { $0.kind == active.kind }) {
+        .onChange(of: items) { _, updated in
+            if let active = drag.active, !updated.contains(where: { $0.kind == active.kind }) {
                 drag.finalizeIfNeeded()
             }
         }
         .onDisappear { drag.finalizeIfNeeded() }
     }
 
-    private func configureDragController() {
+    private func configureDragController(hasBattery: Bool) {
         drag.layout = layout
         // The stores are app-lifetime singletons; strong captures cannot cycle back
         // through the controller.
         let layout = layout
-        let monitor = monitor
         let calendar = calendar
         drag.visibleItems = {
-            layout.visibleItems(hasBattery: monitor.hasBattery,
-                                calendarInPopover: calendar.appearsInPopover)
+            layout.visibleItems(hasBattery: hasBattery, calendarInPopover: calendar.appearsInPopover)
         }
     }
 
     @ViewBuilder private func widget(for item: WidgetItem) -> some View {
         switch item.kind {
-        case .metric(let metric):      MetricWidget(kind: metric, size: item.size)
-        case .keepAwake:               KeepAwakeWidget(size: item.size)
-        case .calendar:                CalendarWidget()
-        case .aiUsage(let identity):   AIUsageWidget(identity: identity, size: item.size)
+        case .metric(let metric):    MetricWidget(kind: metric, size: item.size)
+        case .keepAwake:             KeepAwakeWidget(size: item.size)
+        case .calendar:              CalendarWidget()
+        case .aiUsage(let identity): AIUsageWidget(identity: identity, size: item.size)
         }
     }
 
-    @ViewBuilder private var widgetRows: some View {
-        if visibleItems.isEmpty {
+    @ViewBuilder private func widgetRows(_ items: [WidgetItem]) -> some View {
+        if items.isEmpty {
             HStack(spacing: 7) {
                 Image(systemName: "square.grid.2x2")
                 Text("No Widgets Selected")
                 Spacer()
-                Button("Reset") {
-                    withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-                        layout.reset()
-                    }
-                }
-                .buttonStyle(.quiet(Theme.accent))
+                Button("Reset", action: resetLayout).buttonStyle(.quiet(Theme.accent))
             }
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(10)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
+            .font(.caption2.weight(.medium)).foregroundStyle(.secondary).padding(10)
+            .background(.quaternary.opacity(0.4), in: continuousRect(Theme.Radius.badge))
         } else {
             WidgetPackingLayout {
-                ForEach(visibleItems) { item in
+                ForEach(items) { item in
                     widget(for: item)
                         .layoutValue(key: WidgetSpanKey.self, value: item.size.span)
-                        .widgetTileChrome(item, customizing: $customizing)
+                        .modifier(WidgetTileChrome(customizing: $customizing, item: item, hasBattery: hasBattery))
                 }
             }
             // Scoped to the tiles only: the floating tile lives in the overlay ABOVE this
             // modifier so reorders never spring-animate its cursor-tracking position.
-            .animation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion),
-                       value: visibleItems)
+            .animation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion), value: items)
             .background(GeometryReader { proxy in
-                Color.clear.onChange(of: proxy.size.width, initial: true) { _, width in
-                    drag.gridWidth = width
-                }
+                Color.clear.onChange(of: proxy.size.width, initial: true) { _, width in drag.gridWidth = width }
             })
             .background(WidgetScrollViewProbe(controller: drag))
             .coordinateSpace(name: WidgetGridMetrics.spaceName)
-            .overlay(alignment: .topLeading) { floatingTile }
+            .overlay(alignment: .topLeading) {
+                if let active = drag.active, let item = items.first(where: { $0.kind == active.kind }) {
+                    FloatingWidgetTile(drag: drag, pointer: drag.pointer, item: item) { widget(for: $0) }
+                }
+            }
         }
     }
 
-    @ViewBuilder private var floatingTile: some View {
-        if let active = drag.active,
-           let item = visibleItems.first(where: { $0.kind == active.kind }) {
-            FloatingWidgetTile(drag: drag, pointer: drag.pointer, item: item) { widget(for: $0) }
-        }
+    private func resetLayout() {
+        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) { layout.reset() }
     }
 
     private var customizationToolbar: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(customizing ? "Edit Widgets" : "At a Glance")
-                    .font(.rounded(13, .semibold))
-                    .foregroundStyle(.primary)
+                    .font(.rounded(13, .semibold)).foregroundStyle(.primary)
                 Text(customizing
                      ? "Drag to reorder. Click the arrows or right-click to resize."
                      : "Live system signals and remaining coding usage. Drag a tile to rearrange.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(.secondary)
             }
-
             Spacer(minLength: 8)
-
             if customizing {
-                Button {
-                    withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-                        layout.reset()
-                    }
-                } label: {
-                    Label("Reset", systemImage: "arrow.counterclockwise")
-                        .font(.caption2.weight(.semibold))
+                Button(action: resetLayout) {
+                    Label("Reset", systemImage: "arrow.counterclockwise").font(.caption2.weight(.semibold))
                 }
-                .buttonStyle(.quiet(Theme.accent))
-                .help("Reset widget layout")
+                .buttonStyle(.quiet(Theme.accent)).help("Reset widget layout")
             }
-
             Button {
-                withAnimation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion)) {
-                    customizing.toggle()
-                }
+                withAnimation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion)) { customizing.toggle() }
             } label: {
                 HStack(spacing: 5) {
-                    ContextualSymbol(
-                        inactive: "slider.horizontal.3",
-                        active: "checkmark",
-                        isActive: customizing,
-                        tint: customizing ? Theme.accent : Color(nsColor: .secondaryLabelColor),
-                        size: 11
-                    )
+                    ContextualSymbol(inactive: "slider.horizontal.3", active: "checkmark", isActive: customizing,
+                                     tint: customizing ? Theme.accent : Color(nsColor: .secondaryLabelColor), size: 11)
                     Text(customizing ? "Done" : "Edit")
                 }
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: Theme.Layout.minimumHitArea)
-                    .foregroundStyle(customizing ? Theme.accent : .secondary)
+                .font(.caption2.weight(.semibold)).padding(.horizontal, 9)
+                .frame(minHeight: Theme.Layout.minimumHitArea)
+                .foregroundStyle(customizing ? Theme.accent : .secondary)
             }
-            .buttonStyle(.geraldineSelection(Theme.accent,
-                                              isSelected: customizing,
-                                              cornerRadius: Theme.Radius.pill,
-                                              showsSelectionRail: false))
+            .buttonStyle(.geraldineSelection(Theme.accent, isSelected: customizing,
+                                              cornerRadius: Theme.Radius.pill, showsSelectionRail: false))
             .help(customizing ? "Finish editing widgets" : "Edit menu bar widgets")
         }
     }
 
     private var customizationPanel: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-            ForEach(layout.items.filter(isCustomizable)) { item in
+        let eligible = layout.items.filter {
+            WidgetLayoutStore.isEligible($0.kind, hasBattery: hasBattery, calendarInPopover: calendar.appearsInPopover)
+        }
+        return LazyVGrid(columns: Self.panelColumns, spacing: 6) {
+            ForEach(eligible) { item in
+                let title = item.kind.title(hasBattery: hasBattery)
                 Button {
                     withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
                         layout.setShown(item.kind, !item.isShown)
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        ContextualSymbol(
-                            inactive: "plus.circle",
-                            active: "checkmark.circle.fill",
-                            isActive: item.isShown,
-                            tint: item.isShown ? Theme.accent : Color(nsColor: .secondaryLabelColor),
-                            size: 12
-                        )
-                        Text(item.kind.title(hasBattery: monitor.hasBattery))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                        ContextualSymbol(inactive: "plus.circle", active: "checkmark.circle.fill",
+                                         isActive: item.isShown,
+                                         tint: item.isShown ? Theme.accent : Color(nsColor: .secondaryLabelColor),
+                                         size: 12)
+                        Text(title).lineLimit(1).minimumScaleFactor(0.75)
                         Spacer(minLength: 0)
                     }
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
+                    .font(.caption2.weight(.semibold)).padding(.horizontal, 8)
                     .frame(minHeight: Theme.Layout.minimumHitArea)
                 }
-                .buttonStyle(.geraldineSelection(Theme.accent,
-                                                  isSelected: item.isShown,
+                .buttonStyle(.geraldineSelection(Theme.accent, isSelected: item.isShown,
                                                   cornerRadius: Theme.Radius.badge))
-                .help(item.isShown ? "Hide \(item.kind.title(hasBattery: monitor.hasBattery))"
-                                    : "Show \(item.kind.title(hasBattery: monitor.hasBattery))")
+                .help(item.isShown ? "Hide \(title)" : "Show \(title)")
             }
         }
         .padding(6)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous))
-    }
-
-    private func isCustomizable(_ item: WidgetItem) -> Bool {
-        WidgetLayoutStore.isEligible(item.kind, hasBattery: monitor.hasBattery,
-                                     calendarInPopover: calendar.appearsInPopover)
-    }
-
-    /// Keep user ordering intact; the packing layout chooses the compact or wide row geometry.
-    private var visibleItems: [WidgetItem] {
-        layout.visibleItems(hasBattery: monitor.hasBattery,
-                            calendarInPopover: calendar.appearsInPopover)
+        .background(Color.primary.opacity(0.035), in: continuousRect(Theme.Radius.badge))
     }
 }
 
@@ -366,209 +345,144 @@ struct WidgetGrid: View {
 /// copy is being dragged.
 private struct WidgetTileChrome: ViewModifier {
     @EnvironmentObject private var layout: WidgetLayoutStore
-    @EnvironmentObject private var monitor: SystemMonitor
     @EnvironmentObject private var calendar: CalendarSettingsStore
     @EnvironmentObject private var drag: WidgetDragController
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Reflected out to the grid so the context menu can enter and leave edit mode.
     @Binding var customizing: Bool
     let item: WidgetItem
-
+    let hasBattery: Bool
     /// Resets the moment the system kills the gesture without `onEnded` (popover
     /// closing, view re-identification) — the controller's cleanup safety net.
     @GestureState private var gestureAlive = false
 
+    private var tileTitle: String { item.kind.title(hasBattery: hasBattery) }
+
     func body(content: Content) -> some View {
         let isHole = drag.active?.kind == item.kind
+        let shape = continuousRect(Theme.Radius.control)
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(!customizing)
             .opacity(isHole ? 0 : 1)
-            .overlay { if isHole { holePlaceholder } }
-            .overlay(alignment: .topTrailing) {
-                if customizing && !isHole { resizeBadge }
+            .overlay {
+                if isHole { shape.fill(Theme.surfaceMuted).overlay(shape.strokeBorder(Theme.separator, lineWidth: 1)) }
             }
-            .background { WidgetFrameRecorder(kind: item.kind) }
+            .overlay(alignment: .topTrailing) {
+                if customizing && !isHole && item.kind.canResize { resizeBadge }
+            }
+            .background {
+                GeometryReader { proxy in
+                    let frame = proxy.frame(in: .named(WidgetGridMetrics.spaceName))
+                    Color.clear.onChange(of: frame, initial: true) { _, newFrame in
+                        drag.liveFrames[item.kind] = newFrame
+                        if !drag.isDragging { drag.settledHeights[item.kind] = newFrame.height }
+                    }
+                }
+            }
             .contentShape(Rectangle())
             // Direct drag everywhere: 10 pt of travel picks the tile up (clicks and
             // deeper controls stay untouched); edit mode tightens the threshold since
             // tile content is inert there.
-            .gesture(dragGesture, including: .all)
-            .onChange(of: gestureAlive) { _, alive in
-                if !alive { drag.gestureStateDidReset(item.kind) }
-            }
+            .gesture(
+                DragGesture(minimumDistance: customizing ? 4 : 10,
+                            coordinateSpace: .named(WidgetGridMetrics.spaceName))
+                    .updating($gestureAlive) { _, state, _ in state = true }
+                    .onChanged { drag.dragChanged(item.kind, value: $0) }
+                    .onEnded { drag.dragEnded(item.kind, value: $0) },
+                including: .all
+            )
+            .onChange(of: gestureAlive) { _, alive in if !alive { drag.gestureStateDidReset(item.kind) } }
             .grabHandCursor(active: customizing && !drag.isDragging)
             .contextMenu { contextMenuItems }
             .focusable(customizing)
-            .contentShape(.focusEffect,
-                          RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .contentShape(.focusEffect, shape)
             .onMoveCommand { direction in
                 guard customizing else { return }
                 switch direction {
-                case .left, .up: moveEarlier()
-                case .right, .down: moveLater()
+                case .left, .up: move(by: -1)
+                case .right, .down: move(by: 1)
                 @unknown default: break
                 }
             }
             .accessibilityElement(children: customizing ? .ignore : .contain)
-            .accessibilityLabel(customizing
-                                ? "\(item.kind.title(hasBattery: monitor.hasBattery)) widget, \(item.size.label)"
-                                : "")
+            .accessibilityLabel(customizing ? "\(tileTitle) widget, \(item.size.label)" : "")
             .accessibilityHint(customizing ? "Use actions to move or resize." : "")
             .accessibilityActions {
                 if customizing {
-                    Button("Move Earlier") { moveEarlier() }
-                    Button("Move Later") { moveLater() }
+                    Button("Move Earlier") { move(by: -1) }
+                    Button("Move Later") { move(by: 1) }
                     if item.kind.canResize {
-                        Button("Resize to \(item.size.next.label)") { cycleSize() }
+                        Button("Resize to \(item.size.next.label)") { animate { layout.cycleSize(item.kind) } }
                     }
-                    Button("Hide Widget") { hideWidget() }
+                    Button("Hide Widget") { animate { layout.setShown(item.kind, false) } }
                 }
             }
     }
 
-    // MARK: Context menu
-
     @ViewBuilder private var contextMenuItems: some View {
+        let items = visibleItems
+        let index = items.firstIndex { $0.kind == item.kind }
         if item.kind.canResize {
-            Picker("Size", selection: sizeSelection) {
-                ForEach(WidgetSize.allCases, id: \.self) { size in
-                    Text(size.label).tag(size)
-                }
+            Picker("Size", selection: Binding(
+                get: { item.size },
+                set: { size in animate { layout.setSize(item.kind, size) } }
+            )) {
+                ForEach(WidgetSize.allCases, id: \.self) { Text($0.label).tag($0) }
             }
             .pickerStyle(.inline)
         }
         Divider()
-        Button("Move Earlier") { moveEarlier() }
-            .disabled(visibleIndex == 0)
-        Button("Move Later") { moveLater() }
-            .disabled(visibleIndex == visibleItems.count - 1)
-        if item.kind.metric != nil, visibleIndex != 0 {
+        Button("Move Earlier") { move(by: -1) }.disabled(index == 0)
+        Button("Move Later") { move(by: 1) }.disabled(index == items.count - 1)
+        if item.kind.metric != nil, index != 0 {
             // The first metric drives the live status item; surfacing the existing
             // move-to-top behavior makes that discoverable.
-            Button("Show in Menu Bar") { moveToFront() }
+            Button("Show in Menu Bar") { animate { layout.moveToFront(item.kind) } }
         }
         Divider()
-        Button("Hide Widget") { hideWidget() }
+        Button("Hide Widget") { animate { layout.setShown(item.kind, false) } }
         Button(customizing ? "Done Editing" : "Edit Widgets…") {
-            withAnimation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion)) {
-                customizing.toggle()
-            }
+            withAnimation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion)) { customizing.toggle() }
         }
     }
 
-    private var sizeSelection: Binding<WidgetSize> {
-        Binding(
-            get: { item.size },
-            set: { size in
-                withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-                    layout.setSize(item.kind, size)
-                }
-            }
-        )
-    }
-
-    private var visibleIndex: Int? {
-        visibleItems.firstIndex { $0.kind == item.kind }
-    }
-
-    private func moveToFront() {
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.moveToFront(item.kind)
+    private var resizeBadge: some View {
+        Button { animate { layout.cycleSize(item.kind) } } label: {
+            Image(systemName: item.size == .large
+                  ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.accent)
+                .frame(width: 22, height: 22)
+                .background(Theme.accent.opacity(0.14), in: Circle())
+                .overlay(Circle().strokeBorder(Theme.accent.opacity(0.30), lineWidth: 1))
         }
+        .buttonStyle(.quiet(Theme.accent)).minimumHitArea()
+        .help("Resize to \(item.size.next.label)")
+        .accessibilityLabel("Resize \(tileTitle) to \(item.size.next.label)")
+        .transition(.opacity.combined(with: .scale(scale: GeraldineMotion.iconSwapScale)))
     }
 
-    private func hideWidget() {
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.setShown(item.kind, false)
-        }
+    private func animate(_ change: () -> Void) {
+        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion), change)
     }
-
-    private var holePlaceholder: some View {
-        RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-            .fill(Theme.surfaceMuted)
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                .strokeBorder(Theme.separator, lineWidth: 1))
-    }
-
-    @ViewBuilder private var resizeBadge: some View {
-        if item.kind.canResize {
-            Button(action: cycleSize) {
-                Image(systemName: item.size == .large
-                      ? "arrow.down.right.and.arrow.up.left"
-                      : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 22, height: 22)
-                    .background(Theme.accent.opacity(0.14), in: Circle())
-                    .overlay(Circle().strokeBorder(Theme.accent.opacity(0.30), lineWidth: 1))
-            }
-            .buttonStyle(.quiet(Theme.accent))
-            .minimumHitArea()
-            .help("Resize to \(item.size.next.label)")
-            .accessibilityLabel("Resize \(item.kind.title(hasBattery: monitor.hasBattery)) to \(item.size.next.label)")
-            .transition(.opacity.combined(with: .scale(scale: GeraldineMotion.iconSwapScale)))
-        }
-    }
-
-    private func cycleSize() {
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.cycleSize(item.kind)
-        }
-    }
-
-    // MARK: Reorder drag
-
-    /// Pickup thresholds: 4 pt in edit mode (content is inert, dragging is the point),
-    /// 10 pt otherwise — enough travel that clicks are never eaten, matching iPadOS
-    /// pointer pickup. Deeper controls still win their own gestures, so buttons and
-    /// toggles inside a tile stay clickable; grab any quiet region to drag.
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: customizing ? 4 : 10,
-                    coordinateSpace: .named(WidgetGridMetrics.spaceName))
-            .updating($gestureAlive) { _, state, _ in state = true }
-            .onChanged { value in drag.dragChanged(item.kind, value: value) }
-            .onEnded { value in drag.dragEnded(item.kind, value: value) }
-    }
-
-    // MARK: Accessibility & keyboard reorder
 
     private var visibleItems: [WidgetItem] {
-        layout.visibleItems(hasBattery: monitor.hasBattery,
-                            calendarInPopover: calendar.appearsInPopover)
+        layout.visibleItems(hasBattery: hasBattery, calendarInPopover: calendar.appearsInPopover)
     }
 
-    private func moveEarlier() {
+    /// Swap with the visible neighbor one step earlier (-1) or later (+1).
+    private func move(by offset: Int) {
         let order = visibleItems.map(\.kind)
-        guard let index = order.firstIndex(of: item.kind), index > 0 else { return }
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.move(item.kind, before: order[index - 1])
+        guard let index = order.firstIndex(of: item.kind), order.indices.contains(index + offset) else { return }
+        let neighbor = order[index + offset]
+        animate {
+            if offset < 0 { layout.move(item.kind, before: neighbor) }
+            else { layout.move(neighbor, before: item.kind) }
         }
-        announcePosition()
-    }
-
-    private func moveLater() {
-        let order = visibleItems.map(\.kind)
-        guard let index = order.firstIndex(of: item.kind), index + 1 < order.count else { return }
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.move(order[index + 1], before: item.kind)
+        let updated = visibleItems.map(\.kind)
+        if let pos = updated.firstIndex(of: item.kind) {
+            AccessibilityNotification.Announcement("\(tileTitle) widget moved to position \(pos + 1) of \(updated.count)").post()
         }
-        announcePosition()
-    }
-
-    private func announcePosition() {
-        let order = visibleItems.map(\.kind)
-        guard let index = order.firstIndex(of: item.kind) else { return }
-        let title = item.kind.title(hasBattery: monitor.hasBattery)
-        AccessibilityNotification.Announcement(
-            "\(title) widget moved to position \(index + 1) of \(order.count)"
-        ).post()
-    }
-}
-
-extension View {
-    fileprivate func widgetTileChrome(_ item: WidgetItem, customizing: Binding<Bool>) -> some View {
-        modifier(WidgetTileChrome(customizing: customizing, item: item))
     }
 }
 
@@ -592,63 +506,46 @@ private struct FloatingWidgetTile<Content: View>: View {
             content(item)
                 .frame(width: active.size.width, height: active.size.height)
                 .scaleEffect(raised && !reduceMotion ? 1.05 : 1)
-                .shadow(color: .black.opacity(raised ? 0.26 : 0.10),
-                        radius: raised ? 16 : 8,
-                        y: raised ? 9 : 4)
+                .shadow(color: .black.opacity(raised ? 0.26 : 0.10), radius: raised ? 16 : 8, y: raised ? 9 : 4)
                 .position(x: pointer.location.x - active.grabOffset.width,
                           y: pointer.location.y - active.grabOffset.height)
                 .allowsHitTesting(false)
                 .onAppear {
-                    guard !reduceMotion else {
-                        lifted = true
-                        return
-                    }
-                    withAnimation(.spring(duration: 0.24, bounce: 0.24)) {
-                        lifted = true
-                    }
+                    if reduceMotion { lifted = true }
+                    else { withAnimation(.spring(duration: 0.24, bounce: 0.24)) { lifted = true } }
                 }
         }
     }
 }
+
+// MARK: - Network rate unit slider & shared tile chrome
 
 private struct NetworkRateUnitSlider: View {
     let unit: NetworkRateUnit
     let isCompact: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var trackWidth: CGFloat { isCompact ? 58 : 64 }
-    private let trackHeight: CGFloat = 24
-    private let inset: CGFloat = 2
-    private var segmentWidth: CGFloat { (trackWidth - inset * 2) / 2 }
-
     var body: some View {
+        let trackWidth: CGFloat = isCompact ? 58 : 64
+        let segWidth = (trackWidth - 4) / 2
         ZStack(alignment: .leading) {
-            Capsule()
-                .fill(Color.primary.opacity(0.075))
-
-            Capsule()
-                .fill(Theme.accent2)
-                .frame(width: segmentWidth, height: trackHeight - inset * 2)
-                .offset(x: inset + (unit == .bitsPerSecond ? segmentWidth : 0))
+            Capsule().fill(Color.primary.opacity(0.075))
+            Capsule().fill(Theme.accent2)
+                .frame(width: segWidth, height: 20)
+                .offset(x: 2 + (unit == .bitsPerSecond ? segWidth : 0))
                 .shadow(color: Theme.accent2.opacity(0.22), radius: 3, y: 1)
-
             HStack(spacing: 0) {
-                label(for: .bytesPerSecond)
-                label(for: .bitsPerSecond)
+                ForEach([NetworkRateUnit.bytesPerSecond, .bitsPerSecond], id: \.self) { candidate in
+                    Text(candidate.compactLabel)
+                        .font(.system(size: 9, weight: unit == candidate ? .semibold : .medium).monospaced())
+                        .foregroundStyle(unit == candidate ? Theme.canvas : Color.secondary)
+                        .frame(width: segWidth, height: 24)
+                }
             }
-            .padding(.horizontal, inset)
+            .padding(.horizontal, 2)
         }
-        .frame(width: trackWidth, height: trackHeight)
-        .contentShape(Capsule())
-        .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion),
-                   value: unit)
-    }
-
-    private func label(for candidate: NetworkRateUnit) -> some View {
-        Text(candidate.compactLabel)
-            .font(.system(size: 9, weight: unit == candidate ? .semibold : .medium).monospaced())
-            .foregroundStyle(unit == candidate ? Theme.canvas : Color.secondary)
-            .frame(width: segmentWidth, height: trackHeight)
+        .frame(width: trackWidth, height: 24).contentShape(Capsule())
+        .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion), value: unit)
     }
 }
 
@@ -658,838 +555,171 @@ private struct NetworkRateUnitSliderButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .overlay {
-                Capsule()
-                    .strokeBorder(isFocused ? Theme.focusRing : .clear, lineWidth: 2)
-            }
+            .overlay { Capsule().strokeBorder(isFocused ? Theme.focusRing : .clear, lineWidth: 2) }
             .minimumHitArea()
             .scaleEffect(configuration.isPressed && !reduceMotion ? GeraldineMotion.pressScale : 1)
             .brightness(configuration.isPressed ? -0.04 : 0)
-            .contentShape(Capsule())
-            .focusEffectDisabled()
-            .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion),
-                       value: configuration.isPressed)
+            .contentShape(Capsule()).focusEffectDisabled()
+            .animation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion), value: configuration.isPressed)
             .pointingHandCursor()
     }
 }
 
-// MARK: - Widget
+private extension View {
+    func metricTileFrame(customizationActive: Bool) -> some View {
+        let shape = continuousRect(Theme.Radius.control)
+        return frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(10)
+            .background(.quaternary.opacity(0.4), in: shape)
+            .overlay(shape.strokeBorder(customizationActive ? Theme.accent.opacity(0.24) : .clear, lineWidth: 1))
+    }
+}
+
+@ViewBuilder
+private func metricCaption<Tint: ShapeStyle>(_ text: String, animationValue: Double? = nil,
+                                             tint: Tint = .secondary) -> some View {
+    Group {
+        if let animationValue { AnimatedNumberText(text, value: animationValue) }
+        else { Text(text) }
+    }
+    .font(.caption2).foregroundStyle(tint).lineLimit(1)
+}
+
+private func metricActionButton(_ title: String, busy: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        HStack(spacing: 3) {
+            if busy { ProgressView().controlSize(.mini) }
+            Text(busy ? "Working…" : title).font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(Theme.accent)
+    }
+    .buttonStyle(.quiet(Theme.accent, compact: true)).disabled(busy)
+}
+
+private func metricFooterRow<Tint: ShapeStyle>(_ label: String, animationValue: Double? = nil,
+                                               tint: Tint = .secondary, minSpacing: CGFloat? = nil,
+                                               actionTitle: String, busy: Bool = false,
+                                               action: @escaping () -> Void) -> some View {
+    HStack {
+        metricCaption(label, animationValue: animationValue, tint: tint)
+        Spacer(minLength: minSpacing)
+        metricActionButton(actionTitle, busy: busy, action: action)
+    }
+}
+
+// MARK: - Widget entry point
 
 /// One resizable, draggable metric tile. Small = compact readout; medium = adds a chart
 /// or summary at the shared unit height; large = full-width with a taller chart.
+/// Splits network and standard metrics so standard tiles never subscribe to `NetworkMonitor`.
 struct MetricWidget: View {
     let kind: MetricKind
     let size: WidgetSize
-    @EnvironmentObject var state: AppState
-    @EnvironmentObject var monitor: SystemMonitor
-    @EnvironmentObject var network: NetworkMonitor
-    @Environment(\.widgetCustomizationActive) private var customizationActive
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("networkRateUnit") private var networkRateUnitRawValue = NetworkRateUnit.bytesPerSecond.rawValue
-    @State private var freeing = false
-
-    private var isSmall: Bool { size == .small }
-
-    /// One compact rate style for the small and medium tiles (large renders the
-    /// Now/Avg/Peak table instead), so the pair always fits beside the speed control.
-    private enum NetworkRateStyle {
-        static let fontSize: CGFloat = 11
-        static let iconWidth: CGFloat = 8
-        static let spacing: CGFloat = 2
-        static let textWidth: CGFloat = 48
-    }
 
     var body: some View {
-        Group {
-            if kind == .network { networkBody } else { standardBody }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(10)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-            .strokeBorder(customizationActive ? Theme.accent.opacity(0.24) : .clear, lineWidth: 1))
+        if kind == .network { NetworkMetricObserver(size: size) }
+        else { StandardMetricObserver(kind: kind, size: size) }
+    }
+}
+
+// MARK: - Standard metrics
+
+private struct GPUDeviceSnapshot: Identifiable, Equatable {
+    let id: UInt64
+    let displayName: String
+    let state: GPUDeviceHistory.State
+    let activity: Double?
+    let samples: SampleSeries<MetricSample>
+
+    init(_ device: GPUDeviceHistory) {
+        id = device.id
+        displayName = device.displayName
+        state = device.state
+        activity = device.activity
+        samples = SampleSeries(device.samples)
+    }
+}
+
+private struct StandardMetricSnapshot: Equatable {
+    enum Payload: Equatable {
+        case temperature(available: Bool, cpu: Double, history: SampleSeries<MetricSample>, end: TimeInterval)
+        case cpu(usage: Double, history: SampleSeries<MetricSample>, end: TimeInterval)
+        case memory(used: Double, total: Double, fraction: Double, freeing: Bool,
+                    history: SampleSeries<MetricSample>, end: TimeInterval)
+        case storage(used: Double, total: Double, fraction: Double)
+        case gpu(selectedID: UInt64?, devices: [GPUDeviceSnapshot], end: TimeInterval)
+        case battery(level: Double?, onAC: Bool, charging: Bool, full: Bool, draining: Bool,
+                     toEmpty: Int?, toFull: Int?, health: Double?,
+                     history: SampleSeries<MetricSample>, chartTime: TimeInterval)
     }
 
-    // MARK: GPU activity
+    let kind: MetricKind
+    let size: WidgetSize
+    let hasBattery: Bool
+    let customizationActive: Bool
+    let payload: Payload
 
-    private var gpuFooter: some View {
-        HStack {
-            if monitor.gpuHistory.devices.count > 1 || monitor.gpuHistory.selectedDevice == nil {
-                Menu {
-                    ForEach(monitor.gpuHistory.devices) { device in
-                        Button {
-                            monitor.selectGPUDevice(device.id)
-                        } label: {
-                            if monitor.gpuHistory.selectedDeviceID == device.id {
-                                Label(device.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(device.displayName)
-                            }
-                        }
-                    }
-                } label: {
-                    Text(monitor.gpuHistory.selectedDevice?.displayName ?? "Choose GPU")
-                        .font(.caption2).lineLimit(1)
-                }
-                .menuStyle(.borderlessButton)
-                .help("Select the GPU shown in compact widgets and the menu bar.")
-                .disabled(monitor.gpuHistory.devices.isEmpty)
-            } else {
-                caption(monitor.gpuHistory.selectedDevice?.displayName ?? "Unavailable")
-            }
-            Spacer(minLength: 4)
-            actionButton(isSmall ? "Details" : "Activity") { state.open(.activity) }
-        }
-    }
-
-    @ViewBuilder private func gpuGraph(_ device: GPUDeviceHistory) -> some View {
-        if device.samples.isEmpty && device.state != .available {
-            Text("No activity history").font(.caption2).foregroundStyle(.secondary)
-        } else {
-            TimelineSparkGraph(samples: device.samples,
-                               window: SystemMonitor.liveHistoryWindow,
-                               now: Date(),
-                               tint: device.activity.map(MetricPresentationPolicy.usageChartColor) ?? .secondary,
-                               gradient: MetricChartStyle.gradient(for: .gpu),
-                               domain: MetricChartStyle.normalizedDomain,
-                               sampleColor: MetricPresentationPolicy.usageChartColor,
-                               showsLatestEndpoint: device.state == .available,
-                               gapThreshold: SystemMonitor.chartSampleGapThreshold,
-                               maximumPointCount: 300,
-                               inspectionValueFormatter: { Fmt.percent($0) },
-                               inspectionAccessibilityLabel: "\(device.displayName) GPU activity history")
-                .id(device.id)
-        }
-    }
-
-    // MARK: Shared chrome
-
-    private func headerRow(@ViewBuilder trailing: () -> some View) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: kind.icon(hasBattery: monitor.hasBattery)).font(.caption).foregroundStyle(tint)
-            Text(kind.title(hasBattery: monitor.hasBattery)).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
-            Spacer(minLength: 4)
-            trailing()
-        }
-    }
-
-    private func actionButton(_ title: String, busy: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                if busy { ProgressView().controlSize(.mini) }
-                Text(busy ? "Working…" : title).font(.caption2.weight(.semibold))
-            }
-            .foregroundStyle(Theme.accent)
-        }
-        .buttonStyle(.quiet(Theme.accent, compact: true)).disabled(busy)
-    }
-
-    @ViewBuilder private func caption(_ text: String, animationValue: Double? = nil,
-                                      tint: Color = .secondary) -> some View {
-        if let animationValue {
-            AnimatedNumberText(text, value: animationValue)
-                .font(.caption2)
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        } else {
-            Text(text)
-                .font(.caption2)
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-    }
-
-    // MARK: Standard metrics (temperature / cpu / gpu / memory / storage / battery)
-
-    @ViewBuilder private var standardBody: some View {
-        VStack(alignment: .leading, spacing: isSmall ? 6 : 8) {
-            headerRow {
-                // Hidden while editing so the value never sits under the resize badge.
-                if !isSmall && !customizationActive && !(kind == .gpu && size == .large && monitor.gpuHistory.devices.count > 1) {
-                    animatedValueText(size: 15, weight: .semibold)
-                        .foregroundStyle(chartTint)
-                }
-            }
-            if isSmall { standardSmall } else { standardExpanded }
-        }
-    }
-
-    /// Small = the hero value plus a micro-trend: live metrics get a compact sparkline
-    /// (the same series their larger tiers chart), storage keeps its capacity bar —
-    /// its short-term history is a flat line, so the fraction is the story.
-    @ViewBuilder private var standardSmall: some View {
-        animatedValueText(size: 16, weight: .semibold)
-            .foregroundStyle(chartTint)
-        if kind == .battery {
-            normalizedHistoryChart(window: MetricChartStyle.smallWindow,
-                                   maximumPointCount: MetricChartStyle.smallMaxPoints)
-                .frame(height: 28)
-        } else if kind == .storage {
-            StatBar(fraction: fraction, tint: chartTint, height: 6)
-        } else {
-            chart.frame(height: 28)
-        }
-        Spacer(minLength: 0)
-        smallFooter
-            .frame(height: Theme.Layout.compactHitArea)
-    }
-
-    /// Every small tile shares one footer rhythm: a fixed-height strip with a caption on
-    /// the left and the quiet action trailing — so captions and actions line up tile to tile.
-    @ViewBuilder private var smallFooter: some View {
+    @MainActor
+    init(kind: MetricKind, size: WidgetSize, monitor: SystemMonitor,
+         customizationActive: Bool, freeing: Bool) {
+        self.kind = kind
+        self.size = size
+        hasBattery = monitor.hasBattery
+        self.customizationActive = customizationActive
+        let rawNow = (monitor.lastRefreshAt ?? Date()).timeIntervalSinceReferenceDate
         switch kind {
         case .temperature:
-            caption(monitor.thermal.available ? "CPU" : "Unavailable")
+            let history = monitor.thermalHistory
+            payload = .temperature(available: monitor.thermal.available, cpu: monitor.thermal.cpu,
+                                   history: SampleSeries(history),
+                                   end: history.isEmpty ? 0 : max(rawNow, history.last?.timestamp ?? 0))
         case .cpu:
-            HStack {
-                caption("In Use")
-                Spacer(minLength: 4)
-                actionButton("Details") { state.open(.activity) }
-            }
+            let history = monitor.cpuHistory
+            payload = .cpu(usage: monitor.cpuUsage, history: SampleSeries(history),
+                           end: history.isEmpty ? 0 : rawNow)
         case .memory:
-            HStack {
-                caption("In Use")
-                Spacer(minLength: 4)
-                actionButton("Free Up", busy: freeing) { freeMemory() }
-            }
-        case .storage:
-            HStack {
-                caption("\(Fmt.percent(monitor.diskFraction)) Used",
-                        animationValue: monitor.diskFraction * 100,
-                        tint: chartTint)
-                Spacer(minLength: 4)
-                actionButton("Review") { state.open(.storage) }
-            }
-        case .battery:     caption(batteryCaption, animationValue: batteryCaptionAnimationValue)
-        case .gpu: gpuFooter
-        case .network: EmptyView()
-        }
-    }
-
-    /// Medium fills the shared unit height with a flexible chart; large (full width) gets
-    /// a taller fixed chart and takes the height it needs. The footer is a fixed-height
-    /// strip so every tile's chart resolves to the same height side by side.
-    @ViewBuilder private var standardExpanded: some View {
-        if kind == .storage {
-            if size == .large {
-                storageCapacityDetail
-                    .frame(maxHeight: .infinity)
-            } else {
-                storageCapacitySummary
-                    .frame(maxHeight: .infinity)
-            }
-        } else if kind == .gpu && size == .large && monitor.gpuHistory.devices.count > 1 {
-            ForEach(monitor.gpuHistory.devices) { device in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        caption(device.displayName)
-                        Spacer()
-                        if let activity = device.activity {
-                            AnimatedNumberText(Fmt.percent(activity), value: activity * 100)
-                                .font(.rounded(15, .semibold)).monospacedDigit()
-                                .foregroundStyle(MetricPresentationPolicy.usageChartColor(activity))
-                        } else {
-                            caption(device.state.rawValue)
-                        }
-                    }
-                    gpuGraph(device).frame(height: 148)
-                }
-            }
-        } else if size == .large {
-            chart.frame(height: 148)
-        } else {
-            chart.frame(maxHeight: .infinity)
-        }
-        largeFooter
-            .frame(height: Theme.Layout.compactHitArea)
-    }
-
-    private var storageCapacitySummary: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            StatBar(fraction: monitor.diskFraction, tint: chartTint, height: 8)
-            HStack(spacing: 16) {
-                caption("\(Fmt.size(monitor.diskUsed)) Used", animationValue: monitor.diskUsed,
-                        tint: chartTint)
-                Spacer(minLength: 4)
-                caption("\(Fmt.percent(monitor.diskFraction)) Full",
-                        animationValue: monitor.diskFraction * 100,
-                        tint: chartTint)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// The full-width tier earns more than a stretched bar: the same hero fraction,
-    /// then a labeled Used / Free / Capacity readout row.
-    private var storageCapacityDetail: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            StatBar(fraction: monitor.diskFraction, tint: chartTint, height: 10)
-            HStack(alignment: .top, spacing: 24) {
-                storageStat("Used", value: monitor.diskUsed, tint: chartTint)
-                storageStat("Free", value: max(0, monitor.diskTotal - monitor.diskUsed),
-                            tint: .primary)
-                storageStat("Capacity", value: monitor.diskTotal, tint: .secondary)
-                Spacer(minLength: 0)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func storageStat(_ label: String, value: Double, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            AnimatedNumberText(Fmt.size(value), value: value)
-                .font(.rounded(15, .semibold))
-                .monospacedDigit()
-                .foregroundStyle(tint)
-        }
-    }
-
-    @ViewBuilder private var chart: some View {
-        switch kind {
-        case .temperature:
-            liveHistoryChart(samples: monitor.thermalHistory,
-                             tint: monitor.thermal.available
-                                ? MetricChartStyle.chartColor(for: .temperature)
-                                : .secondary,
-                             gradient: Thermal.gradient,
-                             domain: Thermal.chartDomain,
-                             sampleColor: monitor.thermal.available ? Thermal.chartColor : nil,
-                             showsLatestEndpoint: monitor.thermal.available)
-        case .cpu:
-            liveHistoryChart(samples: monitor.cpuHistory,
-                             tint: MetricChartStyle.chartColor(for: .cpu),
-                             gradient: MetricChartStyle.gradient(for: .cpu),
-                             domain: MetricChartStyle.normalizedDomain,
-                             sampleColor: MetricPresentationPolicy.usageChartColor)
-        case .memory:
-            liveHistoryChart(samples: monitor.memHistory,
-                             tint: MetricChartStyle.chartColor(for: .memory),
-                             gradient: MetricChartStyle.gradient(for: .memory),
-                             domain: MetricChartStyle.normalizedDomain,
-                             sampleColor: MetricPresentationPolicy.usageChartColor)
-        case .battery:
-            normalizedHistoryChart(window: MetricChartStyle.expandedWindow,
-                                   maximumPointCount: MetricChartStyle.expandedMaxPoints)
-        case .storage:
-            EmptyView()
+            let history = monitor.memHistory
+            payload = .memory(used: monitor.memoryUsed, total: monitor.memoryTotal,
+                              fraction: monitor.memoryFraction, freeing: freeing,
+                              history: SampleSeries(history), end: history.isEmpty ? 0 : rawNow)
+        case .storage, .network:
+            payload = .storage(used: monitor.diskUsed, total: monitor.diskTotal, fraction: monitor.diskFraction)
         case .gpu:
-            if let device = monitor.gpuHistory.selectedDevice {
-                gpuGraph(device)
-            } else {
-                Text("Unavailable").font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        case .network:
-            EmptyView()
-        }
-    }
-
-    private func liveHistoryChart(samples: [MetricSample], tint: Color,
-                                  gradient: MetricGradientSpec?, domain: ClosedRange<Double>,
-                                  sampleColor: ((Double) -> Color)? = nil,
-                                  showsLatestEndpoint: Bool = true) -> some View {
-        TimelineSparkGraph(samples: samples,
-                           window: SystemMonitor.liveHistoryWindow,
-                           now: Date(),
-                           tint: tint,
-                           gradient: gradient,
-                           domain: domain,
-                           sampleColor: sampleColor,
-                           showsLatestEndpoint: showsLatestEndpoint,
-                           gapThreshold: SystemMonitor.chartSampleGapThreshold,
-                           maximumPointCount: 300)
-    }
-
-    private func normalizedHistoryChart(window: TimeInterval, maximumPointCount: Int) -> some View {
-        let now = Date()
-        let samples = kind == .battery
-            ? monitor.batteryHistoryIncludingCurrent(at: now)
-            : []
-        return TimelineSparkGraph(samples: samples,
-                           window: window,
-                           now: now,
-                           tint: MetricChartStyle.chartColor(for: kind),
-                           gradient: MetricChartStyle.gradient(for: kind),
-                           domain: MetricChartStyle.normalizedDomain,
-                           sampleColor: kind == .battery
-                               ? { MetricPresentationPolicy.batteryChartColor(level: $0) }
-                               : nil,
-                           showsLatestEndpoint: kind != .battery || monitor.batteryLevel != nil,
-                           gapThreshold: MetricChartStyle.gapThreshold(window: window,
-                                                                       maximumPointCount: maximumPointCount),
-                           maximumPointCount: maximumPointCount)
-    }
-
-    @ViewBuilder private var largeFooter: some View {
-        switch kind {
-        case .gpu:
-            gpuFooter
-        case .temperature:
-            let values = monitor.thermalHistory.map(\.value)
-            let low = values.min()
-            let high = values.max()
-            let average = values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
-            HStack {
-                caption("Low \(tempString(low))", animationValue: low,
-                        tint: low.map(Thermal.chartColor) ?? .secondary)
-                if size == .large, let average {
-                    Spacer()
-                    caption("Avg \(tempString(average))", animationValue: average,
-                            tint: Thermal.chartColor(average))
-                }
-                Spacer()
-                caption("High \(tempString(high))", animationValue: high,
-                        tint: high.map(Thermal.chartColor) ?? .secondary)
-            }
-        case .cpu:
-            HStack { caption("Live Usage"); Spacer(); actionButton("Activity") { state.open(.activity) } }
-        case .memory:
-            HStack {
-                caption("\(Fmt.size(monitor.memoryUsed)) of \(Fmt.size(monitor.memoryTotal))",
-                        animationValue: monitor.memoryUsed,
-                        tint: chartTint)
-                Spacer()
-                actionButton("Free Up", busy: freeing) { freeMemory() }
-            }
-        case .storage:
-            HStack {
-                if size == .large {
-                    caption("\(Fmt.percent(monitor.diskFraction)) Full",
-                            animationValue: monitor.diskFraction * 100,
-                            tint: chartTint)
-                } else {
-                    caption("\(Fmt.size(monitor.diskTotal)) Total",
-                            animationValue: monitor.diskTotal)
-                }
-                Spacer()
-                actionButton("Open Storage") { state.open(.storage) }
-            }
+            let devices = monitor.gpuHistory.devices.map(GPUDeviceSnapshot.init)
+            let last = devices.reduce(0.0) { max($0, $1.samples.elements.last?.timestamp ?? 0) }
+            payload = .gpu(selectedID: monitor.gpuHistory.selectedDeviceID, devices: devices,
+                           end: last > 0 ? max(rawNow, last) : 0)
         case .battery:
-            HStack {
-                caption(batteryCaption, animationValue: batteryCaptionAnimationValue)
-                Spacer()
-                if let health = monitor.batteryHealth {
-                    caption("Health \(Fmt.percent(health))", animationValue: health * 100,
-                            tint: Theme.Chart.batteryHealth(health))
-                }
-            }
-        case .network:
-            EmptyView()
+            let history = monitor.batteryHistory
+            // Bucket chart time to whole minutes so unchanged 1 Hz ticks never copy
+            // the 720-sample battery history inside `batteryHistoryIncludingCurrent`.
+            let bucket = max(floor(rawNow / 60) * 60, history.last?.timestamp ?? 0)
+            payload = .battery(level: monitor.batteryLevel, onAC: monitor.batteryOnAC,
+                               charging: monitor.batteryCharging, full: monitor.batteryFull,
+                               draining: monitor.batteryDraining, toEmpty: monitor.batteryMinutesToEmpty,
+                               toFull: monitor.batteryMinutesToFull, health: monitor.batteryHealth,
+                               history: SampleSeries(history), chartTime: bucket)
         }
     }
+}
 
-    // MARK: Network widget
+private struct StandardMetricObserver: View {
+    let kind: MetricKind
+    let size: WidgetSize
+    @EnvironmentObject private var state: AppState
+    @EnvironmentObject private var monitor: SystemMonitor
+    @Environment(\.widgetCustomizationActive) private var customizationActive
+    @State private var freeing = false
 
-    @ViewBuilder private var networkBody: some View {
-        switch size {
-        case .small:
-            // Small = the network's name and the live rates, stacked so long SSIDs and
-            // wide values never fight for one row. The unit toggle lives in medium+.
-            VStack(alignment: .leading, spacing: 6) {
-                networkHeader
-                networkName(size: 15)
-                Spacer(minLength: 0)
-                if network.online {
-                    VStack(alignment: .leading, spacing: 3) {
-                        rate("arrow.down", monitor.netDown, Theme.Chart.blue)
-                        rate("arrow.up", monitor.netUp, Theme.Chart.mint)
-                    }
-                } else {
-                    networkOfflineState
-                }
-            }
-        case .medium:
-            // Medium = small plus the trend: the same dual-series traffic chart the
-            // large tile draws, compressed to the unit height, with rates and the
-            // speed test on one fixed footer line.
-            VStack(alignment: .leading, spacing: 6) {
-                networkTitleRows
-                if network.online {
-                    NetworkTimelineGraph(samples: monitor.networkHistory,
-                                         window: SystemMonitor.liveHistoryWindow,
-                                         now: Date(),
-                                         downTint: Theme.Chart.blue,
-                                         upTint: Theme.Chart.mint,
-                                         rateUnit: networkRateUnit)
-                        .frame(maxHeight: .infinity)
-                    HStack(spacing: 8) {
-                        rate("arrow.down", monitor.netDown, Theme.Chart.blue)
-                        rate("arrow.up", monitor.netUp, Theme.Chart.mint)
-                        Spacer(minLength: 6)
-                        speedControl
-                    }
-                    .frame(height: Theme.Layout.compactHitArea)
-                } else {
-                    networkOfflineState
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        case .large:
-            VStack(alignment: .leading, spacing: 8) {
-                networkTitleRows
-                if network.online {
-                    NetworkTrafficChart(samples: monitor.networkHistory,
-                                        stats: networkStats,
-                                        chartHeight: 104,
-                                        rateUnit: networkRateUnit) {
-                        VStack(alignment: .trailing, spacing: 4) {
-                            if let link = network.linkRateMbps {
-                                caption("\(Int(link.rounded())) Mbps Link", animationValue: link)
-                            }
-                            speedControl
-                        }
-                        .frame(width: 132, alignment: .trailing)
-                    }
-                } else {
-                    networkOfflineState
-                        .frame(maxWidth: .infinity, minHeight: 104)
-                }
-            }
-        }
-    }
-
-    private var networkOfflineState: some View {
-        Label("Offline", systemImage: "wifi.slash")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-    }
-
-    /// Header + name/toggle/security rows shared by the medium and large layouts, so the
-    /// widget doesn't jump as it cycles between them.
-    @ViewBuilder private var networkTitleRows: some View {
-        networkHeader
-        HStack(alignment: .firstTextBaseline) {
-            networkName(size: 16)
-            Spacer()
-            networkRateUnitToggle
-            securityPill
-        }
-    }
-
-    private var networkStats: NetworkThroughputStats {
-        NetworkThroughputStats(samples: monitor.networkHistory,
-                               currentDown: monitor.netDown, currentUp: monitor.netUp)
-    }
-
-    private var networkRateUnit: NetworkRateUnit {
-        NetworkRateUnit(rawValue: networkRateUnitRawValue) ?? .bytesPerSecond
-    }
-
-    private var networkRateUnitIsBits: Binding<Bool> {
-        Binding {
-            networkRateUnit == .bitsPerSecond
-        } set: { isBitsPerSecond in
-            withAnimation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion)) {
-                networkRateUnitRawValue = isBitsPerSecond
-                    ? NetworkRateUnit.bitsPerSecond.rawValue
-                    : NetworkRateUnit.bytesPerSecond.rawValue
-            }
-        }
-    }
-
-    private var networkRateUnitToggle: some View {
-        Button {
-            networkRateUnitIsBits.wrappedValue.toggle()
-        } label: {
-            NetworkRateUnitSlider(unit: networkRateUnit, isCompact: isSmall)
-        }
-        .buttonStyle(NetworkRateUnitSliderButtonStyle())
-        .help("Show network rates in \(networkRateUnit.toggled.accessibilityLabel)")
-        .accessibilityRepresentation {
-            Toggle("Network rate unit", isOn: networkRateUnitIsBits)
-                .accessibilityValue(networkRateUnit.accessibilityLabel)
-                .accessibilityHint("Switch between bytes and bits per second")
-        }
-    }
-
-    private var networkHeader: some View {
-        HStack(spacing: 5) {
-            Image(systemName: network.connection.icon).font(.caption)
-                .foregroundStyle(network.online ? Theme.accent2 : Theme.warn)
-            Text(network.connection.label).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
-            Spacer(minLength: 4)
-            // Hidden while editing so the glyph never sits under the resize badge.
-            if !customizationActive { signalGlyph }
-        }
-    }
-
-    /// The headline name: the Wi-Fi SSID when macOS will give it to us, otherwise a
-    /// state that isn't a redundant "Wi-Fi" — including a tap to reveal a hidden name.
-    @ViewBuilder private func networkName(size: CGFloat) -> some View {
-        if let ssid = network.ssid, !ssid.isEmpty {
-            Text(ssid)
-                .font(.rounded(size, .semibold))
-                .lineLimit(1).truncationMode(.middle)
-        } else if network.connection == .wifi, !network.canShowName {
-            Button { network.requestNameAccessAndOpenSettings() } label: {
-                Text(network.nameAccess == .denied ? "Open Location" : "Allow Location")
-                    .font(.rounded(size, .semibold))
-                    .foregroundStyle(Theme.accent2)
-            }
-            .buttonStyle(.quiet(Theme.accent2, compact: true))
-            .help(network.nameAccess == .denied
-                  ? "Open Location Services to show the Wi-Fi network name"
-                  : "Allow Location so macOS reveals the Wi-Fi network name")
-        } else if !network.online {
-            Text("Not Connected")
-                .font(.rounded(size, .semibold))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        } else {
-            Text(network.connection.label)
-                .font(.rounded(size, .semibold))
-                .lineLimit(1)
-        }
-    }
-
-    @ViewBuilder private var signalGlyph: some View {
-        if network.connection == .wifi, let f = network.signalFraction {
-            Image(systemName: "wifi", variableValue: f)
-                .font(.caption).foregroundStyle(Theme.status(for: 1 - f))
-                .help("Signal \(Int((f * 100).rounded()))%")
-        } else if network.connection == .offline {
-            Image(systemName: "wifi.slash").font(.caption).foregroundStyle(Theme.warn)
-        }
-    }
-
-    @ViewBuilder private var securityPill: some View {
-        if network.connection == .wifi {
-            let strong = network.security.strong
-            HStack(spacing: 3) {
-                Image(systemName: strong ? "lock.fill" : "lock.open.fill")
-                Text(network.security.label)
-            }
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(strong ? Theme.good : Theme.warn)
-        }
-    }
-
-    private func rate(_ icon: String, _ value: Double, _ tint: Color) -> some View {
-        let animationValue = value.isFinite ? max(0, value) : 0
-
-        return HStack(spacing: NetworkRateStyle.spacing) {
-            Image(systemName: icon)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(tint)
-                .frame(width: NetworkRateStyle.iconWidth)
-            AnimatedNumberText(Fmt.compactRate(value, unit: networkRateUnit),
-                               value: networkRateUnit.displayValue(for: animationValue))
-                .font(.system(size: NetworkRateStyle.fontSize, weight: .semibold).monospacedDigit())
-                .foregroundStyle(tint)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .frame(width: NetworkRateStyle.textWidth, alignment: .leading)
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .layoutPriority(2)
-        .help(Fmt.rate(value, unit: networkRateUnit))
-    }
-
-    private var speedTestDisclosureText: String {
-        NetworkSpeedTestDisclosure.current.text
-    }
-
-    @ViewBuilder private var speedControl: some View {
-        WorkflowPhaseHost(phase: speedPhaseKey) {
-            Group {
-                if !network.online {
-                    Label("Offline", systemImage: "wifi.slash")
-                        .foregroundStyle(Theme.warn)
-                } else {
-                    switch network.speedTest {
-                    case .idle:
-                        Button { network.runSpeedTest() } label: {
-                            Label("Test Speed", systemImage: "gauge.with.dots.needle.67percent")
-                        }
-                        .buttonStyle(.quiet(Theme.accent, compact: true))
-                        .help(speedTestDisclosureText)
-                        .accessibilityHint(speedTestDisclosureText)
-                    case .running(let phase):
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            ContextualSymbol(
-                                inactive: "arrow.down",
-                                active: "arrow.up",
-                                isActive: phase == .upload,
-                                tint: phase == .upload ? Theme.accent : Theme.accent2,
-                                size: 10
-                            )
-                            Text(phase == .download ? "Downloading" : "Uploading")
-                                .foregroundStyle(.secondary)
-                        }
-                    case .done(let down, let up):
-                        Button { network.runSpeedTest() } label: {
-                            HStack(spacing: 5) {
-                                AnimatedNumberText("↓\(speedString(down))", value: down)
-                                    .foregroundStyle(Theme.Chart.blue)
-                                AnimatedNumberText("↑\(speedString(up))", value: up)
-                                    .foregroundStyle(Theme.Chart.mint)
-                                Text("Mbps").foregroundStyle(.secondary)
-                            }
-                        }
-                        .buttonStyle(.quiet(Theme.accent, compact: true))
-                        .help(speedTestDisclosureText)
-                        .accessibilityHint(speedTestDisclosureText)
-                    case .failed:
-                        Button { network.runSpeedTest() } label: {
-                            Label("Retry Test", systemImage: "exclamationmark.arrow.circlepath")
-                        }
-                        .buttonStyle(.quiet(Theme.accent, compact: true))
-                        .help(speedTestDisclosureText)
-                        .accessibilityHint(speedTestDisclosureText)
-                    }
-                }
-            }
-            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-            .lineLimit(1)
-            .frame(width: 132, height: Theme.Layout.compactHitArea, alignment: .trailing)
-        }
-        .animation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion), value: speedPhaseKey)
-    }
-
-    private var speedPhaseKey: String {
-        guard network.online else { return "offline" }
-        switch network.speedTest {
-        case .idle: return "idle"
-        case .running(.download): return "download"
-        case .running(.upload): return "upload"
-        case .done: return "done"
-        case .failed: return "failed"
-        }
-    }
-
-    // MARK: Per-metric data
-
-    private var tint: Color {
-        switch kind {
-        case .temperature:
-            return monitor.thermal.available ? Thermal.readoutColor(monitor.thermal.cpu) : .secondary
-        case .gpu:         return monitor.gpuHistory.selectedDevice?.activity.map(MetricPresentationPolicy.usageReadoutColor) ?? .secondary
-        case .cpu:         return MetricPresentationPolicy.usageReadoutColor(monitor.cpuUsage)
-        case .memory:      return MetricPresentationPolicy.usageReadoutColor(monitor.memoryFraction)
-        case .storage:     return MetricPresentationPolicy.usageReadoutColor(monitor.diskFraction)
-        case .battery:
-            return MetricPresentationPolicy.batteryReadoutColor(level: monitor.batteryLevel)
-        case .network:     return network.online ? Theme.accent2 : Theme.warn
-        }
-    }
-
-    private var chartTint: Color {
-        switch kind {
-        case .temperature:
-            return monitor.thermal.available ? Thermal.chartColor(monitor.thermal.cpu) : .secondary
-        case .gpu:
-            return monitor.gpuHistory.selectedDevice?.activity.map(MetricPresentationPolicy.usageChartColor) ?? .secondary
-        case .cpu:
-            return Theme.Chart.status(for: monitor.cpuUsage)
-        case .memory:
-            return Theme.Chart.status(for: monitor.memoryFraction)
-        case .storage:
-            return Theme.Chart.status(for: monitor.diskFraction)
-        case .battery:
-            return Theme.Chart.batteryLevel(monitor.batteryLevel)
-        case .network:
-            return network.online ? Theme.Chart.blue : Theme.Chart.amber
-        }
-    }
-
-    private var fraction: Double {
-        switch kind {
-        case .cpu:     return monitor.cpuUsage
-        case .memory:  return monitor.memoryFraction
-        case .storage: return monitor.diskFraction
-        case .battery: return monitor.batteryLevel ?? 1
-        default:       return 0
-        }
-    }
-
-    private var valueText: String {
-        switch kind {
-        case .temperature: return monitor.thermal.available ? "\(Int(monitor.thermal.cpu.rounded()))°C" : "—"
-        case .gpu:         return monitor.gpuHistory.selectedDevice?.activity.map(Fmt.percent)
-                ?? monitor.gpuHistory.selectedDevice?.state.rawValue ?? "Unavailable"
-        case .cpu:         return Fmt.percent(monitor.cpuUsage)
-        case .memory:      return Fmt.percent(monitor.memoryFraction)
-        case .storage:     return "\(Fmt.size(max(0, monitor.diskTotal - monitor.diskUsed))) Free"
-        case .battery:
-            if let level = monitor.batteryLevel { return Fmt.percent(level) }
-            return monitor.hasBattery ? "—" : "AC"
-        case .network:     return network.displayName
-        }
-    }
-
-    @ViewBuilder private func animatedValueText(size: CGFloat, weight: Font.Weight) -> some View {
-        if let animationValue = valueAnimationValue {
-            AnimatedNumberText(valueText, value: animationValue)
-                .font(.rounded(size, weight))
-                .monospacedDigit()
-        } else {
-            Text(valueText)
-                .font(.rounded(size, weight))
-                .monospacedDigit()
-        }
-    }
-
-    private var valueAnimationValue: Double? {
-        switch kind {
-        case .temperature:
-            return monitor.thermal.available ? monitor.thermal.cpu : nil
-        case .gpu:
-            return monitor.gpuHistory.selectedDevice?.activity.map { $0 * 100 }
-        case .cpu:
-            return monitor.cpuUsage * 100
-        case .memory:
-            return monitor.memoryFraction * 100
-        case .storage:
-            return max(0, monitor.diskTotal - monitor.diskUsed)
-        case .battery:
-            return monitor.batteryLevel.map { $0 * 100 }
-        case .network:
-            return nil
-        }
-    }
-
-    private var batteryCaption: String {
-        // Desktop / no battery.
-        guard monitor.batteryLevel != nil else {
-            return monitor.hasBattery ? "Level Unavailable" : "Plugged In"
-        }
-        // Unplugged — running on the battery.
-        guard monitor.batteryOnAC else {
-            if let m = monitor.batteryMinutesToEmpty { return "On Battery · \(BatteryInfo.durationString(m)) Left" }
-            return "On Battery"
-        }
-        // Plugged in, but the adapter can't keep up so the battery is still draining.
-        if monitor.batteryDraining { return "On Battery · Adapter Can't Keep Up" }
-        // Plugged in, on wall power.
-        if monitor.batteryFull { return "Plugged In · Fully Charged" }
-        if monitor.batteryCharging {
-            if let m = monitor.batteryMinutesToFull { return "Plugged In · \(BatteryInfo.durationString(m)) To Full" }
-            return "Plugged In · Charging"
-        }
-        // On wall power, deliberately holding the charge to protect the battery.
-        return "Plugged In · Optimized Charging"
-    }
-
-    private var batteryCaptionAnimationValue: Double? {
-        guard monitor.batteryLevel != nil else { return nil }
-        if !monitor.batteryOnAC { return monitor.batteryMinutesToEmpty.map(Double.init) }
-        if monitor.batteryCharging, !monitor.batteryFull, !monitor.batteryDraining {
-            return monitor.batteryMinutesToFull.map(Double.init)
-        }
-        return nil
-    }
-
-    private func tempString(_ value: Double?) -> String {
-        guard let value, monitor.thermal.available else { return "—" }
-        return "\(Int(value.rounded()))°"
-    }
-
-    private func speedString(_ mbps: Double) -> String {
-        mbps >= 100 ? "\(Int(mbps.rounded()))" : String(format: "%.1f", mbps)
+    var body: some View {
+        StandardMetricContent(
+            snapshot: StandardMetricSnapshot(kind: kind, size: size, monitor: monitor,
+                                             customizationActive: customizationActive, freeing: freeing),
+            monitor: monitor,
+            open: { state.open($0) },
+            freeMemory: freeMemory
+        )
+        .equatable()
     }
 
     private func freeMemory() {
@@ -1500,5 +730,617 @@ struct MetricWidget: View {
             monitor.refresh()
             freeing = false
         }
+    }
+}
+
+private struct StandardMetricContent: View, Equatable {
+    let snapshot: StandardMetricSnapshot
+    /// Un-observed reference for action callbacks and on-demand battery endpoint assembly.
+    let monitor: SystemMonitor
+    let open: (Module) -> Void
+    let freeMemory: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+
+    private var size: WidgetSize { snapshot.size }
+    private var isSmall: Bool { size == .small }
+
+    private var selectedGPU: GPUDeviceSnapshot? {
+        guard case let .gpu(selectedID, devices, _) = snapshot.payload else { return nil }
+        return devices.first { $0.id == selectedID }
+    }
+
+    private var isMultiGPULarge: Bool {
+        guard size == .large, case let .gpu(_, devices, _) = snapshot.payload else { return false }
+        return devices.count > 1
+    }
+
+    var body: some View {
+        let colors = displayColors
+        VStack(alignment: .leading, spacing: isSmall ? 6 : 8) {
+            HStack(spacing: 5) {
+                Image(systemName: snapshot.kind.icon(hasBattery: snapshot.hasBattery))
+                    .font(.caption).foregroundStyle(colors.tint)
+                Text(snapshot.kind.title(hasBattery: snapshot.hasBattery))
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 4)
+                // Hidden while editing so the value never sits under the resize badge.
+                if !isSmall && !snapshot.customizationActive && !isMultiGPULarge {
+                    animatedValueText(size: 15, weight: .semibold).foregroundStyle(colors.chart)
+                }
+            }
+            if isSmall { smallBody(chartTint: colors.chart) } else { expandedBody(chartTint: colors.chart) }
+        }
+        .metricTileFrame(customizationActive: snapshot.customizationActive)
+    }
+
+    /// Small = the hero value plus a micro-trend: live metrics get a compact sparkline,
+    /// while storage keeps its capacity bar because its short-term history is flat.
+    @ViewBuilder private func smallBody(chartTint: Color) -> some View {
+        animatedValueText(size: 16, weight: .semibold).foregroundStyle(chartTint)
+        switch snapshot.payload {
+        case .battery:
+            batteryChart(window: MetricChartStyle.smallWindow, maxPoints: MetricChartStyle.smallMaxPoints)
+                .frame(height: 28)
+        case .storage(_, _, let fraction):
+            StatBar(fraction: fraction, tint: chartTint, height: 6)
+        default:
+            chart.frame(height: 28)
+        }
+        Spacer(minLength: 0)
+        smallFooter(chartTint: chartTint).frame(height: Theme.Layout.compactHitArea)
+    }
+
+    /// Medium fills the shared unit height with a flexible chart; large (full width) gets
+    /// a taller fixed chart and takes the height it needs. Fixed-height footers keep charts aligned.
+    @ViewBuilder private func expandedBody(chartTint: Color) -> some View {
+        switch snapshot.payload {
+        case let .storage(used, total, fraction):
+            VStack(alignment: .leading, spacing: size == .large ? 12 : 8) {
+                StatBar(fraction: fraction, tint: chartTint, height: size == .large ? 10 : 8)
+                if size == .large {
+                    HStack(alignment: .top, spacing: 24) {
+                        storageStat("Used", value: used, tint: chartTint)
+                        storageStat("Free", value: max(0, total - used), tint: .primary)
+                        storageStat("Capacity", value: total, tint: .secondary)
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    HStack(spacing: 16) {
+                        metricCaption("\(Fmt.size(used)) Used", animationValue: used, tint: chartTint)
+                        Spacer(minLength: 4)
+                        metricCaption("\(Fmt.percent(fraction)) Full", animationValue: fraction * 100, tint: chartTint)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        case let .gpu(_, devices, end) where size == .large && devices.count > 1:
+            ForEach(devices) { device in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        metricCaption(device.displayName)
+                        Spacer()
+                        if let activity = device.activity {
+                            AnimatedNumberText(Fmt.percent(activity), value: activity * 100)
+                                .font(.rounded(15, .semibold)).monospacedDigit()
+                                .foregroundStyle(MetricPresentationPolicy.usageChartColor(activity))
+                        } else {
+                            metricCaption(device.state.rawValue)
+                        }
+                    }
+                    gpuGraph(device, end: end).frame(height: 148)
+                }
+            }
+        default:
+            if size == .large { chart.frame(height: 148) } else { chart.frame(maxHeight: .infinity) }
+        }
+        largeFooter(chartTint: chartTint).frame(height: Theme.Layout.compactHitArea)
+    }
+
+    private func storageStat<Tint: ShapeStyle>(_ label: String, value: Double, tint: Tint) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+            AnimatedNumberText(Fmt.size(value), value: value)
+                .font(.rounded(15, .semibold)).monospacedDigit().foregroundStyle(tint)
+        }
+    }
+
+    @ViewBuilder private var chart: some View {
+        switch snapshot.payload {
+        case let .temperature(available, _, history, end):
+            sparkGraph(history.elements, end: end,
+                       tint: available ? MetricChartStyle.chartColor(for: .temperature) : .secondary,
+                       gradient: Thermal.gradient, domain: Thermal.chartDomain,
+                       sampleColor: available ? Thermal.chartColor : nil, showsLatestEndpoint: available)
+        case let .cpu(_, history, end):
+            sparkGraph(history.elements, end: end, tint: MetricChartStyle.chartColor(for: .cpu),
+                       gradient: MetricChartStyle.gradient(for: .cpu),
+                       sampleColor: MetricPresentationPolicy.usageChartColor)
+        case let .memory(_, _, _, _, history, end):
+            sparkGraph(history.elements, end: end, tint: MetricChartStyle.chartColor(for: .memory),
+                       gradient: MetricChartStyle.gradient(for: .memory),
+                       sampleColor: MetricPresentationPolicy.usageChartColor)
+        case .battery:
+            batteryChart(window: MetricChartStyle.expandedWindow, maxPoints: MetricChartStyle.expandedMaxPoints)
+        case let .gpu(_, _, end):
+            if let device = selectedGPU {
+                gpuGraph(device, end: end)
+            } else {
+                Text("Unavailable").font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .storage:
+            EmptyView()
+        }
+    }
+
+    private func sparkGraph(_ samples: [MetricSample], window: TimeInterval = SystemMonitor.liveHistoryWindow,
+                            end: TimeInterval, tint: Color, gradient: MetricGradientSpec?,
+                            domain: ClosedRange<Double> = MetricChartStyle.normalizedDomain,
+                            sampleColor: ((Double) -> Color)? = nil, showsLatestEndpoint: Bool = true,
+                            gapThreshold: TimeInterval = SystemMonitor.chartSampleGapThreshold,
+                            maxPoints: Int = 300, inspectionFormatter: ((Double) -> String)? = nil,
+                            inspectionLabel: String = "Metric history") -> some View {
+        TimelineSparkGraph(samples: samples, window: window, now: Date(timeIntervalSinceReferenceDate: end),
+                           tint: tint, gradient: gradient, domain: domain, sampleColor: sampleColor,
+                           showsLatestEndpoint: showsLatestEndpoint, gapThreshold: gapThreshold,
+                           maximumPointCount: maxPoints, inspectionValueFormatter: inspectionFormatter,
+                           inspectionAccessibilityLabel: inspectionLabel)
+    }
+
+    @ViewBuilder private func gpuGraph(_ device: GPUDeviceSnapshot, end: TimeInterval) -> some View {
+        if device.samples.elements.isEmpty && device.state != .available {
+            Text("No activity history").font(.caption2).foregroundStyle(.secondary)
+        } else {
+            sparkGraph(device.samples.elements, end: end,
+                       tint: device.activity.map(MetricPresentationPolicy.usageChartColor) ?? .secondary,
+                       gradient: MetricChartStyle.gradient(for: .gpu),
+                       sampleColor: MetricPresentationPolicy.usageChartColor,
+                       showsLatestEndpoint: device.state == .available,
+                       inspectionFormatter: { Fmt.percent($0) },
+                       inspectionLabel: "\(device.displayName) GPU activity history")
+                .id(device.id)
+        }
+    }
+
+    @ViewBuilder private func batteryChart(window: TimeInterval, maxPoints: Int) -> some View {
+        if case let .battery(level, _, _, _, _, _, _, _, _, chartTime) = snapshot.payload {
+            let samples = monitor.batteryHistoryIncludingCurrent(at: Date(timeIntervalSinceReferenceDate: chartTime))
+            sparkGraph(samples, window: window, end: chartTime,
+                       tint: MetricChartStyle.chartColor(for: .battery),
+                       gradient: MetricChartStyle.gradient(for: .battery),
+                       sampleColor: { MetricPresentationPolicy.batteryChartColor(level: $0) },
+                       showsLatestEndpoint: level != nil,
+                       gapThreshold: MetricChartStyle.gapThreshold(window: window, maximumPointCount: maxPoints),
+                       maxPoints: maxPoints)
+        }
+    }
+
+    @ViewBuilder private func smallFooter(chartTint: Color) -> some View {
+        switch snapshot.payload {
+        case let .temperature(available, _, _, _):
+            metricCaption(available ? "CPU" : "Unavailable")
+        case .cpu:
+            metricFooterRow("In Use", minSpacing: 4, actionTitle: "Details") { open(.activity) }
+        case let .memory(_, _, _, freeing, _, _):
+            metricFooterRow("In Use", minSpacing: 4, actionTitle: "Free Up", busy: freeing, action: freeMemory)
+        case let .storage(_, _, fraction):
+            metricFooterRow("\(Fmt.percent(fraction)) Used", animationValue: fraction * 100,
+                            tint: chartTint, minSpacing: 4, actionTitle: "Review") { open(.storage) }
+        case .battery:
+            metricCaption(batteryCaption.text, animationValue: batteryCaption.animation)
+        case let .gpu(selectedID, devices, _):
+            gpuFooter(selectedID: selectedID, devices: devices)
+        }
+    }
+
+    @ViewBuilder private func largeFooter(chartTint: Color) -> some View {
+        switch snapshot.payload {
+        case let .gpu(selectedID, devices, _):
+            gpuFooter(selectedID: selectedID, devices: devices)
+        case let .temperature(available, _, history, _):
+            let stats = Self.temperatureStats(history.elements)
+            HStack {
+                metricCaption("Low \(tempString(stats?.low, available: available))", animationValue: stats?.low,
+                              tint: stats.map { Thermal.chartColor($0.low) } ?? .secondary)
+                if size == .large, let avg = stats?.average {
+                    Spacer()
+                    metricCaption("Avg \(tempString(avg, available: available))", animationValue: avg,
+                                  tint: Thermal.chartColor(avg))
+                }
+                Spacer()
+                metricCaption("High \(tempString(stats?.high, available: available))", animationValue: stats?.high,
+                              tint: stats.map { Thermal.chartColor($0.high) } ?? .secondary)
+            }
+        case .cpu:
+            metricFooterRow("Live Usage", actionTitle: "Activity") { open(.activity) }
+        case let .memory(used, total, _, freeing, _, _):
+            metricFooterRow("\(Fmt.size(used)) of \(Fmt.size(total))", animationValue: used,
+                            tint: chartTint, actionTitle: "Free Up", busy: freeing, action: freeMemory)
+        case let .storage(_, total, fraction):
+            if size == .large {
+                metricFooterRow("\(Fmt.percent(fraction)) Full", animationValue: fraction * 100,
+                                tint: chartTint, actionTitle: "Open Storage") { open(.storage) }
+            } else {
+                metricFooterRow("\(Fmt.size(total)) Total", animationValue: total,
+                                actionTitle: "Open Storage") { open(.storage) }
+            }
+        case let .battery(_, _, _, _, _, _, _, health, _, _):
+            HStack {
+                metricCaption(batteryCaption.text, animationValue: batteryCaption.animation)
+                Spacer()
+                if let health {
+                    metricCaption("Health \(Fmt.percent(health))", animationValue: health * 100,
+                                  tint: Theme.Chart.batteryHealth(health))
+                }
+            }
+        }
+    }
+
+    private func gpuFooter(selectedID: UInt64?, devices: [GPUDeviceSnapshot]) -> some View {
+        let selected = devices.first { $0.id == selectedID }
+        return HStack {
+            if devices.count > 1 || selected == nil {
+                Menu {
+                    ForEach(devices) { device in
+                        Button { monitor.selectGPUDevice(device.id) } label: {
+                            if selectedID == device.id { Label(device.displayName, systemImage: "checkmark") }
+                            else { Text(device.displayName) }
+                        }
+                    }
+                } label: {
+                    Text(selected?.displayName ?? "Choose GPU").font(.caption2).lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
+                .help("Select the GPU shown in compact widgets and the menu bar.")
+                .disabled(devices.isEmpty)
+            } else {
+                metricCaption(selected?.displayName ?? "Unavailable")
+            }
+            Spacer(minLength: 4)
+            metricActionButton(isSmall ? "Details" : "Activity") { open(.activity) }
+        }
+    }
+
+    private static func temperatureStats(_ samples: [MetricSample]) -> (low: Double, high: Double, average: Double)? {
+        guard let first = samples.first else { return nil }
+        var low = first.value
+        var high = first.value
+        var sum = first.value
+        for sample in samples.dropFirst() {
+            if sample.value < low { low = sample.value }
+            if sample.value > high { high = sample.value }
+            sum += sample.value
+        }
+        return (low, high, sum / Double(samples.count))
+    }
+
+    private func tempString(_ value: Double?, available: Bool) -> String {
+        guard let value, available else { return "—" }
+        return "\(Int(value.rounded()))°"
+    }
+
+    private var displayColors: (tint: Color, chart: Color) {
+        switch snapshot.payload {
+        case let .temperature(available, cpu, _, _):
+            available ? (Thermal.readoutColor(cpu), Thermal.chartColor(cpu)) : (.secondary, .secondary)
+        case .gpu:
+            (selectedGPU?.activity.map(MetricPresentationPolicy.usageReadoutColor) ?? .secondary,
+             selectedGPU?.activity.map(MetricPresentationPolicy.usageChartColor) ?? .secondary)
+        case let .cpu(usage, _, _):
+            (MetricPresentationPolicy.usageReadoutColor(usage), Theme.Chart.status(for: usage))
+        case let .memory(_, _, fraction, _, _, _), let .storage(_, _, fraction):
+            (MetricPresentationPolicy.usageReadoutColor(fraction), Theme.Chart.status(for: fraction))
+        case let .battery(level, _, _, _, _, _, _, _, _, _):
+            (MetricPresentationPolicy.batteryReadoutColor(level: level), Theme.Chart.batteryLevel(level))
+        }
+    }
+
+    @ViewBuilder private func animatedValueText(size: CGFloat, weight: Font.Weight) -> some View {
+        let (text, anim): (String, Double?) = switch snapshot.payload {
+        case let .temperature(available, cpu, _, _):
+            (available ? "\(Int(cpu.rounded()))°C" : "—", available ? cpu : nil)
+        case .gpu:
+            (selectedGPU?.activity.map(Fmt.percent) ?? selectedGPU?.state.rawValue ?? "Unavailable",
+             selectedGPU?.activity.map { $0 * 100 })
+        case let .cpu(usage, _, _):               (Fmt.percent(usage), usage * 100)
+        case let .memory(_, _, fraction, _, _, _): (Fmt.percent(fraction), fraction * 100)
+        case let .storage(used, total, _):
+            ("\(Fmt.size(max(0, total - used))) Free", max(0, total - used))
+        case let .battery(level, _, _, _, _, _, _, _, _, _):
+            (level.map(Fmt.percent) ?? (snapshot.hasBattery ? "—" : "AC"), level.map { $0 * 100 })
+        }
+        Group {
+            if let anim { AnimatedNumberText(text, value: anim) } else { Text(text) }
+        }
+        .font(.rounded(size, weight)).monospacedDigit()
+    }
+
+    private var batteryCaption: (text: String, animation: Double?) {
+        guard case let .battery(level, onAC, charging, full, draining, toEmpty, toFull, _, _, _) = snapshot.payload else {
+            return ("", nil)
+        }
+        // Desktop / no battery.
+        guard level != nil else { return (snapshot.hasBattery ? "Level Unavailable" : "Plugged In", nil) }
+        // Unplugged — running on the battery.
+        guard onAC else {
+            return (toEmpty.map { "On Battery · \(BatteryInfo.durationString($0)) Left" } ?? "On Battery",
+                    toEmpty.map(Double.init))
+        }
+        // Plugged in, but the adapter can't keep up so the battery is still draining.
+        if draining { return ("On Battery · Adapter Can't Keep Up", nil) }
+        // Plugged in, on wall power.
+        if full { return ("Plugged In · Fully Charged", nil) }
+        if charging {
+            return (toFull.map { "Plugged In · \(BatteryInfo.durationString($0)) To Full" } ?? "Plugged In · Charging",
+                    toFull.map(Double.init))
+        }
+        // On wall power, deliberately holding the charge to protect the battery.
+        return ("Plugged In · Optimized Charging", nil)
+    }
+}
+
+// MARK: - Network metric
+
+private struct NetworkMetricSnapshot: Equatable {
+    let size: WidgetSize
+    let customizationActive: Bool
+    let rateUnit: NetworkRateUnit
+    let online: Bool
+    let connection: NetworkMonitor.Connection
+    let ssid: String?
+    let canShowName: Bool
+    let nameAccess: NetworkMonitor.NameAccess
+    let signalFraction: Double?
+    let security: NetworkMonitor.Security
+    let linkRateMbps: Double?
+    let speedTest: NetworkMonitor.SpeedTest
+    let netDown: Double
+    let netUp: Double
+    let history: SampleSeries<NetworkSample>
+    let timelineEnd: TimeInterval
+}
+
+private struct NetworkMetricObserver: View {
+    let size: WidgetSize
+    @EnvironmentObject private var monitor: SystemMonitor
+    @EnvironmentObject private var network: NetworkMonitor
+    @Environment(\.widgetCustomizationActive) private var customizationActive
+    @AppStorage("networkRateUnit") private var networkRateUnitRawValue = NetworkRateUnit.bytesPerSecond.rawValue
+
+    var body: some View {
+        let rateUnit = NetworkRateUnit(rawValue: networkRateUnitRawValue) ?? .bytesPerSecond
+        let history = size == .small ? [] : monitor.networkHistory
+        let rawNow = (monitor.lastRefreshAt ?? Date()).timeIntervalSinceReferenceDate
+        NetworkMetricContent(
+            snapshot: NetworkMetricSnapshot(
+                size: size, customizationActive: customizationActive, rateUnit: rateUnit,
+                online: network.online, connection: network.connection, ssid: network.ssid,
+                canShowName: network.canShowName, nameAccess: network.nameAccess,
+                signalFraction: network.signalFraction, security: network.security,
+                linkRateMbps: network.linkRateMbps, speedTest: network.speedTest,
+                netDown: monitor.netDown, netUp: monitor.netUp, history: SampleSeries(history),
+                timelineEnd: (size == .small || !network.online || history.isEmpty) ? 0 : rawNow
+            ),
+            network: network,
+            setRateUnit: { networkRateUnitRawValue = $0.rawValue }
+        )
+        .equatable()
+    }
+}
+
+private struct NetworkMetricContent: View, Equatable {
+    let snapshot: NetworkMetricSnapshot
+    /// Un-observed reference for action callbacks only.
+    let network: NetworkMonitor
+    let setRateUnit: (NetworkRateUnit) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.snapshot == rhs.snapshot }
+
+    private var chartNow: Date { Date(timeIntervalSinceReferenceDate: snapshot.timelineEnd) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: snapshot.size == .large ? 8 : 6) {
+            if snapshot.size == .small {
+                // Small = the network's name and the live rates, stacked so long SSIDs and
+                // wide values never fight for one row. The unit toggle lives in medium+.
+                header
+                networkName(size: 15)
+                Spacer(minLength: 0)
+                if snapshot.online {
+                    VStack(alignment: .leading, spacing: 3) {
+                        rate("arrow.down", snapshot.netDown, Theme.Chart.blue)
+                        rate("arrow.up", snapshot.netUp, Theme.Chart.mint)
+                    }
+                } else {
+                    offlineState
+                }
+            } else {
+                // Header + name/toggle/security rows shared by medium and large so cycling never jumps.
+                header
+                HStack(alignment: .firstTextBaseline) {
+                    networkName(size: 16)
+                    Spacer()
+                    rateUnitToggle
+                    if snapshot.connection == .wifi {
+                        let strong = snapshot.security.strong
+                        HStack(spacing: 3) {
+                            Image(systemName: strong ? "lock.fill" : "lock.open.fill")
+                            Text(snapshot.security.label)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(strong ? Theme.good : Theme.warn)
+                    }
+                }
+                if !snapshot.online {
+                    offlineState.frame(maxWidth: .infinity,
+                                       minHeight: snapshot.size == .large ? 104 : nil,
+                                       maxHeight: snapshot.size == .medium ? .infinity : nil)
+                } else if snapshot.size == .medium {
+                    NetworkTimelineGraph(samples: snapshot.history.elements,
+                                         window: SystemMonitor.liveHistoryWindow, now: chartNow,
+                                         downTint: Theme.Chart.blue, upTint: Theme.Chart.mint,
+                                         rateUnit: snapshot.rateUnit)
+                        .frame(maxHeight: .infinity)
+                    HStack(spacing: 8) {
+                        rate("arrow.down", snapshot.netDown, Theme.Chart.blue)
+                        rate("arrow.up", snapshot.netUp, Theme.Chart.mint)
+                        Spacer(minLength: 6)
+                        speedControl
+                    }
+                    .frame(height: Theme.Layout.compactHitArea)
+                } else {
+                    let stats = NetworkThroughputStats(samples: snapshot.history.elements,
+                                                       currentDown: snapshot.netDown,
+                                                       currentUp: snapshot.netUp)
+                    NetworkTrafficChart(samples: snapshot.history.elements, stats: stats,
+                                        chartHeight: 104, rateUnit: snapshot.rateUnit, now: chartNow) {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            if let link = snapshot.linkRateMbps {
+                                metricCaption("\(Int(link.rounded())) Mbps Link", animationValue: link)
+                            }
+                            speedControl
+                        }
+                        .frame(width: 132, alignment: .trailing)
+                    }
+                }
+            }
+        }
+        .metricTileFrame(customizationActive: snapshot.customizationActive)
+    }
+
+    private var offlineState: some View {
+        Label("Offline", systemImage: "wifi.slash").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+    }
+
+    private var header: some View {
+        HStack(spacing: 5) {
+            Image(systemName: snapshot.connection.icon).font(.caption)
+                .foregroundStyle(snapshot.online ? Theme.accent2 : Theme.warn)
+            Text(snapshot.connection.label).font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 4)
+            // Hidden while editing so the glyph never sits under the resize badge.
+            if !snapshot.customizationActive {
+                if snapshot.connection == .wifi, let f = snapshot.signalFraction {
+                    Image(systemName: "wifi", variableValue: f)
+                        .font(.caption).foregroundStyle(Theme.status(for: 1 - f))
+                        .help("Signal \(Int((f * 100).rounded()))%")
+                } else if snapshot.connection == .offline {
+                    Image(systemName: "wifi.slash").font(.caption).foregroundStyle(Theme.warn)
+                }
+            }
+        }
+    }
+
+    private var rateUnitToggle: some View {
+        let isBits = Binding(
+            get: { snapshot.rateUnit == .bitsPerSecond },
+            set: { bits in
+                withAnimation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion)) {
+                    setRateUnit(bits ? .bitsPerSecond : .bytesPerSecond)
+                }
+            }
+        )
+        return Button { isBits.wrappedValue.toggle() } label: {
+            NetworkRateUnitSlider(unit: snapshot.rateUnit, isCompact: snapshot.size == .small)
+        }
+        .buttonStyle(NetworkRateUnitSliderButtonStyle())
+        .help("Show network rates in \(snapshot.rateUnit.toggled.accessibilityLabel)")
+        .accessibilityRepresentation {
+            Toggle("Network rate unit", isOn: isBits)
+                .accessibilityValue(snapshot.rateUnit.accessibilityLabel)
+                .accessibilityHint("Switch between bytes and bits per second")
+        }
+    }
+
+    /// The headline name: the Wi-Fi SSID when macOS will give it to us, otherwise a
+    /// state that isn't a redundant "Wi-Fi" — including a tap to reveal a hidden name.
+    @ViewBuilder private func networkName(size: CGFloat) -> some View {
+        if let ssid = snapshot.ssid, !ssid.isEmpty {
+            Text(ssid).font(.rounded(size, .semibold)).lineLimit(1).truncationMode(.middle)
+        } else if snapshot.connection == .wifi, !snapshot.canShowName {
+            let denied = snapshot.nameAccess == .denied
+            Button { network.requestNameAccessAndOpenSettings() } label: {
+                Text(denied ? "Open Location" : "Allow Location")
+                    .font(.rounded(size, .semibold)).foregroundStyle(Theme.accent2)
+            }
+            .buttonStyle(.quiet(Theme.accent2, compact: true))
+            .help(denied ? "Open Location Services to show the Wi-Fi network name"
+                  : "Allow Location so macOS reveals the Wi-Fi network name")
+        } else if !snapshot.online {
+            Text("Not Connected").font(.rounded(size, .semibold)).foregroundStyle(.secondary).lineLimit(1)
+        } else {
+            Text(snapshot.connection.label).font(.rounded(size, .semibold)).lineLimit(1)
+        }
+    }
+
+    /// One compact rate style for the small and medium tiles so the pair always fits beside the speed control.
+    private func rate(_ icon: String, _ value: Double, _ tint: Color) -> some View {
+        let animationValue = value.isFinite ? max(0, value) : 0
+        return HStack(spacing: 2) {
+            Image(systemName: icon).font(.caption2.weight(.bold)).foregroundStyle(tint).frame(width: 8)
+            AnimatedNumberText(Fmt.compactRate(value, unit: snapshot.rateUnit),
+                               value: snapshot.rateUnit.displayValue(for: animationValue))
+                .font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(tint)
+                .lineLimit(1).minimumScaleFactor(0.82).frame(width: 48, alignment: .leading)
+        }
+        .fixedSize(horizontal: true, vertical: false).layoutPriority(2)
+        .help(Fmt.rate(value, unit: snapshot.rateUnit))
+    }
+
+    private func speedTestButton(@ViewBuilder label: () -> some View) -> some View {
+        let disclosure = NetworkSpeedTestDisclosure.current.text
+        return Button(action: { network.runSpeedTest() }, label: label)
+            .buttonStyle(.quiet(Theme.accent, compact: true))
+            .help(disclosure).accessibilityHint(disclosure)
+    }
+
+    private var speedControl: some View {
+        let phaseKey: String = switch (snapshot.online, snapshot.speedTest) {
+        case (false, _):                 "offline"
+        case (true, .idle):              "idle"
+        case (true, .running(.download)): "download"
+        case (true, .running(.upload)):   "upload"
+        case (true, .done):              "done"
+        case (true, .failed):            "failed"
+        }
+        return WorkflowPhaseHost(phase: phaseKey) {
+            Group {
+                if !snapshot.online {
+                    Label("Offline", systemImage: "wifi.slash").foregroundStyle(Theme.warn)
+                } else {
+                    switch snapshot.speedTest {
+                    case .idle:
+                        speedTestButton { Label("Test Speed", systemImage: "gauge.with.dots.needle.67percent") }
+                    case .running(let phase):
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            ContextualSymbol(inactive: "arrow.down", active: "arrow.up",
+                                             isActive: phase == .upload,
+                                             tint: phase == .upload ? Theme.accent : Theme.accent2, size: 10)
+                            Text(phase == .download ? "Downloading" : "Uploading").foregroundStyle(.secondary)
+                        }
+                    case .done(let down, let up):
+                        speedTestButton {
+                            HStack(spacing: 5) {
+                                AnimatedNumberText("↓\(speedString(down))", value: down).foregroundStyle(Theme.Chart.blue)
+                                AnimatedNumberText("↑\(speedString(up))", value: up).foregroundStyle(Theme.Chart.mint)
+                                Text("Mbps").foregroundStyle(.secondary)
+                            }
+                        }
+                    case .failed:
+                        speedTestButton { Label("Retry Test", systemImage: "exclamationmark.arrow.circlepath") }
+                    }
+                }
+            }
+            .font(.system(size: 10.5, weight: .semibold).monospacedDigit()).lineLimit(1)
+            .frame(width: 132, height: Theme.Layout.compactHitArea, alignment: .trailing)
+        }
+        .animation(GeraldineMotion.animation(.standard, reduceMotion: reduceMotion), value: phaseKey)
+    }
+
+    private func speedString(_ mbps: Double) -> String {
+        mbps >= 100 ? "\(Int(mbps.rounded()))" : String(format: "%.1f", mbps)
     }
 }

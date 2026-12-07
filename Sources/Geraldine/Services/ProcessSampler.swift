@@ -18,37 +18,41 @@ struct ProcUsage: Identifiable, Hashable {
 }
 
 enum ProcessSampler {
-    /// Top processes by CPU *and* by memory. `ps` sorts on one key at a time, so
-    /// a process that is idle but holding gigabytes of RAM never appears in a
-    /// purely CPU-ranked head. We take the top `limit` from each ranking and
-    /// merge, so a caller re-sorting by either metric sees that metric's true
-    /// leaders rather than only the leaders that also rank high on CPU.
+    /// Top processes by CPU *and* by memory. A process that is idle but holding
+    /// gigabytes of RAM never appears in a purely CPU-ranked head, so we take the
+    /// top `limit` from each ranking and merge, so a caller re-sorting by either
+    /// metric sees that metric's true leaders.
+    ///
+    /// `ps` stays the source: it is setuid root, and roughly a third of all
+    /// processes (WindowServer, kernel_task and other system-owned ones) refuse
+    /// per-task statistics to an unprivileged `proc_pidinfo`. One `ps` run is
+    /// ranked both ways here instead of running it once per ranking.
     static func sample(limit: Int = 40) -> [ProcUsage] {
+        let r = Shell.run("/bin/ps", ["-A", "-o", "pid=,pcpu=,pmem=,comm="])
+        guard r.status == 0 else { return [] }
+        return merge(rows: parse(r.stdout), limit: limit)
+    }
+
+    static func parse(_ output: String) -> [ProcUsage] {
+        output.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+            guard parts.count >= 4,
+                  let pid = Int32(parts[0]),
+                  let cpu = Double(parts[1]),
+                  let mem = Double(parts[2]) else { return nil }
+            let command = parts[3].trimmingCharacters(in: .whitespaces)
+            return ProcUsage(id: pid, name: (command as NSString).lastPathComponent, cpu: cpu, mem: mem,
+                             executablePath: command)
+        }
+    }
+
+    static func merge(rows: [ProcUsage], limit: Int) -> [ProcUsage] {
         var merged: [Int32: ProcUsage] = [:]
-        for sortFlag in ["-r", "-m"] {
-            for proc in rows(sortFlag: sortFlag, limit: limit) where merged[proc.id] == nil {
+        for ranking in [rows.sorted { $0.cpu > $1.cpu }, rows.sorted { $0.mem > $1.mem }] {
+            for proc in ranking.prefix(limit) where merged[proc.id] == nil {
                 merged[proc.id] = proc
             }
         }
         return Array(merged.values)
-    }
-
-    private static func rows(sortFlag: String, limit: Int) -> [ProcUsage] {
-        let r = Shell.run("/bin/ps", ["-A", sortFlag, "-o", "pid=,pcpu=,pmem=,comm="])
-        guard r.status == 0 else { return [] }
-        var out: [ProcUsage] = []
-        for line in r.output.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let parts = trimmed.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-            guard parts.count >= 4,
-                  let pid = Int32(parts[0]),
-                  let cpu = Double(parts[1]),
-                  let mem = Double(parts[2]) else { continue }
-            let name = (String(parts[3]) as NSString).lastPathComponent
-            out.append(ProcUsage(id: pid, name: name, cpu: cpu, mem: mem,
-                                 executablePath: String(parts[3])))
-            if out.count >= limit { break }
-        }
-        return out
     }
 }

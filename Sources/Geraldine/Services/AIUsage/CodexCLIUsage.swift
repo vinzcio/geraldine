@@ -1,12 +1,17 @@
+import Darwin
 import Foundation
 
-/// Codex owns authentication. Usage comes only from the Codex CLI app-server:
-/// `account/rateLimits/read` for quotas and `account/read` for the signed-in
-/// email. No file-token HTTP.
+/// Usage comes only from the Codex CLI app-server over stdio (no token files or HTTP).
 struct CodexCLIUsage: ProviderUsageReading {
     static let sourceLabel = "Codex CLI"
-    /// How long to wait for both replies.
     var timeout: TimeInterval = 20
+
+    private static let requests = [
+        #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"geraldine","version":"0.1.0"},"capabilities":{"experimentalApi":true}}}"#,
+        #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}"#,
+        #"{"jsonrpc":"2.0","id":3,"method":"account/read","params":{}}"#
+    ]
 
     func snapshot(homeDirectory: URL, now: Date) async -> AIUsageSnapshot {
         await snapshot(for: AIUsageIdentity(.codex), homeDirectory: homeDirectory, now: now)
@@ -20,39 +25,28 @@ struct CodexCLIUsage: ProviderUsageReading {
         guard let executable = AgentCLI.executable(named: "codex", homeDirectory: homeDirectory) else {
             return .failed(.codex, message: "Codex CLI was not found.")
         }
-        let process = Process()
-        let output = Pipe()
         let input = Pipe()
-        process.executableURL = executable
-        process.arguments = ["app-server", "--stdio"]
-        process.currentDirectoryURL = homeDirectory
-        // A sibling login is its own CODEX_HOME. The default login leaves it
-        // unset so Codex resolves ~/.codex itself.
+        let output = Pipe()
         var environment = AgentCLI.environment(homeDirectory: homeDirectory)
         environment["CODEX_HOME"] = identity.accountKey.isEmpty
             ? nil
             : homeDirectory.appendingPathComponent(".codex-\(identity.accountKey)").path
-        process.environment = environment
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        let process = AgentCLI.makeProcess(
+            executable: executable,
+            arguments: ["app-server", "--stdio"],
+            homeDirectory: homeDirectory,
+            environment: environment,
+            standardInput: input,
+            standardOutput: output
+        )
         let writer = input.fileHandleForWriting.fileDescriptor
-        // A CLI that exits early must not take Geraldine down with SIGPIPE.
         _ = fcntl(writer, F_SETNOSIGPIPE, 1)
+        let exit = ProcessExitSignal(process)
         do { try process.run() } catch {
             return .failed(.codex, message: "Could not run Codex CLI usage.")
         }
-        let requests = [
-            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"geraldine","version":"0.1.0"},"capabilities":{"experimentalApi":true}}}"#,
-            #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
-            #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}"#,
-            #"{"jsonrpc":"2.0","id":3,"method":"account/read","params":{}}"#
-        ]
-        let sent = requests.allSatisfy { AgentCLI.writeAll(Data(($0 + "\n").utf8), to: writer) }
-        // Keep stdin open until both replies arrive. Closing it first makes
-        // `codex app-server --stdio` exit after initialize. The read is
-        // bounded: `availableData` blocked until output or EOF, so a CLI that
-        // went quiet held the refresh past its deadline.
+        let sent = Self.requests.allSatisfy { AgentCLI.writeAll(Data(($0 + "\n").utf8), to: writer) }
+        // Keep stdin open until both replies arrive; closing early exits app-server.
         let data = sent
             ? AgentCLI.read(from: output.fileHandleForReading.fileDescriptor,
                             until: Date().addingTimeInterval(timeout)) { collected in
@@ -60,7 +54,7 @@ struct CodexCLIUsage: ProviderUsageReading {
                 return Self.hasReply(2, in: text) && Self.hasReply(3, in: text)
             }
             : Data()
-        AgentCLI.finish(process, input: input)
+        AgentCLI.finish(process, exit: exit, input: input)
         switch Self.parse(data, now: now) {
         case .success(let snapshot): return snapshot
         case .failure(let error): return .failed(.codex, message: error.message)
@@ -84,50 +78,34 @@ struct CodexCLIUsage: ProviderUsageReading {
             default: continue
             }
         }
-        guard let resultJSON,
-              let rate = AIUsageJSON.dictionary(resultJSON["rateLimits"]) else {
+        guard let resultJSON, let rate = AIUsageJSON.dictionary(resultJSON["rateLimits"]) else {
             return .failure(.init(message: "Codex CLI did not return structured usage. Run /usage in Codex and retry."))
         }
-        var windows: [AIUsageWindow] = []
-        if let primary = window(from: rate["primary"], id: "primary") {
-            windows.append(primary)
-        }
-        if let secondary = window(from: rate["secondary"], id: "secondary") {
-            windows.append(secondary)
-        }
+        let windows = [
+            window(from: rate["primary"], id: "primary"),
+            window(from: rate["secondary"], id: "secondary")
+        ].compactMap { $0 }
         guard !windows.isEmpty else {
             return .failure(.init(message: "Codex CLI did not return any usage windows."))
         }
-        let plan = AIUsageJSON.string(rate["planType"])
-        var snapshot = AIUsageSnapshot(
-            provider: .codex,
-            status: .ready,
-            plan: plan,
-            windows: windows,
-            fetchedAt: now,
-            sourceLabel: sourceLabel
-        )
-        snapshot.accountEmail = accountJSON.flatMap { AIUsageJSON.string($0["email"]) }
-        return .success(snapshot)
+        return .success(AIUsageSnapshot(
+            provider: .codex, status: .ready, plan: AIUsageJSON.string(rate["planType"]),
+            windows: windows, fetchedAt: now, sourceLabel: sourceLabel,
+            accountEmail: accountJSON.flatMap { AIUsageJSON.string($0["email"]) }
+        ))
     }
 
     private static func window(from raw: Any?, id: String) -> AIUsageWindow? {
         guard let object = AIUsageJSON.dictionary(raw),
               let used = AIUsageJSON.number(object["usedPercent"]) else { return nil }
-        let minutes = AIUsageJSON.number(object["windowDurationMins"])
-        let seconds = minutes.map { $0 * 60 }
+        let seconds = AIUsageJSON.number(object["windowDurationMins"]).map { $0 * 60 }
         let title: String
         switch seconds {
-        case 18_000: title = "5-hour"
+        case 18_000:  title = "5-hour"
         case 604_800: title = "Weekly"
-        default: title = id == "primary" ? "Session" : "Weekly"
+        default:      title = id == "primary" ? "Session" : "Weekly"
         }
-        return AIUsageWindow(
-            id: id,
-            title: title,
-            usedPercent: AIUsageMath.percent(from: used),
-            resetsAt: AIUsageJSON.date(object["resetsAt"]),
-            durationSeconds: seconds
-        )
+        return AIUsageWindow(id: id, title: title, usedPercent: AIUsageMath.percent(from: used),
+                             resetsAt: AIUsageJSON.date(object["resetsAt"]), durationSeconds: seconds)
     }
 }

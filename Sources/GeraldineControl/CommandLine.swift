@@ -6,51 +6,21 @@ public struct CommandLineIO: Sendable {
     public var err: @Sendable (String) -> Void
     public var isTTY: Bool
 
-    public init(
-        out: @escaping @Sendable (String) -> Void,
-        err: @escaping @Sendable (String) -> Void,
-        isTTY: Bool
-    ) {
-        self.out = out
-        self.err = err
-        self.isTTY = isTTY
+    public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void, isTTY: Bool) {
+        self.out = out; self.err = err; self.isTTY = isTTY
     }
 
     public static let standard = CommandLineIO(
-        out: { text in
-            FileHandle.standardOutput.write(Data(text.utf8))
-        },
-        err: { text in
-            FileHandle.standardError.write(Data(text.utf8))
-        },
+        out: { FileHandle.standardOutput.write(Data($0.utf8)) },
+        err: { FileHandle.standardError.write(Data($0.utf8)) },
         isTTY: isatty(STDOUT_FILENO) == 1
     )
 }
 
-public struct DoctorCheck: Codable, Equatable, Sendable {
-    public var name: String
-    public var status: String
-    public var detail: String
-
-    public init(name: String, status: String, detail: String) {
-        self.name = name
-        self.status = status
-        self.detail = detail
-    }
-}
-
-public enum GeraldinePages {
-    public static let all = [
-        "dashboard", "smartCare", "activity", "codingUsage", "storage", "battery",
-        "keepAwake", "calendar", "cleanup", "largeFiles", "uninstaller",
-        "powerTools", "privacy", "loginItems", "maintenance", "updater",
-        "permissions", "settings"
-    ]
-}
-
-/// Explicit seams for CLI tests: none needs to find or launch the installed
-/// app, open a real URL, or mistake the test runner for the bundled helper.
+/// Explicit seams for CLI tests so none touches the installed app, real URLs, or test runner path.
 public struct CommandLineDependencies {
+    public typealias Exchange = (ControlRequest, TimeInterval?) throws -> ControlResponse
+
     public var send: (ControlRequest, URL, TimeInterval?) throws -> ControlResponse
     public var isAppRunning: () -> Bool
     public var launchApp: (TimeInterval?) throws -> Void
@@ -58,6 +28,10 @@ public struct CommandLineDependencies {
     public var executableURL: () -> URL?
     public var installedAppURL: () -> URL?
     public var sleep: (TimeInterval) -> Void
+    /// One stdin line per call for `batch`, nil at end of input.
+    public var readLine: () -> String?
+    /// Opens one kept-alive connection for `batch`; nil sends each line through `send`.
+    public var openSession: ((URL) -> Exchange)?
 
     public init(
         send: @escaping (ControlRequest, URL, TimeInterval?) throws -> ControlResponse,
@@ -66,15 +40,13 @@ public struct CommandLineDependencies {
         openURL: @escaping (String, TimeInterval?) throws -> Void,
         executableURL: @escaping () -> URL?,
         installedAppURL: @escaping () -> URL? = { nil },
-        sleep: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)
+        sleep: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:),
+        readLine: @escaping () -> String? = { Swift.readLine() },
+        openSession: ((URL) -> Exchange)? = nil
     ) {
-        self.send = send
-        self.isAppRunning = isAppRunning
-        self.launchApp = launchApp
-        self.openURL = openURL
-        self.executableURL = executableURL
-        self.installedAppURL = installedAppURL
-        self.sleep = sleep
+        self.send = send; self.isAppRunning = isAppRunning; self.launchApp = launchApp
+        self.openURL = openURL; self.executableURL = executableURL; self.installedAppURL = installedAppURL
+        self.sleep = sleep; self.readLine = readLine; self.openSession = openSession
     }
 
     public static var live: CommandLineDependencies {
@@ -84,7 +56,11 @@ public struct CommandLineDependencies {
             launchApp: { try runOpen(["-a", "Geraldine"], timeout: $0) },
             openURL: { try runOpen([$0], timeout: $1) },
             executableURL: GeraldineCommandLine.currentExecutable,
-            installedAppURL: { URL(fileURLWithPath: "/Applications/Geraldine.app", isDirectory: true) }
+            installedAppURL: { URL(fileURLWithPath: "/Applications/Geraldine.app", isDirectory: true) },
+            openSession: { url in
+                let session = ControlSession(client: ControlClient(socketURL: url))
+                return { try session.send($0, timeout: $1) }
+            }
         )
     }
 
@@ -98,29 +74,32 @@ public struct CommandLineDependencies {
         try process.run()
         if let deadline {
             while true {
-                let remaining = deadline.timeIntervalSinceNow
-                guard remaining > 0 else {
+                let left = deadline.timeIntervalSinceNow
+                guard left > 0 else {
                     if process.isRunning { process.terminate() }
                     throw ControlClientError.timedOut
                 }
-                let nanoseconds = remaining >= Double(Int.max) / 1_000_000_000
-                    ? Int.max : (Int(exactly: ceil(remaining * 1_000_000_000)) ?? Int.max)
-                if finished.wait(timeout: .now() + .nanoseconds(nanoseconds)) == .success { break }
+                let ns = left >= Double(Int.max) / 1_000_000_000 ? Int.max : (Int(exactly: ceil(left * 1_000_000_000)) ?? Int.max)
+                if finished.wait(timeout: .now() + .nanoseconds(ns)) == .success { break }
             }
         } else {
             finished.wait()
         }
-        if process.terminationStatus != 0 {
-            throw NSError(domain: "GeraldineCLI.open", code: Int(process.terminationStatus))
-        }
+        if process.terminationStatus != 0 { throw NSError(domain: "GeraldineCLI.open", code: Int(process.terminationStatus)) }
     }
 }
 
 public enum GeraldineCommandLine {
+    private static let batchMaxParallelism = 8
+    private static let parallelSafeCommands: Set<String> = [
+        "help", "commands", "status", "stats", "processes", "devices", "permissions", "doctor",
+        "cleanup", "large-files", "storage", "smart-care", "privacy", "uninstaller", "login-items"
+    ]
+
     private struct GlobalOptions {
         var json = false
         var socketURL: URL
-        var explicitEndpoint = false
+        var explicitEndpoint: Bool
         var timeout: TimeInterval?
         var launch = false
         var help = false
@@ -130,6 +109,78 @@ public enum GeraldineCommandLine {
         var dependencies: CommandLineDependencies
     }
 
+    private struct UncheckedBox<T>: @unchecked Sendable { let value: T }
+
+    private final class LineCapture: @unchecked Sendable {
+        var text = ""
+        var io: CommandLineIO { CommandLineIO(out: { self.text += $0 }, err: { self.text += $0 }, isTTY: false) }
+    }
+
+    /// Reuses up to `limit` kept-alive sessions across parallel waves and serial barriers.
+    private final class SessionPool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var idle: [CommandLineDependencies.Exchange] = []
+        private var closed = false
+        private let limit: Int
+        private let socketURL: URL
+        private let openSession: ((URL) -> CommandLineDependencies.Exchange)?
+        private let fallback: (ControlRequest, URL, TimeInterval?) throws -> ControlResponse
+
+        init(limit: Int, socketURL: URL, dependencies: CommandLineDependencies) {
+            self.limit = limit; self.socketURL = socketURL
+            self.openSession = dependencies.openSession; self.fallback = dependencies.send
+        }
+
+        deinit { closeAll() }
+
+        func send(_ request: ControlRequest, to url: URL, timeout: TimeInterval?) throws -> ControlResponse {
+            guard let openSession else { return try fallback(request, url, timeout) }
+            let session: CommandLineDependencies.Exchange = lock.withLock {
+                idle.isEmpty ? openSession(socketURL) : idle.removeLast()
+            }
+            defer {
+                lock.withLock { if !closed, idle.count < limit { idle.append(session) } }
+            }
+            return try session(request, timeout)
+        }
+
+        func closeAll() {
+            let drained: [CommandLineDependencies.Exchange] = lock.withLock {
+                closed = true
+                let current = idle
+                idle.removeAll()
+                return current
+            }
+            _ = drained // Dropping the closures invokes ControlSession.deinit outside the lock.
+        }
+    }
+
+    /// Buffers out-of-order parallel completions and streams envelopes strictly in input order.
+    private final class OrderedBatchEmitter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextIndex = 0
+        private var buffered: [Int: String] = [:]
+        private var firstFailure: (index: Int, code: Int32)?
+        private let write: @Sendable (String) -> Void
+
+        init(write: @escaping @Sendable (String) -> Void) { self.write = write }
+
+        func complete(index: Int, output: String, code: Int32) {
+            lock.lock()
+            defer { lock.unlock() }
+            if code != 0, firstFailure.map({ index < $0.index }) ?? true {
+                firstFailure = (index, code)
+            }
+            buffered[index] = output
+            while let ready = buffered.removeValue(forKey: nextIndex) {
+                if !ready.isEmpty { write(ready) }
+                nextIndex += 1
+            }
+        }
+
+        var exitCode: Int32 { lock.withLock { firstFailure?.code ?? 0 } }
+    }
+
     public static func run(
         arguments: [String],
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -137,13 +188,20 @@ public enum GeraldineCommandLine {
         dependencies: CommandLineDependencies = .live
     ) -> Int32 {
         let raw = Array(arguments.dropFirst())
-        let global: GlobalOptions
+        let base = GlobalOptions(socketURL: ControlEndpoint.socketURL(environment: environment),
+                                 explicitEndpoint: environment[ControlEndpoint.environmentKey] != nil,
+                                 environment: environment, dependencies: dependencies)
         do {
-            global = try parseGlobal(arguments: raw, environment: environment, dependencies: dependencies)
+            if environment[ControlEndpoint.environmentKey]?.isEmpty == true {
+                throw UsageError("\(ControlEndpoint.environmentKey) must name a socket path.")
+            }
+            return execute(try parseGlobal(raw, onto: base), io: io)
         } catch {
-            return fail(command: "", code: .usage, message: error.localizedDescription, hint: nil,
-                        json: raw.contains("--json"), io: io)
+            return fail(command: "", code: .usage, message: error.localizedDescription, hint: nil, json: raw.contains("--json"), io: io)
         }
+    }
+
+    private static func execute(_ global: GlobalOptions, io: CommandLineIO) -> Int32 {
         if global.version {
             guard global.arguments.isEmpty, !global.help else {
                 return usageFailure(command: "version", hint: "--version takes no command or arguments.", json: global.json, io: io)
@@ -156,427 +214,141 @@ public enum GeraldineCommandLine {
         }
         if global.arguments.isEmpty, global.help { return emitHelp(topic: nil, json: global.json, io: io) }
         let first = global.arguments.first ?? "status"
-
+        let rest = Array(global.arguments.dropFirst())
         if first == "help" {
-            guard global.arguments.count <= 2 else {
+            guard rest.count <= 1 else {
                 return usageFailure(command: "help", hint: "help takes at most one command name.", json: global.json, io: io)
             }
-            let topic = global.arguments.dropFirst().first
-            return emitHelp(topic: topic, json: global.json, io: io)
+            return emitHelp(topic: rest.first, json: global.json, io: io)
         }
         if global.help {
-            guard global.arguments.count == 1 else {
+            guard rest.isEmpty else {
                 return usageFailure(command: first, hint: "Use `geraldine <command> --help` without action arguments.", json: global.json, io: io)
             }
             return emitHelp(topic: first, json: global.json, io: io)
         }
-
-        let rest = Array(global.arguments.dropFirst())
         switch first {
         case "commands":
             guard rest.isEmpty else { return usageFailure(command: first, hint: "commands takes no arguments.", json: global.json, io: io) }
-            return runCommands(json: global.json, io: io)
-        case "install-cli":
-            return runInstallCLI(arguments: rest, global: global, io: io)
-        case "settings":
-            return runSettings(arguments: rest, global: global, io: io)
-        case "doctor":
-            return runDoctor(rest: rest, global: global, io: io)
-        default:
-            return runRemote(first: first, rest: rest, global: global, io: io)
+            let lines = CommandCatalog.commands.map { "\($0.name)  [\($0.needsRunningApp ? "app" : "local")]  \($0.summary)" }
+            return emit(ControlResponse(command: "commands", ok: true, text: lines, result: .object([
+                "schemaVersion": .int(ControlProtocol.schemaVersion),
+                "protocolVersion": .int(ControlProtocol.version),
+                "commands": CommandCatalog.jsonValue
+            ])), json: global.json, io: io)
+        case "install-cli": return runInstallCLI(arguments: rest, global: global, io: io)
+        case "batch": return runBatch(arguments: rest, global: global, io: io)
+        default: return runRemote(command: first, tokens: rest, global: global, io: io)
         }
     }
 
     // MARK: - Global parsing
 
-    private struct ArgumentError: LocalizedError {
-        let message: String
-        var errorDescription: String? { message }
-    }
-
-    private static func parseGlobal(arguments: [String], environment: [String: String], dependencies: CommandLineDependencies) throws -> GlobalOptions {
-        var global = GlobalOptions(socketURL: ControlEndpoint.socketURL(environment: environment),
-                                   explicitEndpoint: environment[ControlEndpoint.environmentKey] != nil,
-                                   environment: environment, dependencies: dependencies)
-        if let override = environment[ControlEndpoint.environmentKey], override.isEmpty {
-            throw ArgumentError(message: "\(ControlEndpoint.environmentKey) must name a socket path.")
-        }
+    private static func parseGlobal(_ arguments: [String], onto base: GlobalOptions) throws -> GlobalOptions {
+        var global = base
+        global.arguments = []
         func socketPath(_ raw: String) throws -> URL {
-            guard !raw.isEmpty, !raw.hasPrefix("-"), !raw.utf8.contains(0) else {
-                throw ArgumentError(message: "--socket needs a non-empty path.")
-            }
+            guard !raw.isEmpty, !raw.hasPrefix("-"), !raw.utf8.contains(0) else { throw UsageError("--socket needs a non-empty path.") }
             return URL(fileURLWithPath: raw)
         }
         func timeout(_ raw: String) throws -> TimeInterval {
-            guard let value = Double(raw), value.isFinite, value > 0 else {
-                throw ArgumentError(message: "--timeout needs a finite positive number of seconds.")
+            guard let value = ControlRequestValidation.positiveSeconds(raw) else {
+                throw UsageError("--timeout needs a finite positive number of seconds.")
             }
             return value
         }
         var index = 0
         while index < arguments.count {
-            let argument = arguments[index]
-            switch argument {
-            case "--json":
-                global.json = true
-            case "--launch":
-                global.launch = true
-            case "--help", "-h":
-                global.help = true
-            case "--version", "-v":
-                global.version = true
-            case "--no-color":
-                break
-            case "--socket":
-                guard index + 1 < arguments.count else { throw ArgumentError(message: "--socket needs a path.") }
-                index += 1
-                global.socketURL = try socketPath(arguments[index])
-                global.explicitEndpoint = true
-            case "--timeout":
-                guard index + 1 < arguments.count else { throw ArgumentError(message: "--timeout needs a value.") }
-                index += 1
-                global.timeout = try timeout(arguments[index])
-            default:
-                if argument.hasPrefix("--socket=") {
-                    global.socketURL = try socketPath(String(argument.dropFirst("--socket=".count)))
-                    global.explicitEndpoint = true
-                } else if argument.hasPrefix("--timeout=") {
-                    global.timeout = try timeout(String(argument.dropFirst("--timeout=".count)))
+            let argument = arguments[index]; index += 1
+            let parts = argument.hasPrefix("--")
+                ? argument.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                : [argument]
+            switch parts[0] {
+            case "--json" where parts.count == 1: global.json = true
+            case "--launch" where parts.count == 1: global.launch = true
+            case "--help" where parts.count == 1, "-h": global.help = true
+            case "--version" where parts.count == 1, "-v": global.version = true
+            case "--no-color" where parts.count == 1: break
+            case "--socket", "--timeout":
+                let raw: String
+                if parts.count == 2 {
+                    raw = parts[1]
+                } else if index < arguments.count {
+                    raw = arguments[index]; index += 1
                 } else {
-                    global.arguments.append(argument)
+                    throw UsageError(parts[0] == "--socket" ? "--socket needs a path." : "--timeout needs a value.")
                 }
+                if parts[0] == "--socket" { global.socketURL = try socketPath(raw); global.explicitEndpoint = true }
+                else { global.timeout = try timeout(raw) }
+            default: global.arguments.append(argument)
             }
-            index += 1
         }
         return global
     }
 
     // MARK: - Remote dispatch
 
-    private static func runRemote(first: String, rest: [String], global: GlobalOptions, io: CommandLineIO) -> Int32 {
-        guard let definition = CommandCatalog.command(named: first) else {
-            return fail(
-                command: first,
-                code: .usage,
-                message: "Unknown command \"\(first)\".",
-                hint: "Run `geraldine --help` or `geraldine commands --json`.",
-                json: global.json,
-                io: io
-            )
+    private static func runRemote(command: String, tokens: [String], global: GlobalOptions, io: CommandLineIO) -> Int32 {
+        guard let grammar = CommandCatalog.grammar(for: command) else {
+            return fail(command: command, code: .usage, message: "Unknown command \"\(command)\".",
+                        hint: "Run `geraldine --help` or `geraldine commands --json`.", json: global.json, io: io)
         }
-        guard !definition.readOnlyUnavailable else {
-            return fail(command: first, code: .usage, message: "\(first) is not a control command.", hint: nil, json: global.json, io: io)
+        var request: (arguments: [String], options: [String: String])
+        do { request = try grammar.parse(command: command, tokens: tokens) }
+        catch { return usageFailure(command: command, hint: error.localizedDescription, json: global.json, io: io) }
+        let watch = request.options.removeValue(forKey: "watch").flatMap(Double.init)
+        if let problem = grammar.error(command: command, arguments: request.arguments, options: request.options) {
+            return usageFailure(command: command, hint: problem, json: global.json, io: io)
         }
-
-        var requestArguments: [String] = []
-        var options: [String: String] = [:]
-        var watchInterval: TimeInterval?
-
-        switch first {
-        case "awake":
-            guard let sub = rest.first, ["on", "off", "toggle"].contains(sub) else {
-                return usageFailure(command: first, hint: "Use `geraldine awake on|off|toggle`.", json: global.json, io: io)
-            }
-            requestArguments = [sub]
-            var index = 1
-            while index < rest.count {
-                let argument = rest[index]
-                switch argument {
-                case "--indefinitely", "--forever":
-                    options["duration"] = "indefinitely"
-                case "--for":
-                    guard index + 1 < rest.count else {
-                        return usageFailure(command: first, hint: "--for needs a duration such as 90m.", json: global.json, io: io)
-                    }
-                    index += 1
-                    do {
-                        let duration = try DurationParser.parse(rest[index])
-                        options["duration"] = try encodeDuration(duration)
-                    } catch {
-                        return usageFailure(command: first, hint: error.localizedDescription, json: global.json, io: io)
-                    }
-                default:
-                    if argument.hasPrefix("--for=") {
-                        do {
-                            let duration = try DurationParser.parse(String(argument.dropFirst("--for=".count)))
-                            options["duration"] = try encodeDuration(duration)
-                        } catch {
-                            return usageFailure(command: first, hint: error.localizedDescription, json: global.json, io: io)
-                        }
-                    } else {
-                        return usageFailure(command: first, hint: "Unknown awake option \"\(argument)\".", json: global.json, io: io)
-                    }
-                }
-                index += 1
-            }
-            if sub == "off", options["duration"] != nil {
-                return usageFailure(command: first, hint: "awake off does not take a duration.", json: global.json, io: io)
-            }
-
-        case "stay-active":
-            guard let sub = rest.first else {
-                return usageFailure(command: first, hint: "Use `geraldine stay-active on|off` or `stay-active delay 2`.", json: global.json, io: io)
-            }
-            if sub == "delay" {
-                guard rest.count == 2, let minutes = Int(rest[1]), [1, 2, 5].contains(minutes) else {
-                    return usageFailure(command: first, hint: "stay-active delay needs 1, 2, or 5 minutes.", json: global.json, io: io)
-                }
-                requestArguments = [sub, String(minutes)]
-            } else if ["on", "off"].contains(sub), rest.count == 1 {
-                requestArguments = [sub]
-            } else {
-                return usageFailure(command: first, hint: "Use `geraldine stay-active on|off` or `stay-active delay 2`.", json: global.json, io: io)
-            }
-
-        case "widgets":
-            guard let sub = rest.first else {
-                return usageFailure(command: first, hint: "Use `geraldine widgets list|show|hide|size|move|reset`.", json: global.json, io: io)
-            }
-            switch sub {
-            case "list", "reset":
-                guard rest.count == 1 else {
-                    return usageFailure(command: first, hint: "widgets \(sub) takes no arguments.", json: global.json, io: io)
-                }
-                requestArguments = [sub]
-            case "show", "hide":
-                guard rest.count == 2 else {
-                    return usageFailure(command: first, hint: "widgets \(sub) needs a widget id.", json: global.json, io: io)
-                }
-                requestArguments = [sub, rest[1]]
-            case "size":
-                guard rest.count == 3, ["small", "medium", "large"].contains(rest[2]) else {
-                    return usageFailure(command: first, hint: "widgets size needs a widget id and small|medium|large.", json: global.json, io: io)
-                }
-                requestArguments = [sub, rest[1], rest[2]]
-            case "move":
-                guard rest.count >= 2 else {
-                    return usageFailure(command: first, hint: "widgets move needs a widget id.", json: global.json, io: io)
-                }
-                requestArguments = ["move", rest[1]]
-                let extra = Array(rest.dropFirst(2))
-                if extra.isEmpty || extra == ["--front"] {
-                    options["position"] = "front"
-                } else if extra.count == 2, extra[0] == "--before" {
-                    options["position"] = "before"
-                    options["before"] = extra[1]
-                } else {
-                    return usageFailure(command: first, hint: "Use `widgets move <id> [--front | --before <id>]`.", json: global.json, io: io)
-                }
-            default:
-                return usageFailure(command: first, hint: "Unknown widgets subcommand \"\(sub)\".", json: global.json, io: io)
-            }
-
-        case "stats":
-            var metric: String?
-            var index = 0
-            while index < rest.count {
-                if rest[index] == "--watch" {
-                    guard watchInterval == nil, index + 1 < rest.count,
-                          let interval = Double(rest[index + 1]), interval.isFinite, interval > 0,
-                          Int(exactly: interval.rounded(.up)) != nil else {
-                        return usageFailure(command: first, hint: "--watch needs a finite positive interval in seconds.", json: global.json, io: io)
-                    }
-                    watchInterval = interval
-                    index += 2
-                } else {
-                    guard metric == nil, ["cpu", "memory", "gpu", "network", "battery", "thermal", "storage", "all"].contains(rest[index]) else {
-                        return usageFailure(command: first, hint: "Use `geraldine stats [metric] [--watch <seconds>]`.", json: global.json, io: io)
-                    }
-                    metric = rest[index]
-                    index += 1
-                }
-            }
-            requestArguments = [metric ?? "all"]
-
-        case "processes":
-            var index = 0
-            while index < rest.count {
-                switch rest[index] {
-                case "--top":
-                    guard index + 1 < rest.count, let value = Int(rest[index + 1]), value > 0,
-                          !value.multipliedReportingOverflow(by: 2).overflow else {
-                        return usageFailure(command: first, hint: "--top needs a positive integer with a representable sampling count.", json: global.json, io: io)
-                    }
-                    options["top"] = String(value)
-                    index += 2
-                case "--sort":
-                    guard index + 1 < rest.count, ["cpu", "memory"].contains(rest[index + 1]) else {
-                        return usageFailure(command: first, hint: "--sort needs cpu or memory.", json: global.json, io: io)
-                    }
-                    options["sort"] = rest[index + 1]
-                    index += 2
-                default:
-                    return usageFailure(command: first, hint: "Unknown processes option \"\(rest[index])\".", json: global.json, io: io)
-                }
-            }
-
-        case "usage":
-            guard rest.isEmpty || rest == ["--refresh"] else {
-                return usageFailure(command: first, hint: "Use `geraldine usage [--refresh]`.", json: global.json, io: io)
-            }
-            if rest.contains("--refresh") { options["refresh"] = "true" }
-
-        case "permissions", "devices":
-            guard rest.isEmpty else {
-                return usageFailure(command: first, hint: "\(first) takes no arguments.", json: global.json, io: io)
-            }
-
-        case "open":
-            guard rest.count <= 1 else {
-                return usageFailure(command: first, hint: "open takes at most one page name.", json: global.json, io: io)
-            }
-            if let page = rest.first {
-                guard GeraldinePages.all.contains(page) else {
-                    return usageFailure(
-                        command: first,
-                        hint: "Unknown page \"\(page)\". Try one of: \(GeraldinePages.all.joined(separator: ", ")).",
-                        json: global.json,
-                        io: io
-                    )
-                }
-                requestArguments = [page]
-            }
-
-        case "cleanup", "storage", "smart-care", "privacy":
-            guard rest == ["scan"] else {
-                return usageFailure(command: first, hint: "Use `geraldine \(first) scan`.", json: global.json, io: io)
-            }
-            requestArguments = ["scan"]
-
-        case "large-files":
-            guard rest.first == "scan" else {
-                return usageFailure(command: first, hint: "Use `geraldine large-files scan`.", json: global.json, io: io)
-            }
-            requestArguments = ["scan"]
-            var index = 1
-            while index < rest.count {
-                switch rest[index] {
-                case "--path":
-                    guard index + 1 < rest.count, !rest[index + 1].isEmpty,
-                          !rest[index + 1].hasPrefix("-"), !rest[index + 1].utf8.contains(0) else {
-                        return usageFailure(command: first, hint: "--path needs a directory.", json: global.json, io: io)
-                    }
-                    options["path"] = rest[index + 1]
-                    index += 2
-                case "--min-size":
-                    guard index + 1 < rest.count, let value = Int(rest[index + 1]), value > 0,
-                          let megabytes = UInt64(exactly: value),
-                          !megabytes.multipliedReportingOverflow(by: 1_000_000).overflow else {
-                        return usageFailure(command: first, hint: "--min-size needs positive integer megabytes representable in bytes.", json: global.json, io: io)
-                    }
-                    options["minSizeMB"] = String(value)
-                    index += 2
-                default:
-                    return usageFailure(command: first, hint: "Unknown large-files option \"\(rest[index])\".", json: global.json, io: io)
-                }
-            }
-
-        case "uninstaller", "login-items":
-            guard rest == ["list"] else {
-                return usageFailure(command: first, hint: "Use `geraldine \(first) list`.", json: global.json, io: io)
-            }
-            requestArguments = ["list"]
-
-        default:
-            guard rest.isEmpty else {
-                return usageFailure(command: first, hint: "\(first) takes no arguments.", json: global.json, io: io)
-            }
+        guard let watch else {
+            return performRemote(command: command, arguments: request.arguments, options: request.options, global: global, io: io)
         }
-
-        if let watchInterval {
-            return watch(command: first, arguments: requestArguments, interval: watchInterval, global: global, io: io)
-        }
-        return performRemote(command: first, arguments: requestArguments, options: options, global: global, io: io)
-    }
-
-    private static func encodeDuration(_ duration: AwakeDuration) throws -> String {
-        switch duration {
-        case .indefinite:
-            return "indefinitely"
-        case .seconds(let seconds):
-            guard seconds.isFinite, seconds > 0, let rounded = Int(exactly: seconds.rounded(.up)) else {
-                throw ArgumentError(message: "Duration must be finite positive seconds representable by the app.")
-            }
-            return String(rounded)
+        var first = true
+        while true {
+            if !first, !global.json { io.out("\n") }
+            first = false
+            let code = performRemote(command: command, arguments: request.arguments, options: request.options, global: global, io: io)
+            if code != 0 { return code }
+            global.dependencies.sleep(watch)
         }
     }
-
-    private static func parseDurationOption(_ raw: String) -> AwakeDuration? {
-        if raw == "indefinitely" { return .indefinite }
-        return Double(raw).map { .seconds($0) }
-    }
-
-    // MARK: - Requests
 
     private static func performRemote(
-        command: String,
-        arguments: [String],
-        options: [String: String],
-        global: GlobalOptions,
-        io: CommandLineIO
+        command: String, arguments: [String], options: [String: String], global: GlobalOptions, io: CommandLineIO
     ) -> Int32 {
         let request = ControlRequest(command: command, arguments: arguments, options: options)
         let deadline = global.timeout.map { Date().addingTimeInterval($0) }
         do {
-            let response = try global.dependencies.send(request, global.socketURL, remaining(until: deadline))
-            return emitRemote(response, global: global, io: io)
+            let reply = try global.dependencies.send(request, global.socketURL, ControlSocketAddress.remaining(until: deadline))
+            return emitRemote(reply, global: global, io: io)
         } catch {
-            return handleUnavailable(command: command, arguments: arguments, options: options, global: global, deadline: deadline, error: error, io: io)
+            return handleUnavailable(request, global: global, deadline: deadline, error: error, io: io)
         }
     }
 
-    private static func remaining(until deadline: Date?) throws -> TimeInterval? {
-        guard let deadline else { return nil }
-        let seconds = deadline.timeIntervalSinceNow
-        guard seconds > 0 else { throw ControlClientError.timedOut }
-        return seconds
-    }
-
-    private static func watch(
-        command: String,
-        arguments: [String],
-        interval: TimeInterval,
-        global: GlobalOptions,
-        io: CommandLineIO
-    ) -> Int32 {
-        var first = true
-        while true {
-            if !first, !global.json { io.out("\n") }
-            let code = performRemote(command: command, arguments: arguments, options: [:], global: global, io: io)
-            first = false
-            if code != 0 { return code }
-            global.dependencies.sleep(interval)
+    private static func failureCode(for error: Error) -> ControlErrorCode {
+        switch error {
+        case ControlClientError.unavailable(let code): code == EACCES || code == EPERM ? .permission : .notRunning
+        case ControlClientError.untrustedPeer: .permission
+        case ControlClientError.unsupportedProtocol, ControlClientError.unsupportedSchema: .unsupported
+        case ControlClientError.invalidTimeout: .usage
+        default: .failed
         }
     }
 
     private static func handleUnavailable(
-        command: String,
-        arguments: [String],
-        options: [String: String],
-        global: GlobalOptions,
-        deadline: Date?,
-        error: Error,
-        io: CommandLineIO
+        _ request: ControlRequest, global: GlobalOptions, deadline: Date?, error: Error, io: CommandLineIO
     ) -> Int32 {
-        // A failed response/read/write may follow a successful state change.
-        // Only an absent/refused connection permits a legacy fallback; never
-        // retry an ambiguous toggle through another transport.
+        let command = request.command
+        // Only an absent/refused connection allows a fallback; never retry ambiguous failures.
         guard case ControlClientError.unavailable(let code) = error else {
-            let failureCode: ControlErrorCode
-            switch error {
-            case ControlClientError.untrustedPeer: failureCode = .permission
-            case ControlClientError.unsupportedProtocol, ControlClientError.unsupportedSchema: failureCode = .unsupported
-            case ControlClientError.invalidTimeout: failureCode = .usage
-            default: failureCode = .failed
-            }
-            return fail(command: command, code: failureCode, message: error.localizedDescription,
+            return fail(command: command, code: failureCode(for: error), message: error.localizedDescription,
                         hint: "The request was not retried; verify the endpoint and resulting state before retrying.",
                         json: global.json, io: io)
         }
         guard code == ENOENT || code == ECONNREFUSED else {
-            return fail(command: command, code: code == EACCES || code == EPERM ? .permission : .notRunning,
-                        message: error.localizedDescription, hint: "Check the requested socket and its permissions.",
-                        json: global.json, io: io)
+            return fail(command: command, code: failureCode(for: error), message: error.localizedDescription,
+                        hint: "Check the requested socket and its permissions.", json: global.json, io: io)
         }
         if global.explicitEndpoint {
             return fail(command: command, code: .notRunning,
@@ -585,290 +357,215 @@ public enum GeraldineCommandLine {
                         json: global.json, io: io)
         }
         let running = global.dependencies.isAppRunning()
-
         if global.launch, !running {
             do {
-                try global.dependencies.launchApp(remaining(until: deadline))
-                let request = ControlRequest(command: command, arguments: arguments, options: options)
-                let response = try global.dependencies.send(request, global.socketURL, remaining(until: deadline))
-                return emitRemote(response, global: global, io: io)
+                try global.dependencies.launchApp(ControlSocketAddress.remaining(until: deadline))
+                let retry = ControlRequest(command: command, arguments: request.arguments, options: request.options)
+                let reply = try global.dependencies.send(retry, global.socketURL, ControlSocketAddress.remaining(until: deadline))
+                return emitRemote(reply, global: global, io: io)
             } catch {
-                let failureCode: ControlErrorCode
-                switch error {
-                case ControlClientError.unavailable(let code):
-                    failureCode = code == EACCES || code == EPERM ? .permission : .notRunning
-                case ControlClientError.unsupportedProtocol, ControlClientError.unsupportedSchema:
-                    failureCode = .unsupported
-                case ControlClientError.untrustedPeer: failureCode = .permission
-                default: failureCode = .failed
-                }
-                return fail(command: command, code: failureCode, message: error.localizedDescription,
-                            hint: "The launch/retry did not return a confirmed result. Wait for Geraldine's control socket to become ready, then retry; the command was not sent through another transport.", json: global.json, io: io)
+                return fail(command: command, code: failureCode(for: error), message: error.localizedDescription,
+                            hint: "The launch/retry did not return a confirmed result. Wait for Geraldine's control socket to become ready, then retry; the command was not sent through another transport.",
+                            json: global.json, io: io)
             }
         }
-
-        if command == "settings" {
-            return runSettingsLocally(arguments: arguments, appRunning: running, json: global.json, io: io)
+        switch command {
+        case "settings": return runSettingsLocally(arguments: request.arguments, appRunning: running, json: global.json, io: io)
+        case "doctor": return runLocalDoctor(global: global, io: io, appError: error)
+        case "awake" where running: return awakeURLFallback(request, global: global, deadline: deadline, io: io)
+        default:
+            return fail(command: command, code: .notRunning,
+                        message: running ? "Geraldine is running, but its control socket is unavailable." : "Geraldine is not running.",
+                        hint: running ? "This build may predate the command line. Rebuild or restart Geraldine, then try again."
+                                      : "Open Geraldine, or rerun with --launch.",
+                        json: global.json, io: io)
         }
-        if command == "doctor" {
-            return runLocalDoctor(global: global, io: io, appError: error)
-        }
-
-        if command == "awake", running {
-            return awakeURLFallback(arguments: arguments, options: options, global: global, deadline: deadline, io: io)
-        }
-
-        let message: String
-        let hint: String
-        if running {
-            message = "Geraldine is running, but its control socket is unavailable."
-            hint = "This build may predate the command line. Rebuild or restart Geraldine, then try again."
-        } else {
-            message = "Geraldine is not running."
-            hint = "Open Geraldine, or rerun with --launch."
-        }
-        return fail(command: command, code: .notRunning, message: message, hint: hint, json: global.json, io: io)
     }
 
-    private static func awakeURLFallback(
-        arguments: [String],
-        options: [String: String],
-        global: GlobalOptions,
-        deadline: Date?,
-        io: CommandLineIO
-    ) -> Int32 {
-        guard let sub = arguments.first else {
-            return usageFailure(command: "awake", hint: "Use awake on|off|toggle.", json: global.json, io: io)
-        }
+    private static func awakeURLFallback(_ request: ControlRequest, global: GlobalOptions, deadline: Date?, io: CommandLineIO) -> Int32 {
+        let sub = request.arguments.first ?? "on"
         var url = "geraldine:\(sub == "off" ? "deactivate" : sub == "toggle" ? "toggle" : "activate")"
-        if sub != "off", let raw = options["duration"], let duration = parseDurationOption(raw) {
-            switch duration {
-            case .indefinite:
-                url += "?duration=indefinitely"
-            case .seconds(let seconds):
-                url += "?minutes=\(String(format: "%.4f", seconds / 60))"
-            }
+        if sub != "off", let raw = request.options["duration"] {
+            if raw == "indefinitely" { url += "?duration=indefinitely" }
+            else if let seconds = Double(raw) { url += "?minutes=\(String(format: "%.4f", seconds / 60))" }
         }
-
-        do {
-            try global.dependencies.openURL(url, remaining(until: deadline))
-        } catch {
-            return fail(
-                command: "awake",
-                code: .failed,
-                message: "Could not run the URL fallback: \(error.localizedDescription)",
-                hint: nil,
-                json: global.json,
-                io: io
-            )
+        do { try global.dependencies.openURL(url, ControlSocketAddress.remaining(until: deadline)) }
+        catch {
+            return fail(command: "awake", code: .failed, message: "Could not run the URL fallback: \(error.localizedDescription)",
+                        hint: nil, json: global.json, io: io)
         }
-
-        let response = ControlResponse(
-            command: "awake",
-            ok: true,
-            text: [
-                "Sent the request through Geraldine's URL handler.",
-                "This build has no control socket, so the result could not be confirmed."
-            ],
+        return emit(ControlResponse(
+            command: "awake", ok: true,
+            text: ["Sent the request through Geraldine's URL handler.",
+                   "This build has no control socket, so the result could not be confirmed."],
             result: .object(["method": .string("url"), "url": .string(url)]),
             warnings: ["No control socket; the URL fallback cannot report the resulting state."]
-        )
-        return emit(response, json: global.json, io: io)
+        ), json: global.json, io: io)
     }
 
-    // MARK: - Settings
+    // MARK: - Batch
 
-    private static func runSettings(arguments: [String], global: GlobalOptions, io: CommandLineIO) -> Int32 {
-        guard let sub = arguments.first else {
-            return usageFailure(command: "settings", hint: "Use `geraldine settings list|get|set`.", json: global.json, io: io)
+    private static func parseBatchLine(_ line: String, onto base: GlobalOptions) throws -> GlobalOptions {
+        guard let words = try? ControlCoding.decoder.decode([String].self, from: Data(line.utf8)) else {
+            throw UsageError("Each batch line must be a JSON array of command-line arguments, such as [\"stats\",\"cpu\"].")
         }
-        switch sub {
-        case "list":
-            guard arguments.count == 1 else {
-                return usageFailure(command: "settings", hint: "settings list takes no arguments.", json: global.json, io: io)
-            }
-            return performRemote(command: "settings", arguments: ["list"], options: [:], global: global, io: io)
+        if words.contains(where: { $0 == "--socket" || $0.hasPrefix("--socket=") }) {
+            throw UsageError("Pass --socket to batch itself; every line shares its connection.")
+        }
+        let lineGlobal = try parseGlobal(words, onto: base)
+        if lineGlobal.arguments.first == "batch"
+            || lineGlobal.arguments.first == "stats" && lineGlobal.arguments.contains(where: { $0 == "--watch" || $0.hasPrefix("--watch=") }) {
+            throw UsageError("batch lines cannot nest batch or use stats --watch.")
+        }
+        return lineGlobal
+    }
 
-        case "get":
-            guard arguments.count == 2, SettingsCatalog.definition(for: arguments[1]) != nil else {
-                return usageFailure(command: "settings", hint: "settings get needs a known key; run `geraldine settings list`.", json: global.json, io: io)
-            }
-            return performRemote(command: "settings", arguments: ["get", arguments[1]], options: [:], global: global, io: io)
+    private static func isParallelSafe(_ lineGlobal: GlobalOptions) -> Bool {
+        guard !lineGlobal.launch else { return false }
+        if lineGlobal.version || lineGlobal.help { return true }
+        let first = lineGlobal.arguments.first ?? "status"
+        if parallelSafeCommands.contains(first) { return true }
+        let rest = lineGlobal.arguments.dropFirst()
+        switch first {
+        case "usage": return !rest.contains { $0 == "--refresh" || $0.hasPrefix("--refresh=") }
+        case "settings": return rest.first == "list" || rest.first == "get"
+        case "widgets": return rest.first == "list"
+        default: return false
+        }
+    }
 
-        case "set":
-            guard arguments.count == 3,
-                  let definition = SettingsCatalog.definition(for: arguments[1]) else {
-                return usageFailure(command: "settings", hint: "settings set needs a known key and a value.", json: global.json, io: io)
-            }
-            guard !definition.readOnly else {
-                return usageFailure(command: "settings", hint: "\"\(definition.key)\" is read-only.", json: global.json, io: io)
-            }
-            let raw = arguments[2]
-            do {
-                _ = try SettingsCatalog.parse(raw, for: definition)
-            } catch {
-                return usageFailure(command: "settings", hint: error.localizedDescription, json: global.json, io: io)
-            }
-            return performRemote(
-                command: "settings",
-                arguments: ["set", definition.key, raw],
-                options: [:],
-                global: global,
-                io: io
-            )
-
+    private static func runBatch(arguments: [String], global: GlobalOptions, io: CommandLineIO) -> Int32 {
+        let parallel: Bool
+        switch arguments {
+        case []: parallel = false
+        case ["--parallel"]: parallel = true
         default:
-            return usageFailure(command: "settings", hint: "Unknown settings subcommand \"\(sub)\".", json: global.json, io: io)
+            return usageFailure(command: "batch", hint: "batch accepts only an optional --parallel flag and reads one JSON argument array per stdin line.",
+                                json: global.json, io: io)
         }
+        var base = global
+        base.json = true
+        if !parallel {
+            let exchange = global.dependencies.openSession?(global.socketURL)
+            if let exchange { base.dependencies.send = { request, _, timeout in try exchange(request, timeout) } }
+            let lineIO = CommandLineIO(out: io.out, err: io.out, isTTY: false)
+            var status: Int32 = 0
+            while let line = global.dependencies.readLine() {
+                guard !line.allSatisfy(\.isWhitespace) else { continue }
+                let code: Int32
+                do { code = execute(try parseBatchLine(line, onto: base), io: lineIO) }
+                catch { code = fail(command: "batch", code: .usage, message: error.localizedDescription, hint: nil, json: true, io: lineIO) }
+                if status == 0 { status = code }
+            }
+            return status
+        }
+
+        let pool = SessionPool(limit: batchMaxParallelism, socketURL: global.socketURL, dependencies: global.dependencies)
+        defer { pool.closeAll() }
+        base.dependencies.send = { request, url, timeout in try pool.send(request, to: url, timeout: timeout) }
+        let emitter = OrderedBatchEmitter(write: io.out)
+        let semaphore = DispatchSemaphore(value: batchMaxParallelism)
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "com.vincent.geraldine.cli-batch", qos: .userInitiated, attributes: .concurrent)
+        var nextIndex = 0
+
+        let emitCaptured: @Sendable (Int, (CommandLineIO) -> Int32) -> Void = { index, body in
+            let capture = LineCapture()
+            let code = body(capture.io)
+            emitter.complete(index: index, output: capture.text, code: code)
+        }
+
+        while let line = global.dependencies.readLine() {
+            guard !line.allSatisfy(\.isWhitespace) else { continue }
+            let index = nextIndex; nextIndex += 1
+            let lineGlobal: GlobalOptions
+            do {
+                lineGlobal = try parseBatchLine(line, onto: base)
+            } catch {
+                emitCaptured(index) {
+                    fail(command: "batch", code: .usage, message: error.localizedDescription, hint: nil, json: true, io: $0)
+                }
+                continue
+            }
+            if isParallelSafe(lineGlobal) {
+                let boxed = UncheckedBox(value: lineGlobal)
+                semaphore.wait()
+                group.enter()
+                queue.async {
+                    defer { semaphore.signal(); group.leave() }
+                    emitCaptured(index) { execute(boxed.value, io: $0) }
+                }
+            } else {
+                group.wait()
+                emitCaptured(index) { execute(lineGlobal, io: $0) }
+            }
+        }
+        group.wait()
+        return emitter.exitCode
     }
 
-    private static func runSettingsLocally(
-        arguments: [String],
-        appRunning: Bool,
-        json: Bool,
-        io: CommandLineIO
-    ) -> Int32 {
+    // MARK: - Offline fallbacks
+
+    private static func runSettingsLocally(arguments: [String], appRunning: Bool, json: Bool, io: CommandLineIO) -> Int32 {
         let reader = SettingsReader(appRunning: appRunning)
         let note = appRunning
             ? "Geraldine is running, but its control socket is unavailable. Showing saved preferences."
             : "Geraldine is not running. Showing saved preferences; changes need the app."
-
-        if arguments.first == "get" {
-            guard arguments.count == 2, let definition = SettingsCatalog.definition(for: arguments[1]) else {
+        switch arguments.first {
+        case "get":
+            guard let definition = SettingsCatalog.definition(for: arguments[1]) else {
                 return usageFailure(command: "settings", hint: "settings get needs a known key; run `geraldine settings list`.", json: json, io: io)
             }
             let value = reader.value(for: definition)
-            let response = ControlResponse(
-                command: "settings",
-                ok: true,
+            return emit(ControlResponse(command: "settings", ok: true,
                 text: ["\(definition.key) = \(value?.displayString ?? "(app is required)")", note],
-                result: .object([
-                    "appRunning": .bool(appRunning),
-                    "key": .string(definition.key),
-                    "value": value ?? .null,
-                    "requiresRunningApp": .bool(definition.requiresRunningApp)
-                ])
-            )
-            return emit(response, json: json, io: io)
-        }
-
-        if arguments.first == "set" {
-            return fail(
-                command: "settings",
-                code: .notRunning,
-                message: appRunning
-                    ? "Geraldine is running, but its control socket is unavailable."
-                    : "Geraldine is not running.",
-                hint: "Changes need the app; run `geraldine settings list` to read saved values.",
-                json: json,
-                io: io
-            )
-        }
-        guard arguments == ["list"] else {
-            return usageFailure(command: "settings", hint: "Use `geraldine settings list|get|set`.", json: json, io: io)
-        }
-        let snapshot = reader.snapshot()
-        var lines = [note]
-        var resultSettings: [String: JSONValue] = [:]
-        for definition in SettingsCatalog.definitions {
-            let value = snapshot[definition.key]
-            resultSettings[definition.key] = value ?? .null
-            lines.append("\(definition.key) = \(value?.displayString ?? "(app is required)")")
-        }
-        let response = ControlResponse(
-            command: "settings",
-            ok: true,
-            text: lines,
-            result: .object([
-                "appRunning": .bool(appRunning),
-                "settings": .object(resultSettings)
-            ])
-        )
-        return emit(response, json: json, io: io)
-    }
-
-    // MARK: - Doctor
-
-    private static func runDoctor(rest: [String], global: GlobalOptions, io: CommandLineIO) -> Int32 {
-        guard rest.isEmpty else {
-            return usageFailure(command: "doctor", hint: "doctor takes no arguments.", json: global.json, io: io)
-        }
-        return performRemote(command: "doctor", arguments: [], options: [:], global: global, io: io)
-    }
-
-    private static func runLocalDoctor(global: GlobalOptions, io: CommandLineIO, appError: Error?) -> Int32 {
-        var checks: [DoctorCheck] = []
-        let appRunning = global.dependencies.isAppRunning()
-        checks.append(DoctorCheck(
-            name: "Geraldine",
-            status: appRunning ? "ok" : "fail",
-            detail: appRunning ? "The app process is running." : "The app process is not running."
-        ))
-
-        let socketPath = global.socketURL.path
-        var socketStatus = "fail"
-        var socketDetail = "No socket at \(socketPath)."
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: socketPath) {
-            let mode = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
-            let type = attributes[.type] as? FileAttributeType
-            let owner = (attributes[.ownerAccountID] as? NSNumber)?.intValue
-            if type == .typeSocket, owner == Int(geteuid()), mode == 0o600 {
-                socketStatus = "ok"
-                socketDetail = "Socket exists with mode \(String(mode, radix: 8)) and the current owner."
-            } else {
-                socketDetail = "A file exists but is not an owned socket (mode \(String(mode, radix: 8)))."
+                result: .object(["appRunning": .bool(appRunning), "key": .string(definition.key), "value": value ?? .null,
+                                 "requiresRunningApp": .bool(definition.requiresRunningApp)])), json: json, io: io)
+        case "set":
+            return fail(command: "settings", code: .notRunning,
+                        message: appRunning ? "Geraldine is running, but its control socket is unavailable." : "Geraldine is not running.",
+                        hint: "Changes need the app; run `geraldine settings list` to read saved values.", json: json, io: io)
+        default:
+            let snapshot = reader.snapshot()
+            var settings: [String: JSONValue] = [:]
+            var lines = [note]
+            for definition in SettingsCatalog.definitions {
+                settings[definition.key] = snapshot[definition.key] ?? .null
+                lines.append("\(definition.key) = \(snapshot[definition.key]?.displayString ?? "(app is required)")")
             }
+            return emit(ControlResponse(command: "settings", ok: true, text: lines,
+                result: .object(["appRunning": .bool(appRunning), "settings": .object(settings)])), json: json, io: io)
         }
-        if appRunning, socketStatus != "ok" { socketStatus = "fail" }
-        if !appRunning, socketStatus != "ok" { socketStatus = "warn" }
-        checks.append(DoctorCheck(name: "Control socket", status: socketStatus, detail: socketDetail))
+    }
 
-        if let appError, appRunning {
-            checks.append(DoctorCheck(name: "Control handshake", status: "fail", detail: appError.localizedDescription))
-        }
-
+    private static func runLocalDoctor(global: GlobalOptions, io: CommandLineIO, appError: Error) -> Int32 {
+        let appRunning = global.dependencies.isAppRunning()
+        let socketPath = global.socketURL.path
+        let socket = DoctorCheck.socketFile(at: socketPath)
+        var checks = [
+            DoctorCheck(name: "Geraldine", status: appRunning ? "ok" : "fail",
+                        detail: appRunning ? "The app process is running." : "The app process is not running."),
+            DoctorCheck(name: "Control socket", status: socket?.owned == true ? "ok" : appRunning ? "fail" : "warn",
+                        detail: socket.map { $0.owned
+                            ? "Socket exists with mode \(String($0.mode, radix: 8)) and the current owner."
+                            : "A file exists but is not an owned socket (mode \(String($0.mode, radix: 8)))." } ?? "No socket at \(socketPath).")
+        ]
+        if appRunning { checks.append(DoctorCheck(name: "Control handshake", status: "fail", detail: appError.localizedDescription)) }
         let diagnostics = cliDiagnostics(global: global, appIdentity: nil)
         checks += diagnostics.checks
-
-        var resultFields: [String: JSONValue] = [
-            "appRunning": .bool(appRunning),
-            "checks": .array(checks.map { check in
-                .object([
-                    "name": .string(check.name),
-                    "status": .string(check.status),
-                    "detail": .string(check.detail)
-                ])
-            })
-        ]
-        resultFields.merge(diagnostics.fields) { _, local in local }
-        let result = JSONValue.object(resultFields)
-        let text = checks.map { check in
-            "[\(check.status.uppercased())] \(check.name): \(check.detail)"
-        }
-        let controlReady = appRunning && socketStatus == "ok" && appError == nil
-        let response = ControlResponse(
-            command: "doctor",
-            ok: controlReady,
-            text: text,
-            result: result,
-            error: controlReady
-                ? nil
-                : ControlErrorPayload(
-                    code: .notRunning,
-                    message: appRunning
-                        ? "Geraldine is running but the control socket is not ready."
-                        : "Geraldine is not running.",
-                    hint: appRunning
-                        ? "Reopen Geraldine from a build that includes the command line."
-                        : "Open Geraldine, or rerun with --launch."
-                )
-        )
-        return emit(response, json: global.json, io: io)
+        var fields: [String: JSONValue] = ["appRunning": .bool(appRunning), "checks": .array(checks.map(\.json))]
+        fields.merge(diagnostics.fields) { _, local in local }
+        return emit(ControlResponse(
+            command: "doctor", ok: false, text: checks.map(\.line), result: .object(fields),
+            error: ControlErrorPayload(
+                code: .notRunning,
+                message: appRunning ? "Geraldine is running but the control socket is not ready." : "Geraldine is not running.",
+                hint: appRunning ? "Reopen Geraldine from a build that includes the command line." : "Open Geraldine, or rerun with --launch.")
+        ), json: global.json, io: io)
     }
 
     private static func cliDiagnostics(global: GlobalOptions, appIdentity: JSONValue?) -> CLIDiagnostics {
-        CLIDiagnostics(executableURL: global.dependencies.executableURL(),
-                       installedAppURL: global.dependencies.installedAppURL(),
+        CLIDiagnostics(executableURL: global.dependencies.executableURL(), installedAppURL: global.dependencies.installedAppURL(),
                        environment: global.environment, appIdentity: appIdentity)
     }
 
@@ -878,21 +575,16 @@ public enum GeraldineCommandLine {
         var fields = response.result?.objectValue ?? [:]
         let diagnostics = cliDiagnostics(global: global, appIdentity: fields["app"])
         let localNames = Set(diagnostics.checks.map(\.name))
-        // PATH belongs to the caller's environment, not the menu-bar process.
-        var checks = (fields["checks"]?.arrayValue ?? []).filter {
-            !localNames.contains($0["name"]?.stringValue ?? "")
-        }
-        checks += diagnostics.checks.map {
-            .object(["name": .string($0.name), "status": .string($0.status), "detail": .string($0.detail)])
-        }
+        let checks = (fields["checks"]?.arrayValue ?? []).filter { !localNames.contains($0["name"]?.stringValue ?? "") }
+            + diagnostics.checks.map(\.json)
         fields.merge(diagnostics.fields) { _, local in local }
-        fields["appRunning"] = .bool(true) // a validated handshake, not a process-name guess
+        fields["appRunning"] = .bool(true)
         fields["checks"] = .array(checks)
         response.result = .object(fields)
         response.text = checks.compactMap { check in
             guard let name = check["name"]?.stringValue, let status = check["status"]?.stringValue,
                   let detail = check["detail"]?.stringValue else { return nil }
-            return "[\(status.uppercased())] \(name): \(detail)"
+            return DoctorCheck(name: name, status: status, detail: detail).line
         }
         if diagnostics.identityMismatch, response.ok {
             response.ok = false
@@ -901,92 +593,49 @@ public enum GeraldineCommandLine {
         return emit(response, json: global.json, io: io)
     }
 
-    // MARK: - Catalog / install
-
-    private static func runCommands(json: Bool, io: CommandLineIO) -> Int32 {
-        let result = JSONValue.object([
-            "schemaVersion": .int(ControlProtocol.schemaVersion),
-            "protocolVersion": .int(ControlProtocol.version),
-            "commands": CommandCatalog.jsonValue
-        ])
-        let lines = CommandCatalog.commands.map { command in
-            let app = command.needsRunningApp ? "app" : "local"
-            return "\(command.name)  [\(app)]  \(command.summary)"
-        }
-        let response = ControlResponse(command: "commands", ok: true, text: lines, result: result)
-        return emit(response, json: json, io: io)
-    }
+    // MARK: - Install
 
     private static func runInstallCLI(arguments: [String], global: GlobalOptions, io: CommandLineIO) -> Int32 {
-        var destinationDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/bin", isDirectory: true)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var directory = home.appendingPathComponent(".local/bin", isDirectory: true)
         var index = 0
         while index < arguments.count {
-            if arguments[index] == "--dir", index + 1 < arguments.count,
-               !arguments[index + 1].isEmpty, !arguments[index + 1].hasPrefix("-"), !arguments[index + 1].utf8.contains(0) {
-                var path = arguments[index + 1]
-                if path == "~" {
-                    path = FileManager.default.homeDirectoryForCurrentUser.path
-                } else if path.hasPrefix("~/") {
-                    path = FileManager.default.homeDirectoryForCurrentUser
-                        .appendingPathComponent(String(path.dropFirst(2))).path
-                }
-                destinationDirectory = URL(fileURLWithPath: path, isDirectory: true)
-                index += 2
-            } else {
+            let path = index + 1 < arguments.count ? arguments[index + 1] : ""
+            guard arguments[index] == "--dir", !path.isEmpty, !path.hasPrefix("-"), !path.utf8.contains(0) else {
                 return usageFailure(command: "install-cli", hint: "Use `geraldine install-cli [--dir DIR]`.", json: global.json, io: io)
             }
+            let expanded = path == "~" ? home.path : path.hasPrefix("~/") ? home.appendingPathComponent(String(path.dropFirst(2))).path : path
+            directory = URL(fileURLWithPath: expanded, isDirectory: true)
+            index += 2
         }
-
         guard let source = global.dependencies.executableURL()?.resolvingSymlinksInPath() else {
-            return fail(command: "install-cli", code: .failed, message: "Could not locate the running geraldine executable.", hint: nil, json: global.json, io: io)
+            return fail(command: "install-cli", code: .failed, message: "Could not locate the running geraldine executable.",
+                        hint: nil, json: global.json, io: io)
         }
-        let destination = destinationDirectory.appendingPathComponent("geraldine")
-        do {
-            try CLIInstaller.install(source: source, directory: destinationDirectory)
-        } catch {
-            return fail(
-                command: "install-cli",
-                code: .failed,
-                message: "Could not install the CLI at \(destination.path): \(error.localizedDescription)",
-                hint: "Choose a writable directory with --dir. Existing unrelated files and links are preserved.",
-                json: global.json,
-                io: io
-            )
+        let destination = directory.appendingPathComponent("geraldine")
+        do { try CLIInstaller.install(source: source, directory: directory) }
+        catch {
+            return fail(command: "install-cli", code: .failed,
+                        message: "Could not install the CLI at \(destination.path): \(error.localizedDescription)",
+                        hint: "Choose a writable directory with --dir. Existing unrelated files and links are preserved.",
+                        json: global.json, io: io)
         }
-
-        let onPath = (global.environment["PATH"] ?? "")
-            .split(separator: ":")
-            .contains { $0 == destinationDirectory.path }
-        let response = ControlResponse(
-            command: "install-cli",
-            ok: true,
-            text: [
-                "Linked geraldine at \(destination.path) to \(source.path).",
-                onPath
-                    ? "The directory is already on PATH."
-                    : "Add \(destinationDirectory.path) to PATH to run `geraldine` from anywhere."
-            ],
-            result: .object([
-                "installed": .bool(true),
-                "path": .string(destination.path),
-                "source": .string(source.path),
-                "onPath": .bool(onPath)
-            ])
-        )
-        return emit(response, json: global.json, io: io)
+        let onPath = (global.environment["PATH"] ?? "").split(separator: ":").contains { $0 == directory.path }
+        return emit(ControlResponse(
+            command: "install-cli", ok: true,
+            text: ["Linked geraldine at \(destination.path) to \(source.path).",
+                   onPath ? "The directory is already on PATH." : "Add \(directory.path) to PATH to run `geraldine` from anywhere."],
+            result: .object(["installed": .bool(true), "path": .string(destination.path),
+                             "source": .string(source.path), "onPath": .bool(onPath)])
+        ), json: global.json, io: io)
     }
 
     fileprivate static func currentExecutable() -> URL? {
         let first = ProcessInfo.processInfo.arguments.first ?? ""
-        if first.contains("/") {
-            return URL(fileURLWithPath: first).resolvingSymlinksInPath()
-        }
+        if first.contains("/") { return URL(fileURLWithPath: first).resolvingSymlinksInPath() }
         for directory in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
             let candidate = URL(fileURLWithPath: String(directory)).appendingPathComponent(first)
-            if FileManager.default.isExecutableFile(atPath: candidate.path) {
-                return candidate.resolvingSymlinksInPath()
-            }
+            if FileManager.default.isExecutableFile(atPath: candidate.path) { return candidate.resolvingSymlinksInPath() }
         }
         return nil
     }
@@ -997,61 +646,31 @@ public enum GeraldineCommandLine {
     private static func emit(_ response: ControlResponse, json: Bool, io: CommandLineIO) -> Int32 {
         if json {
             let output = response.encodedOutput()
-            writeLine(output.line, to: output.response.ok ? io.out : io.err)
+            writeLine(String(decoding: output.data, as: UTF8.self), to: output.response.ok ? io.out : io.err)
             return output.response.exitCode
-        } else {
-            emitHuman(response, io: io)
         }
-        return response.exitCode
-    }
-
-    private static func emitHuman(_ response: ControlResponse, io: CommandLineIO) {
         if let text = response.text, !text.isEmpty {
-            for line in text { writeLine(line, io: io) }
+            for line in text { writeLine(line, to: io.out) }
         } else if let result = response.result, let rendered = JSONValue.encodeLine(result) {
-            writeLine(rendered, io: io)
+            writeLine(rendered, to: io.out)
         }
-        for warning in response.warnings {
-            writeLine("warning: \(warning)", to: io.err)
-        }
+        for warning in response.warnings { writeLine("warning: \(warning)", to: io.err) }
         if !response.ok, let error = response.error {
             writeLine("error: \(error.message)", to: io.err)
             if let hint = error.hint { writeLine("hint: \(hint)", to: io.err) }
         }
+        return response.exitCode
     }
 
-    private static func fail(
-        command: String,
-        code: ControlErrorCode,
-        message: String,
-        hint: String?,
-        json: Bool,
-        io: CommandLineIO
-    ) -> Int32 {
-        let response = ControlResponse.localFailure(command: command, code: code, message: message, hint: hint)
-        return emit(response, json: json, io: io)
+    private static func fail(command: String, code: ControlErrorCode, message: String, hint: String?, json: Bool, io: CommandLineIO) -> Int32 {
+        emit(ControlResponse.localFailure(command: command, code: code, message: message, hint: hint), json: json, io: io)
     }
 
     private static func usageFailure(command: String, hint: String?, json: Bool, io: CommandLineIO) -> Int32 {
-        let usage = CommandCatalog.command(named: command).map { "usage: \($0.usage)" }
-        let response = ControlResponse(
-            command: command,
-            ok: false,
-            text: usage.map { [$0] },
-            error: ControlErrorPayload(code: .usage, message: hint ?? "Invalid command arguments.", hint: usage)
-        )
-        return emit(response, json: json, io: io)
+        emit(ControlResponse.usageFailure(command: command, message: hint), json: json, io: io)
     }
 
-    private static func writeLine(_ text: String, io: CommandLineIO) {
-        io.out(text)
-        io.out("\n")
-    }
-
-    private static func writeLine(_ text: String, to sink: @Sendable (String) -> Void) {
-        sink(text)
-        sink("\n")
-    }
+    private static func writeLine(_ text: String, to sink: @Sendable (String) -> Void) { sink(text + "\n") }
 
     // MARK: - Help
 
@@ -1063,7 +682,7 @@ public enum GeraldineCommandLine {
       (no command means status)
 
     CORE
-      status                     App, Keep Awake, assertions, and vitals
+      status [--fresh]           App, Keep Awake, assertions, and vitals
       awake on|off|toggle        Keep Awake control
       stay-active on|off|delay   Idle activity simulation
       settings list|get|set      Typed, live, persisted settings
@@ -1076,11 +695,12 @@ public enum GeraldineCommandLine {
       open [page]                Navigate the main window
       doctor                     Diagnose the CLI and app
 
-    READ-ONLY SCANS
+    READ-ONLY SCANS (optional --cached [--max-age SECONDS])
       cleanup scan | large-files scan | storage scan
       smart-care scan | privacy scan | uninstaller list | login-items list
 
     MORE
+      batch [--parallel]         Many commands over kept-alive connections, NDJSON out
       commands --json            Machine-readable command catalog
       install-cli [--dir DIR]    Symlink the helper into ~/.local/bin
       geraldine <command> --help
@@ -1089,58 +709,30 @@ public enum GeraldineCommandLine {
     3 app not running, 4 permission missing.
     """
 
-    private static func help(for name: String) -> String {
-        guard let definition = CommandCatalog.command(named: name) else {
-            return "Unknown command \"\(name)\".\n\n\(overview)"
-        }
+    private static let needs = [
+        "settings": "list/get can read saved preferences offline on the default endpoint; set and virtual settings need Geraldine running",
+        "doctor": "A working socket for complete checks; offline diagnostics report unavailable control",
+        "batch": "Whatever each line's command needs; app lines reuse kept-alive connections (one by default, up to 8 with --parallel)"
+    ]
+
+    private static func help(for definition: CommandDefinition) -> String {
         var lines = [
-            "geraldine \(definition.name)",
-            "",
-            definition.summary,
-            "",
-            "USAGE",
-            "  \(definition.usage)",
-            "",
-            "NEEDS",
-            "  \(definition.name == "settings" ? "list/get can read saved preferences offline on the default endpoint; set and virtual settings need Geraldine running" : definition.name == "doctor" ? "A working socket for complete checks; offline diagnostics report unavailable control" : definition.needsRunningApp ? "Geraldine running" : "No app required")"
+            "geraldine \(definition.name)", "", definition.summary, "", "USAGE", "  \(definition.usage)", "", "NEEDS",
+            "  \(needs[definition.name] ?? (definition.needsRunningApp ? "Geraldine running" : "No app required"))"
         ]
-        if !definition.subcommands.isEmpty {
-            lines.append("")
-            lines.append("SUBCOMMANDS")
-            lines.append("  \(definition.subcommands.joined(separator: " | "))")
-        }
+        if !definition.subcommands.isEmpty { lines += ["", "SUBCOMMANDS", "  \(definition.subcommands.joined(separator: " | "))"] }
         if !definition.arguments.isEmpty {
-            lines.append("")
-            lines.append("ARGUMENTS")
-            for argument in definition.arguments {
-                lines.append("  \(argument.name) (\(argument.type))\(argument.required ? "" : ", optional"): \(argument.description)")
-            }
+            lines += ["", "ARGUMENTS"] + definition.arguments.map { "  \($0.name) (\($0.type))\($0.required ? "" : ", optional"): \($0.description)" }
         }
-        if !definition.sideEffects.isEmpty {
-            lines.append("")
-            lines.append("SIDE EFFECTS")
-            for effect in definition.sideEffects { lines.append("  - \(effect)") }
-        }
-        lines.append("")
-        lines.append("Add --json for a stable machine-readable envelope.")
-        return lines.joined(separator: "\n")
+        if !definition.sideEffects.isEmpty { lines += ["", "SIDE EFFECTS"] + definition.sideEffects.map { "  - \($0)" } }
+        return (lines + ["", "Add --json for a stable machine-readable envelope."]).joined(separator: "\n")
     }
 
     private static func emitHelp(topic: String?, json: Bool, io: CommandLineIO) -> Int32 {
-        if let topic, CommandCatalog.command(named: topic) == nil {
-            return usageFailure(command: "help", hint: "Unknown command \"\(topic)\".", json: json, io: io)
-        }
-        let content = topic.map(help(for:)) ?? overview
+        let definition = topic.flatMap(CommandCatalog.command(named:))
+        if let topic, definition == nil { return usageFailure(command: "help", hint: "Unknown command \"\(topic)\".", json: json, io: io) }
+        let content = definition.map(help(for:)) ?? overview
         return emit(ControlResponse(command: "help", ok: true, text: [content],
-            result: .object(["topic": topic.map(JSONValue.string) ?? .null, "usage": .string(content)])),
-            json: json, io: io)
-    }
-}
-
-private extension CommandDefinition {
-    /// Commands whose definition exists for discoverability but which are
-    /// resolved locally or need special handling.
-    var readOnlyUnavailable: Bool {
-        name == "commands" || name == "install-cli" || name == "help"
+            result: .object(["topic": topic.map(JSONValue.string) ?? .null, "usage": .string(content)])), json: json, io: io)
     }
 }

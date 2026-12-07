@@ -3,14 +3,10 @@ import Combine
 import os
 import Sparkle
 
-/// `log stream --predicate 'subsystem == "com.vincent.geraldine" AND category == "updates"'`
 private let updateLog = Logger(subsystem: "com.vincent.geraldine", category: "updates")
 
-/// Geraldine's own updates. Sparkle checks the signed feed named in Info.plist,
-/// verifies the feed and each archive against the bundled public key, and
-/// installs. Automatic updates download in the background and restart
-/// Geraldine only when no window or menu is in use, carrying a running Keep
-/// Awake session (and Stay Active within it) across the restart.
+/// Geraldine's Sparkle updater: verifies the signed feed/archive and restarts
+/// automatically only when no window or menu is active, carrying Keep Awake.
 @MainActor
 final class AppUpdateController: NSObject, ObservableObject {
     @Published private(set) var activity: AppUpdateActivity = .idle
@@ -28,7 +24,6 @@ final class AppUpdateController: NSObject, ObservableObject {
     private let build: BuildInfo
     private var updater: SPUUpdater?
     private var userDriver: SPUStandardUserDriver?
-    /// Sparkle's handler for installing a staged update and relaunching now.
     private var stagedInstall: (() -> Void)?
     private var installContext: () -> AppUpdateInstallContext = {
         AppUpdateInstallContext(mainWindowPresented: false, menuBarPopoverVisible: false, keepAwakePaused: false)
@@ -52,24 +47,17 @@ final class AppUpdateController: NSObject, ObservableObject {
 
     var isEnabled: Bool { configuration.isEnabled }
     var isRunning: Bool { updater != nil }
+    var isReadyToRestart: Bool { stagedInstall != nil }
+    var canStartUserCheck: Bool { updater != nil && (canCheckForUpdates || stagedInstall != nil) }
 
     var statusText: AppUpdateStatusText {
-        AppUpdatePresentation.status(AppUpdatePresentation.Input(
-            isEnabled: isEnabled,
-            startupError: startupError,
-            activity: activity,
-            lastCheck: lastCheck,
-            lastError: lastError,
-            automaticallyChecks: automaticallyChecks,
-            automaticallyInstalls: automaticallyInstalls,
-            blockers: blockers,
-            outcome: relaunchOutcome
+        AppUpdatePresentation.status(.init(
+            isEnabled: isEnabled, startupError: startupError, activity: activity,
+            lastCheck: lastCheck, lastError: lastError, automaticallyChecks: automaticallyChecks,
+            automaticallyInstalls: automaticallyInstalls, blockers: blockers, outcome: relaunchOutcome
         ))
     }
 
-    /// Surfaces outside Settings (sidebar, menu bar panel) only speak up when
-    /// there is something to act on. With automatic installs on, a found update
-    /// is already on its way, so it appears once it is ready.
     var actionableRelease: AppUpdateRelease? {
         switch activity {
         case .ready(let release): return release
@@ -78,22 +66,12 @@ final class AppUpdateController: NSObject, ObservableObject {
         }
     }
 
-    var isReadyToRestart: Bool { stagedInstall != nil }
-
-    /// The menu command and Settings button: a staged update answers a check
-    /// with its restart offer, so it stays available while Sparkle is busy.
-    var canStartUserCheck: Bool { updater != nil && (canCheckForUpdates || stagedInstall != nil) }
-
     // MARK: - Lifecycle
 
-    /// Reads, once, what the previous process left before an update restarted it.
     func consumeRelaunchHandoff(now: Date = Date()) -> AppUpdateRelaunchHandoff? {
         guard let handoff = handoffStore.consume(now: now, bootTime: SystemBoot.time()) else { return nil }
         relaunchOutcome = AppUpdateRelaunchOutcome(
-            handoff: handoff,
-            runningVersion: build.version,
-            runningBuild: build.bundleVersion,
-            now: now
+            handoff: handoff, runningVersion: build.version, runningBuild: build.bundleVersion, now: now
         )
         updateLog.notice("Relaunched after an update from build \(handoff.fromBuild, privacy: .public) as build \(self.build.bundleVersion, privacy: .public); Keep Awake session carried: \(handoff.keepAwake != nil, privacy: .public)")
         return handoff
@@ -122,53 +100,43 @@ final class AppUpdateController: NSObject, ObservableObject {
         syncSettings()
 
         previousContext = installContext()
-        // @Published delivers in willSet; read the context after the change lands.
+        // @Published delivers in willSet; read context on the next main turn.
         self.contextChanges = contextChanges
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.contextDidChange() }
     }
 
     func stop() {
-        retryTimer?.invalidate()
-        retryTimer = nil
+        cancelRetry()
         contextChanges = nil
         observations.removeAll()
     }
 
     // MARK: - User actions
 
-    /// Menu, ⌘K, and Settings. Shows Sparkle's own check, or offers the
-    /// restart for an update that is already downloaded.
     func checkForUpdates() {
         guard let updater else { return }
-        if stagedInstall != nil {
-            confirmRestart()
-            return
-        }
+        if stagedInstall != nil { confirmRestart(); return }
         lastError = nil
         NSApp.activate(ignoringOtherApps: true)
         updater.checkForUpdates()
     }
 
-    /// The explicit "Restart To Update" control.
     func restartToUpdate() {
-        guard stagedInstall != nil else {
-            checkForUpdates()
-            return
-        }
-        installStagedUpdate()
+        if stagedInstall != nil { installStagedUpdate() } else { checkForUpdates() }
     }
 
     func setAutomaticallyChecks(_ enabled: Bool) {
-        guard let updater else { return }
-        updater.automaticallyChecksForUpdates = enabled
-        syncSettings()
-        evaluateStagedInstall()
+        mutateUpdater { $0.automaticallyChecksForUpdates = enabled }
     }
 
     func setAutomaticallyInstalls(_ enabled: Bool) {
+        mutateUpdater { $0.automaticallyDownloadsUpdates = enabled }
+    }
+
+    private func mutateUpdater(_ apply: (SPUUpdater) -> Void) {
         guard let updater else { return }
-        updater.automaticallyDownloadsUpdates = enabled
+        apply(updater)
         syncSettings()
         evaluateStagedInstall()
     }
@@ -253,7 +221,6 @@ final class AppUpdateController: NSObject, ObservableObject {
             if response == .alertFirstButtonReturn {
                 self.installStagedUpdate()
             } else {
-                // "Later" counts as using Geraldine: no restart straight after it.
                 self.lastInteraction = Date()
                 self.evaluateStagedInstall()
             }
@@ -265,33 +232,25 @@ final class AppUpdateController: NSObject, ObservableObject {
         }
     }
 
-    /// Only a relaunch writes the handoff. Installing on quit must not carry a
-    /// Keep Awake session the person ended by quitting.
     private func saveHandoff(target: AppUpdateRelease?) {
         handoffStore.save(AppUpdateRelaunchHandoff(
-            createdAt: Date(),
-            bootTime: SystemBoot.time(),
-            fromVersion: build.version,
-            fromBuild: build.bundleVersion,
-            target: target,
-            keepAwake: keepAwakeHandoff()
+            createdAt: Date(), bootTime: SystemBoot.time(),
+            fromVersion: build.version, fromBuild: build.bundleVersion,
+            target: target, keepAwake: keepAwakeHandoff()
         ))
     }
 
     // MARK: - Sparkle state
 
     private func observe(_ updater: SPUUpdater) {
-        observations = [
-            updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.syncSettings() }
-            },
-            updater.observe(\.automaticallyChecksForUpdates, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.syncSettings() }
-            },
-            updater.observe(\.automaticallyDownloadsUpdates, options: [.new]) { [weak self] _, _ in
+        let keyPaths: [KeyPath<SPUUpdater, Bool>] = [
+            \.canCheckForUpdates, \.automaticallyChecksForUpdates, \.automaticallyDownloadsUpdates
+        ]
+        observations = keyPaths.map { keyPath in
+            updater.observe(keyPath, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in self?.syncSettings() }
             }
-        ]
+        }
     }
 
     private func syncSettings() {
@@ -306,14 +265,9 @@ final class AppUpdateController: NSObject, ObservableObject {
         AppUpdateRelease(version: item.displayVersionString, build: item.versionString)
     }
 
-    private static func isNoUpdate(_ error: Error) -> Bool {
-        let error = error as NSError
-        return error.domain == SUSparkleErrorDomain && error.code == Int(SUError.noUpdateError.rawValue)
-    }
-
-    private static func isCancellation(_ error: Error) -> Bool {
-        let error = error as NSError
-        return error.domain == SUSparkleErrorDomain && error.code == Int(SUError.installationCanceledError.rawValue)
+    private static func isSparkleError(_ error: Error, code: SUError) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == SUSparkleErrorDomain && nsError.code == Int(code.rawValue)
     }
 }
 
@@ -332,10 +286,8 @@ extension AppUpdateController: SPUUpdaterDelegate {
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) {
         lastError = nil
-        switch activity {
-        case .checking, .available: activity = .idle
-        default: break
-        }
+        if case .checking = activity { activity = .idle }
+        else if case .available = activity { activity = .idle }
     }
 
     func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
@@ -359,8 +311,6 @@ extension AppUpdateController: SPUUpdaterDelegate {
         activity = .ready(Self.release(item))
         updateLog.notice("Geraldine \(item.displayVersionString, privacy: .public) (\(item.versionString, privacy: .public)) is downloaded and verified")
         DispatchQueue.main.async { [weak self] in self?.evaluateStagedInstall() }
-        // Geraldine owns the reminder and the restart; Sparkle still installs
-        // on quit if that comes first.
         return true
     }
 
@@ -372,15 +322,14 @@ extension AppUpdateController: SPUUpdaterDelegate {
         saveHandoff(target: activity.release)
     }
 
-    func updater(_ updater: SPUUpdater,
-                 userDidMake choice: SPUUserUpdateChoice,
-                 forUpdate updateItem: SUAppcastItem,
-                 state: SPUUserUpdateState) {
+    func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice,
+                 forUpdate updateItem: SUAppcastItem, state: SPUUserUpdateState) {
         if choice == .skip, case .available = activity { activity = .idle }
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {
-        guard !Self.isNoUpdate(error), !Self.isCancellation(error) else { return }
+        guard !Self.isSparkleError(error, code: .noUpdateError),
+              !Self.isSparkleError(error, code: .installationCanceledError) else { return }
         lastError = (error as NSError).localizedDescription
         updateLog.error("Update failed: \(error.localizedDescription, privacy: .public)")
         switch activity {
@@ -397,20 +346,16 @@ extension AppUpdateController: SPUUpdaterDelegate {
 }
 
 extension AppUpdateController: @preconcurrency SPUStandardUserDriverDelegate {
-    /// Geraldine runs in the background. A scheduled check never opens a
-    /// window over someone's work; the sidebar, menu bar panel, and Settings
-    /// show the update until it is opened from there.
     var supportsGentleScheduledUpdateReminders: Bool { true }
 
     func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem,
-                                                              andInImmediateFocus immediateFocus: Bool) -> Bool {
+                                                             andInImmediateFocus immediateFocus: Bool) -> Bool {
         false
     }
 
     func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool,
                                                    forUpdate update: SUAppcastItem,
                                                    state: SPUUserUpdateState) {
-        guard !handleShowingUpdate else { return }
-        activity = .available(Self.release(update))
+        if !handleShowingUpdate { activity = .available(Self.release(update)) }
     }
 }

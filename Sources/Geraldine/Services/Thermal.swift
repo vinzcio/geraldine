@@ -1,5 +1,5 @@
-import SwiftUI
 import CThermal
+import SwiftUI
 
 enum Thermal {
     struct Sensor: Identifiable, Hashable, Sendable {
@@ -21,56 +21,46 @@ enum Thermal {
         var sensors: [Sensor]
         var available: Bool { cpu.isFinite && cpu > 0 }
 
-        static let empty = Reading(cpu: 0, cpuAverage: 0, cpuPeak: 0, hidCPUCandidateCount: 0, cpuSource: "Unavailable",
-                                   peak: 0, battery: nil, storage: nil, sensors: [])
+        static let empty = Reading(cpu: 0, cpuAverage: 0, cpuPeak: 0, hidCPUCandidateCount: 0,
+                                   cpuSource: "Unavailable", peak: 0, battery: nil, storage: nil, sensors: [])
     }
 
-    private static let smcSensorNamePrefix = "SMC "
-
-    private struct SMCSelection {
-        let temp: Double
-        let source: String
-    }
-
-    private static let cleanMyMacPrimarySMCKey = "TC0D"
-
-    private static let cleanMyMacAppleSiliconSMCKeys = [
-        "Tp00", "Tp01", "Tp02", "Tp04", "Tp05", "Tp06", "Tp08", "Tp09", "Tp0A",
-        "Tp0a", "Tp0b", "Tp0c", "Tp0C", "Tp0D", "Tp0E", "Tp0f", "Tp0g", "Tp0G",
-        "Tp0H", "Tp0I", "Tp0j", "Tp0k", "Tp0K", "Tp0L", "Tp0M", "Tp0O", "Tp0P",
-        "Tp0Q", "Tp0S", "Tp0T", "Tp0U", "Tp0W", "Tp0X", "Tp0Y", "Tp17", "Tp18",
-        "Tp1B", "Tp1C", "Tp1F", "Tp1G", "Tp1h", "Tp1i", "Tp1J", "Tp1K", "Tp1l",
-        "Tp1m", "Tp1N", "Tp1O", "Tp1p", "Tp1q", "Tp1t", "Tp1u", "Tp2H", "Tp2I"
+    private static let smcPrefix = "SMC "
+    private static let primarySMCKey = "TC0D"
+    private static let smcGroups: [(keys: [String], source: String)] = [
+        ([
+            "Tp00", "Tp01", "Tp02", "Tp04", "Tp05", "Tp06", "Tp08", "Tp09", "Tp0A",
+            "Tp0a", "Tp0b", "Tp0c", "Tp0C", "Tp0D", "Tp0E", "Tp0f", "Tp0g", "Tp0G",
+            "Tp0H", "Tp0I", "Tp0j", "Tp0k", "Tp0K", "Tp0L", "Tp0M", "Tp0O", "Tp0P",
+            "Tp0Q", "Tp0S", "Tp0T", "Tp0U", "Tp0W", "Tp0X", "Tp0Y", "Tp17", "Tp18",
+            "Tp1B", "Tp1C", "Tp1F", "Tp1G", "Tp1h", "Tp1i", "Tp1J", "Tp1K", "Tp1l",
+            "Tp1m", "Tp1N", "Tp1O", "Tp1p", "Tp1q", "Tp1t", "Tp1u", "Tp2H", "Tp2I"
+        ], "SMC Apple Silicon avg"),
+        (["TC0D", "TC0P", "TCAD", "TC0H", "TC0F", "TCAH", "TCBH"], "SMC fallback avg"),
+        (["TCDX"], "SMC final fallback avg")
     ]
-
-    private static let cleanMyMacFallbackAverageSMCKeys = [
-        "TC0D", "TC0P", "TCAD", "TC0H", "TC0F", "TCAH", "TCBH"
-    ]
-
-    private static let cleanMyMacFinalSMCFallbackKeys = ["TCDX"]
-
-    private static let cleanMyMacMaximumPlausibleSMC = 127.0
-    private static let cleanMyMacAverageThreshold = 20.0
+    private static let maxPlausibleSMC = 127.0
+    private static let smcAverageThreshold = 20.0
 
     static func read() -> Reading {
         let maxCount = 96, stride = 64
         var temps = [Double](repeating: 0, count: maxCount)
         var names = [CChar](repeating: 0, count: maxCount * stride)
-        let count = Int(thermal_read(&temps, &names, Int32(stride), Int32(maxCount)))
-
         var sensors: [Sensor] = []
-        appendSensors(count: count, temps: temps, names: names, stride: stride, into: &sensors)
 
-        var smcTemps = [Double](repeating: 0, count: maxCount)
-        var smcNames = [CChar](repeating: 0, count: maxCount * stride)
-        let smcCount = Int(smc_thermal_read(&smcTemps, &smcNames, Int32(stride), Int32(maxCount)))
-        appendSensors(count: smcCount, temps: smcTemps, names: smcNames, stride: stride, into: &sensors)
+        let hidCount = Int(thermal_read(&temps, &names, Int32(stride), Int32(maxCount)))
+        appendSensors(count: hidCount, temps: temps, names: names, stride: stride, into: &sensors)
+        let smcCount = Int(smc_thermal_read(&temps, &names, Int32(stride), Int32(maxCount)))
+        appendSensors(count: smcCount, temps: temps, names: names, stride: stride, into: &sensors)
 
         guard !sensors.isEmpty else { return .empty }
         return summarize(sensors)
     }
 
-    private static func appendSensors(count: Int, temps: [Double], names: [CChar], stride: Int, into sensors: inout [Sensor]) {
+    private static func appendSensors(count: Int, temps: [Double], names: [CChar], stride: Int,
+                                      into sensors: inout [Sensor]) {
+        guard count > 0 else { return }
+        sensors.reserveCapacity(sensors.count + count)
         names.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             for i in 0..<count {
@@ -81,94 +71,65 @@ enum Thermal {
     }
 
     static func summarize(_ sensors: [Sensor]) -> Reading {
-        func avg(_ xs: [Double]) -> Double { xs.isEmpty ? 0 : xs.reduce(0, +) / Double(xs.count) }
+        var cpuSum = 0.0, cpuPeak = 0.0, cpuCount = 0
+        var peak: Double?
+        var battery: Double?
+        var storage: Double?
+        var smcByKey: [String: Double] = [:]
 
-        // pACC/eACC identify CPU sensors. PMU tdie, GPU, SoC, battery and
-        // storage sensors must never be substituted for CPU temperature.
-        let cpuCandidates = sensors.filter {
-            let name = $0.name.lowercased()
-            return name.hasPrefix("pacc mtr temp sensor") || name.hasPrefix("eacc mtr temp sensor")
-                || name == "cpu" || name.hasPrefix("cpu ")
-        }.map(\.temp)
-        let cpuPeak = cpuCandidates.max() ?? 0
-        let cpuAverage = avg(cpuCandidates)
-        let hidCPUCandidateCount = cpuCandidates.count
-        let hidSource = cpuCandidates.isEmpty ? "Unavailable" : "HID CPU sensor peak"
-        let cleanMyMacSMC = cleanMyMacSMCHeadline(from: sensors)
-        let cpu = cleanMyMacSMC?.temp ?? cpuPeak
-        let cpuSource = cleanMyMacSMC?.source ?? hidSource
-        let peak = sensors.map(\.temp).max() ?? 0
-        let battery = sensors.first { $0.name.lowercased().contains("battery") }?.temp
-        let storage = sensors.first {
-            let n = $0.name.lowercased(); return n.contains("nand") || n.contains("ssd")
-        }?.temp
+        for sensor in sensors {
+            let temp = sensor.temp
+            if let current = peak { if temp > current { peak = temp } } else { peak = temp }
+            if sensor.name.hasPrefix(smcPrefix) {
+                let key = String(sensor.name.dropFirst(smcPrefix.count))
+                if smcByKey[key] == nil { smcByKey[key] = temp }
+            }
+            // pACC/eACC identify CPU sensors; PMU tdie/GPU/SoC/battery/storage never substitute.
+            let lower = sensor.name.lowercased()
+            if lower.hasPrefix("pacc mtr temp sensor") || lower.hasPrefix("eacc mtr temp sensor")
+                || lower == "cpu" || lower.hasPrefix("cpu ") {
+                cpuSum += temp
+                cpuPeak = cpuCount == 0 ? temp : max(cpuPeak, temp)
+                cpuCount += 1
+            }
+            if battery == nil, lower.contains("battery") { battery = temp }
+            if storage == nil, lower.contains("nand") || lower.contains("ssd") { storage = temp }
+        }
 
-        return Reading(cpu: cpu, cpuAverage: cpuAverage, cpuPeak: cpuPeak, hidCPUCandidateCount: hidCPUCandidateCount, cpuSource: cpuSource,
-                       peak: peak, battery: battery, storage: storage,
-                       sensors: sensors.sorted { $0.temp > $1.temp })
+        let smc = smcHeadline(from: smcByKey)
+        let hidSource = cpuCount == 0 ? "Unavailable" : "HID CPU sensor peak"
+        return Reading(
+            cpu: smc?.temp ?? cpuPeak,
+            cpuAverage: cpuCount == 0 ? 0 : cpuSum / Double(cpuCount),
+            cpuPeak: cpuPeak,
+            hidCPUCandidateCount: cpuCount,
+            cpuSource: smc?.source ?? hidSource,
+            peak: peak ?? 0,
+            battery: battery,
+            storage: storage,
+            sensors: sensors.sorted { $0.temp > $1.temp }
+        )
     }
 
-    private static func cleanMyMacSMCHeadline(from sensors: [Sensor]) -> SMCSelection? {
-        let smcByKey = smcTemperatureByKey(from: sensors)
-
-        if let primary = smcByKey[cleanMyMacPrimarySMCKey], isCleanMyMacPlausibleSMC(primary) {
-            return SMCSelection(temp: primary, source: smcSensorName(for: cleanMyMacPrimarySMCKey))
+    private static func smcHeadline(from values: [String: Double]) -> (temp: Double, source: String)? {
+        if let primary = values[primarySMCKey], primary > 0, primary.rounded(.down) <= maxPlausibleSMC {
+            return (primary, smcPrefix + primarySMCKey)
         }
-
-        if let average = cleanMyMacAverage(keys: cleanMyMacAppleSiliconSMCKeys, values: smcByKey) {
-            return SMCSelection(temp: average, source: "SMC Apple Silicon avg")
+        for group in smcGroups {
+            var sum = 0.0, count = 0
+            for key in group.keys {
+                if let t = values[key], t > smcAverageThreshold, t.rounded(.down) <= maxPlausibleSMC {
+                    sum += t; count += 1
+                }
+            }
+            if count > 0 { return (sum / Double(count), group.source) }
         }
-
-        if let fallback = cleanMyMacAverage(keys: cleanMyMacFallbackAverageSMCKeys, values: smcByKey) {
-            return SMCSelection(temp: fallback, source: "SMC fallback avg")
-        }
-
-        if let fallback = cleanMyMacAverage(keys: cleanMyMacFinalSMCFallbackKeys, values: smcByKey) {
-            return SMCSelection(temp: fallback, source: "SMC final fallback avg")
-        }
-
         return nil
     }
 
-    private static func smcTemperatureByKey(from sensors: [Sensor]) -> [String: Double] {
-        var values: [String: Double] = [:]
-        for sensor in sensors where sensor.name.hasPrefix(smcSensorNamePrefix) {
-            let key = String(sensor.name.dropFirst(smcSensorNamePrefix.count))
-            if values[key] == nil {
-                values[key] = sensor.temp
-            }
-        }
-        return values
-    }
-
-    private static func cleanMyMacAverage(keys: [String], values: [String: Double]) -> Double? {
-        let valid = keys.compactMap { values[$0] }
-            .filter { $0 > cleanMyMacAverageThreshold && $0.rounded(.down) <= cleanMyMacMaximumPlausibleSMC }
-        guard !valid.isEmpty else { return nil }
-        return valid.reduce(0, +) / Double(valid.count)
-    }
-
-    private static func isCleanMyMacPlausibleSMC(_ temp: Double) -> Bool {
-        temp > 0 && temp.rounded(.down) <= cleanMyMacMaximumPlausibleSMC
-    }
-
-    private static func smcSensorName(for key: String) -> String {
-        smcSensorNamePrefix + key
-    }
-
-    /// Hot/critical bands beyond the shared Theme status colors.
     static let gradient = MetricPresentationPolicy.temperatureGradient
     static let chartDomain = MetricPresentationPolicy.temperatureDomain
-
-    static func color(_ celsius: Double) -> Color {
-        MetricPresentationPolicy.temperatureSemanticColor(celsius)
-    }
-
-    static func chartColor(_ celsius: Double) -> Color {
-        MetricPresentationPolicy.temperatureChartColor(celsius)
-    }
-
-    static func readoutColor(_ celsius: Double) -> Color {
-        MetricPresentationPolicy.temperatureReadoutColor(celsius)
-    }
+    static func color(_ celsius: Double) -> Color { MetricPresentationPolicy.temperatureSemanticColor(celsius) }
+    static func chartColor(_ celsius: Double) -> Color { MetricPresentationPolicy.temperatureChartColor(celsius) }
+    static func readoutColor(_ celsius: Double) -> Color { MetricPresentationPolicy.temperatureReadoutColor(celsius) }
 }

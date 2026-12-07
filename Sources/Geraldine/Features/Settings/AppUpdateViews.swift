@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// The Updates card in Settings: what this Mac runs, what the updater is
-/// doing, and the two automatic-update switches.
+/// The Updates card in Settings: current version, updater state, and automatic-update switches.
 struct AppUpdateSettingsSection: View {
     @EnvironmentObject private var updates: AppUpdateController
 
@@ -16,14 +15,10 @@ struct AppUpdateSettingsSection: View {
             )
             if updates.isEnabled {
                 AppUpdatePreferences(
-                    checksAutomatically: Binding(
-                        get: { updates.automaticallyChecks },
-                        set: { updates.setAutomaticallyChecks($0) }
-                    ),
-                    installsAutomatically: Binding(
-                        get: { updates.automaticallyInstalls },
-                        set: { updates.setAutomaticallyInstalls($0) }
-                    )
+                    checksAutomatically: Binding(get: { updates.automaticallyChecks },
+                                                 set: { updates.setAutomaticallyChecks($0) }),
+                    installsAutomatically: Binding(get: { updates.automaticallyInstalls },
+                                                   set: { updates.setAutomaticallyInstalls($0) })
                 )
                 .disabled(!updates.isRunning)
             }
@@ -32,10 +27,10 @@ struct AppUpdateSettingsSection: View {
 
     private var action: AppUpdateCardAction {
         switch updates.activity {
-        case .checking, .downloading, .installing: return .progress
-        case .ready: return .restart
-        case .available: return .viewUpdate(enabled: updates.canStartUserCheck)
-        case .idle: return updates.isEnabled ? .checkNow(enabled: updates.canStartUserCheck) : .none
+        case .checking, .downloading, .installing: .progress
+        case .ready: .restart
+        case .available: .viewUpdate(enabled: updates.canStartUserCheck)
+        case .idle: updates.isEnabled ? .checkNow(enabled: updates.canStartUserCheck) : .none
         }
     }
 
@@ -49,8 +44,7 @@ struct AppUpdateSettingsSection: View {
 }
 
 enum AppUpdateCardAction: Equatable {
-    case none
-    case progress
+    case none, progress
     case checkNow(enabled: Bool)
     case viewUpdate(enabled: Bool)
     case restart
@@ -64,68 +58,50 @@ struct AppUpdateStatusCard: View {
     let perform: () -> Void
 
     var body: some View {
+        let appearance = toneAppearance
         HStack(alignment: .center, spacing: Theme.Spacing.md) {
-            Image(systemName: symbol)
+            Image(systemName: appearance.symbol)
                 .font(.system(size: 22, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(tint)
+                .foregroundStyle(appearance.tint)
                 .frame(width: 30)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Theme.Spacing.xxs) {
-                Text(status.title)
-                    .font(.geraldineSection)
+                Text(status.title).font(.geraldineSection)
                 if let detail = status.detail {
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("This Mac runs Geraldine \(versionText).")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .textSelection(.enabled)
+                    .font(.caption2).foregroundStyle(.tertiary).textSelection(.enabled)
             }
             Spacer(minLength: Theme.Spacing.sm)
             control
         }
         .padding(Theme.Spacing.md)
-        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .background(appearance.tint.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder private var control: some View {
         switch action {
-        case .none:
-            EmptyView()
-        case .progress:
-            ProgressView().controlSize(.small)
+        case .none: EmptyView()
+        case .progress: ProgressView().controlSize(.small)
         case .checkNow(let enabled):
-            Button("Check Now", action: perform)
-                .buttonStyle(.quiet(Theme.accent, compact: true))
-                .disabled(!enabled)
+            Button("Check Now", action: perform).buttonStyle(.quiet(Theme.accent, compact: true)).disabled(!enabled)
         case .viewUpdate(let enabled):
-            Button("View Update", action: perform)
-                .buttonStyle(.soft(Theme.accent))
-                .disabled(!enabled)
+            Button("View Update", action: perform).buttonStyle(.soft(Theme.accent)).disabled(!enabled)
         case .restart:
-            Button("Restart To Update", action: perform)
-                .buttonStyle(.soft(Theme.accent))
+            Button("Restart To Update", action: perform).buttonStyle(.soft(Theme.accent))
         }
     }
 
-    private var symbol: String {
+    private var toneAppearance: (symbol: String, tint: Color) {
         switch status.tone {
-        case .neutral: return updatesEnabled ? "arrow.triangle.2.circlepath" : "shippingbox"
-        case .good: return "arrow.down.circle.fill"
-        case .attention: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var tint: Color {
-        switch status.tone {
-        case .neutral: return Theme.accent
-        case .good: return Theme.good
-        case .attention: return Theme.warn
+        case .neutral: (updatesEnabled ? "arrow.triangle.2.circlepath" : "shippingbox", Theme.accent)
+        case .good: ("arrow.down.circle.fill", Theme.good)
+        case .attention: ("exclamationmark.triangle.fill", Theme.warn)
         }
     }
 }
@@ -137,20 +113,15 @@ struct AppUpdatePreferences: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Toggle("Check For Updates Automatically", isOn: $checksAutomatically)
-            Toggle("Install Updates Automatically", isOn: $installsAutomatically)
-                .disabled(!checksAutomatically)
+            Toggle("Install Updates Automatically", isOn: $installsAutomatically).disabled(!checksAutomatically)
             Text("Updates download in the background. Geraldine restarts to install one only while its window and menu bar panel are closed, and a running Keep Awake session continues after the restart, Stay Active included.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .tint(Theme.accent)
     }
 }
 
-/// A one-line prompt in the sidebar and the menu bar panel, shown only when an
-/// update is waiting on the person: ready to restart, or found while automatic
-/// installs are off.
+/// One-line prompt shown in the sidebar and menu bar panel when an update is waiting.
 struct AppUpdateNotice: View {
     @EnvironmentObject private var updates: AppUpdateController
 
@@ -177,16 +148,12 @@ struct AppUpdateNoticeButton: View {
                     .foregroundStyle(Theme.accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(isReady ? "Geraldine \(release.version) Is Ready" : "Geraldine \(release.version) Is Available")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(.caption.weight(.semibold)).foregroundStyle(.primary)
                     Text(isReady ? "Restart To Update" : "View Update")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
             }
         }
         .buttonStyle(.actionableCard(padding: 10, tier: .tinted(Theme.accent), cornerRadius: Theme.Radius.control))

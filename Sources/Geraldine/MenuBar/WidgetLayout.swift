@@ -7,57 +7,36 @@ enum MetricKind: String, Codable, CaseIterable, Identifiable {
     case temperature, cpu, gpu, memory, storage, battery, network
 
     var id: String { rawValue }
+    var isTimeSeries: Bool { self != .battery && self != .storage }
+    func isAvailable(hasBattery: Bool) -> Bool { self != .battery || hasBattery }
+    func title(hasBattery: Bool) -> String { self == .battery && !hasBattery ? "Power" : title }
+    func icon(hasBattery: Bool) -> String { self == .battery && !hasBattery ? "powerplug" : icon }
 
     var title: String {
         switch self {
-        case .temperature: return "Temperature"
-        case .cpu:         return "CPU"
-        case .gpu:         return "GPU"
-        case .memory:      return "Memory"
-        case .storage:     return "Storage"
-        case .battery:     return "Battery"
-        case .network:     return "Network"
+        case .temperature: "Temperature"
+        case .cpu:         "CPU"
+        case .gpu:         "GPU"
+        case .memory:      "Memory"
+        case .storage:     "Storage"
+        case .battery:     "Battery"
+        case .network:     "Network"
         }
-    }
-
-    func title(hasBattery: Bool) -> String {
-        self == .battery && !hasBattery ? "Power" : title
-    }
-
-    func isAvailable(hasBattery: Bool) -> Bool {
-        self != .battery || hasBattery
     }
 
     var icon: String {
         switch self {
-        case .temperature: return "thermometer.medium"
-        case .cpu:         return "cpu"
-        case .gpu:         return "cpu"
-        case .memory:      return "memorychip"
-        case .storage:     return "internaldrive"
-        case .battery:     return "battery.100"
-        case .network:     return "wifi"
-        }
-    }
-
-    func icon(hasBattery: Bool) -> String {
-        self == .battery && !hasBattery ? "powerplug" : icon
-    }
-
-    /// Fast-changing metrics read well as a time-series sparkline; slow ones (battery,
-    /// storage) are better shown as a glyph + value in the cramped menu bar.
-    var isTimeSeries: Bool {
-        switch self {
-        case .temperature, .cpu, .gpu, .memory, .network: return true
-        case .battery, .storage: return false
+        case .temperature: "thermometer.medium"
+        case .cpu, .gpu:   "cpu"
+        case .memory:      "memorychip"
+        case .storage:     "internaldrive"
+        case .battery:     "battery.100"
+        case .network:     "wifi"
         }
     }
 }
 
-/// What a widget tile holds. Metrics drive sparklines/readouts; Keep Awake is a
-/// control; coding-usage tiles show remaining provider allowance. They share the
-/// same draggable, resizable grid — but only metrics can drive the live menu-bar
-/// status item (see `WidgetLayoutStore.menuBarKind`).
+/// What a widget tile holds. Only metrics can drive the live menu-bar status item.
 enum WidgetKind: Hashable, Identifiable {
     case metric(MetricKind)
     case keepAwake
@@ -66,17 +45,17 @@ enum WidgetKind: Hashable, Identifiable {
 
     var id: String {
         switch self {
-        case .metric(let metric):     return metric.rawValue
-        case .keepAwake:              return "keepAwake"
-        case .calendar:               return "calendar"
-        case .aiUsage(let identity):  return identity.widgetID
+        case .metric(let metric):    metric.rawValue
+        case .keepAwake:             "keepAwake"
+        case .calendar:              "calendar"
+        case .aiUsage(let identity): identity.widgetID
         }
     }
 
     init?(id: String) {
         switch id {
-        case "keepAwake":    self = .keepAwake
-        case "calendar":     self = .calendar
+        case "keepAwake": self = .keepAwake
+        case "calendar":  self = .calendar
         default:
             if let identity = AIUsageIdentity.from(widgetID: id) {
                 self = .aiUsage(identity)
@@ -88,22 +67,9 @@ enum WidgetKind: Hashable, Identifiable {
         }
     }
 
-    /// The provider's default login: `.aiUsage(.claude)`.
-    static func aiUsage(_ provider: AICodingProvider) -> WidgetKind {
-        .aiUsage(AIUsageIdentity(provider))
-    }
-
-    /// Whether the tile cycles through the small/medium/large sizes. The calendar (which
-    /// holds the month grid and world clocks) is inherently full-width, so it can only
-    /// be reordered, never resized.
-    var canResize: Bool {
-        switch self {
-        case .metric, .keepAwake, .aiUsage: return true
-        case .calendar:                     return false
-        }
-    }
-
-    /// The underlying metric, or nil for non-metric controls like Keep Awake.
+    static func aiUsage(_ provider: AICodingProvider) -> WidgetKind { .aiUsage(AIUsageIdentity(provider)) }
+    /// The calendar (month grid + world clocks) is pinned full-width and cannot resize.
+    var canResize: Bool { self != .calendar }
     var metric: MetricKind? {
         if case .metric(let metric) = self { return metric }
         return nil
@@ -111,26 +77,21 @@ enum WidgetKind: Hashable, Identifiable {
 
     var title: String {
         switch self {
-        case .metric(let metric):     return metric.title
-        case .keepAwake:              return "Keep Awake"
-        case .calendar:               return "Calendar & Clocks"
+        case .metric(let metric):    metric.title
+        case .keepAwake:             "Keep Awake"
+        case .calendar:              "Calendar & Clocks"
         case .aiUsage(let identity):
-            return identity.folderName.map { "\(identity.provider.title) · \($0)" } ?? identity.provider.title
+            identity.folderName.map { "\(identity.provider.title) · \($0)" } ?? identity.provider.title
         }
     }
 
     func title(hasBattery: Bool) -> String {
-        switch self {
-        case .metric(let metric):     return metric.title(hasBattery: hasBattery)
-        case .keepAwake:              return "Keep Awake"
-        case .calendar:               return "Calendar & Clocks"
-        case .aiUsage:                return title
-        }
+        if case .metric(let metric) = self { return metric.title(hasBattery: hasBattery) }
+        return title
     }
 }
 
-/// Encoded as a single string so layouts persisted before Keep Awake became a
-/// widget (which stored a bare `MetricKind` raw value) still decode cleanly.
+/// Encoded as a single string so legacy layouts storing bare `MetricKind` raw values still decode.
 extension WidgetKind: Codable {
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -147,36 +108,31 @@ extension WidgetKind: Codable {
     }
 }
 
-/// Uniform tile sizes on the popover's four-column grid, like iOS Home Screen widgets.
-/// Small and medium tiles share one fixed row height so rows always line up; large
-/// tiles span the full width and take the height their content needs.
+/// Uniform tile sizes on the popover's four-column grid (1, 2, or 4 tracks).
 enum WidgetSize: String, Codable, CaseIterable {
-    case small   // 1×1 — one column
-    case medium  // 2×1 — two columns, same height as small
-    case large   // full width
+    case small, medium, large
 
-    /// Columns occupied on the four-track grid.
     var span: Int {
         switch self {
-        case .small:  return 1
-        case .medium: return 2
-        case .large:  return 4
+        case .small:  1
+        case .medium: 2
+        case .large:  4
         }
     }
 
     var label: String {
         switch self {
-        case .small:  return "Small"
-        case .medium: return "Medium"
-        case .large:  return "Large"
+        case .small:  "Small"
+        case .medium: "Medium"
+        case .large:  "Large"
         }
     }
 
     var next: WidgetSize {
         switch self {
-        case .small:  return .medium
-        case .medium: return .large
-        case .large:  return .small
+        case .small:  .medium
+        case .medium: .large
+        case .large:  .small
         }
     }
 }
@@ -189,59 +145,45 @@ struct WidgetItem: Codable, Identifiable, Equatable {
 
     init(_ kind: WidgetKind, _ size: WidgetSize, isShown: Bool = true) {
         self.kind = kind
-        // Non-resizable tiles (the calendar) are pinned to full width at the model level,
-        // so no mutation path can produce a squeezed month grid.
+        // Non-resizable tiles (calendar) stay pinned to full width at the model level.
         self.size = kind.canResize ? size : .large
         self.isShown = isShown
     }
 
-    /// Convenience for the common metric case: `WidgetItem(.cpu, .small)`.
     init(_ metric: MetricKind, _ size: WidgetSize, isShown: Bool = true) {
         self.init(.metric(metric), size, isShown: isShown)
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case kind, size, isShown
-    }
+    private enum CodingKeys: String, CodingKey { case kind, size, isShown }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let kind = try container.decode(WidgetKind.self, forKey: .kind)
-        let size = try container.decode(WidgetSize.self, forKey: .size)
-        let isShown = try container.decodeIfPresent(Bool.self, forKey: .isShown) ?? true
-        self.init(kind, size, isShown: isShown)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(kind, forKey: .kind)
-        try container.encode(size, forKey: .size)
-        try container.encode(isShown, forKey: .isShown)
+        self.init(try container.decode(WidgetKind.self, forKey: .kind),
+                  try container.decode(WidgetSize.self, forKey: .size),
+                  isShown: try container.decodeIfPresent(Bool.self, forKey: .isShown) ?? true)
     }
 }
 
-/// Ordered, persisted list of menu-bar widgets. Order is meaningful: index 0 is the
-/// widget shown live in the menu bar, and packing flows in order onto a four-column
-/// grid (small = 1 column, medium = 2, large = full width) like iOS Home Screen widgets.
+/// Ordered, persisted list of menu-bar widgets. Index 0 metric drives the live status item.
 @MainActor
 final class WidgetLayoutStore: ObservableObject {
     @Published private(set) var items: [WidgetItem]
-    /// Staged moves publish `items` immediately; a later drop also needs to
-    /// notify consumers of the committed menu-bar metric after it changes.
+    /// Staged moves publish `items` immediately; drops notify consumers when committed metric changes.
     let committedItemsDidChange = PassthroughSubject<Void, Never>()
     private let defaults: UserDefaults
-
-    /// The last persisted order. The menu-bar status item reads this instead of `items`
-    /// so a live reorder drag (which stages moves without persisting) doesn't make the
-    /// status item flicker between metrics until the drop commits.
+    /// Last persisted order, read by the status item so live reorder drags never flicker the bar.
     private var committedItems: [WidgetItem]
 
     private static let key = "geraldine.widgetLayout.v3"
     private static let previousKey = "geraldine.widgetLayout.v2"
     private static let legacyKey = "geraldine.widgetLayout.v1"
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
+    private static let knownKinds: [WidgetKind] = MetricKind.allCases.map(WidgetKind.metric)
+        + [.keepAwake, .calendar]
+        + AICodingProvider.allCases.map { WidgetKind.aiUsage($0) }
 
-    /// Keep Awake defaults to the full-width watch panel so the eye, time markers,
-    /// honeycomb, and Stay Active controls are all visible without a resize step.
+    /// Keep Awake defaults to the full-width watch panel so all controls show without resizing.
     static let defaults: [WidgetItem] = [
         WidgetItem(.temperature, .medium),
         WidgetItem(.keepAwake, .large),
@@ -251,111 +193,81 @@ final class WidgetLayoutStore: ObservableObject {
         WidgetItem(.network, .medium),
         WidgetItem(.storage, .small, isShown: false),
         WidgetItem(.battery, .small, isShown: false),
-        WidgetItem(.calendar, .large, isShown: false),
-        WidgetItem(.aiUsage(.codex), .small, isShown: false),
-        WidgetItem(.aiUsage(.claude), .small, isShown: false),
-        WidgetItem(.aiUsage(.cursor), .small, isShown: false),
-        WidgetItem(.aiUsage(.grok), .small, isShown: false),
-        WidgetItem(.aiUsage(.antigravity), .small, isShown: false),
-        WidgetItem(.aiUsage(.opencode), .small, isShown: false),
-        WidgetItem(.aiUsage(.pi), .small, isShown: false),
-        WidgetItem(.aiUsage(.muse), .small, isShown: false)
-    ]
+        WidgetItem(.calendar, .large, isShown: false)
+    ] + ([.codex, .claude, .cursor, .grok, .antigravity, .opencode, .pi, .muse] as [AICodingProvider])
+        .map { WidgetItem(.aiUsage($0), .small, isShown: false) }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let current = Self.load(key: Self.key, legacySizes: false, defaults: defaults)
-        let previous = current == nil
-            ? Self.load(key: Self.previousKey, legacySizes: false, defaults: defaults)
+        let migrated = current == nil
+            ? (Self.load(key: Self.previousKey, legacySizes: false, defaults: defaults)
+               ?? Self.load(key: Self.legacyKey, legacySizes: true, defaults: defaults))
             : nil
-        let legacy = current == nil && previous == nil
-            ? Self.load(key: Self.legacyKey, legacySizes: true, defaults: defaults)
-            : nil
-        let needsWatchPanelMigration = current == nil && (previous != nil || legacy != nil)
-        let loaded = needsWatchPanelMigration
-            ? Self.upgradingKeepAwakeToWatchPanel(previous ?? legacy ?? Self.defaults)
-            : (current ?? Self.defaults)
+        let loaded = current ?? migrated.map(Self.upgradingKeepAwakeToWatchPanel) ?? Self.defaults
         items = loaded
         committedItems = loaded
-        if needsWatchPanelMigration {
-            Self.save(loaded, key: Self.key, defaults: defaults)
-        }
+        if migrated != nil { Self.save(loaded, key: Self.key, defaults: defaults) }
     }
 
-    /// The metric mirrored live in the menu-bar status item. Non-metric widgets
-    /// (Keep Awake, Calendar) are skipped, so they never drive the bar even from the top slot.
+    /// First eligible metric in `committedItems` (preferring visible items); skips non-metrics.
     func menuBarKind(hasBattery: Bool) -> MetricKind {
-        let visibleMetric = committedItems
-            .filter(\.isShown)
-            .compactMap(\.kind.metric)
-            .first { $0.isAvailable(hasBattery: hasBattery) }
-        let fallbackMetric = committedItems
-            .compactMap(\.kind.metric)
-            .first { $0.isAvailable(hasBattery: hasBattery) }
-        return visibleMetric ?? fallbackMetric ?? .temperature
+        var fallback: MetricKind?
+        for item in committedItems {
+            guard let metric = item.kind.metric, metric.isAvailable(hasBattery: hasBattery) else { continue }
+            if item.isShown { return metric }
+            if fallback == nil { fallback = metric }
+        }
+        return fallback ?? .temperature
     }
 
-    /// Whether the widget can appear in this popover at all (battery metric needs a
-    /// battery; the calendar needs its popover setting). One home for the rule the grid
-    /// renders with and the drag hit-testing predicts with — they must never disagree.
+    /// Single source of truth for grid rendering and drag hit-testing eligibility.
     nonisolated static func isEligible(_ kind: WidgetKind, hasBattery: Bool, calendarInPopover: Bool) -> Bool {
         switch kind {
-        case .metric(let metric): return metric.isAvailable(hasBattery: hasBattery)
-        case .keepAwake:          return true
-        case .calendar:           return calendarInPopover
-        case .aiUsage:            return true
+        case .metric(let metric):  metric.isAvailable(hasBattery: hasBattery)
+        case .calendar:            calendarInPopover
+        case .keepAwake, .aiUsage: true
         }
     }
 
-    /// The tiles the grid actually shows, in order.
     func visibleItems(hasBattery: Bool, calendarInPopover: Bool) -> [WidgetItem] {
-        items.filter {
-            $0.isShown && Self.isEligible($0.kind, hasBattery: hasBattery, calendarInPopover: calendarInPopover)
-        }
+        items.filter { $0.isShown && Self.isEligible($0.kind, hasBattery: hasBattery, calendarInPopover: calendarInPopover) }
     }
 
     func cycleSize(_ kind: WidgetKind) {
-        guard kind.canResize, let idx = items.firstIndex(where: { $0.kind == kind }) else { return }
+        guard kind.canResize, let idx = index(of: kind) else { return }
         items[idx].size = items[idx].size.next
         persist()
     }
 
     func setSize(_ kind: WidgetKind, _ size: WidgetSize) {
-        guard kind.canResize,
-              let idx = items.firstIndex(where: { $0.kind == kind }),
-              items[idx].size != size else { return }
+        guard kind.canResize, let idx = index(of: kind), items[idx].size != size else { return }
         items[idx].size = size
         persist()
     }
 
-    /// Move the widget to the very front of the order. For metrics this also makes it
-    /// drive the live menu-bar status item (see `menuBarKind`).
     func moveToFront(_ kind: WidgetKind) {
         guard let first = items.first?.kind, first != kind else { return }
         move(kind, before: first)
     }
 
     func setShown(_ kind: WidgetKind, _ isShown: Bool) {
-        if let idx = items.firstIndex(where: { $0.kind == kind }) {
-            items[idx].isShown = isShown
-        } else {
-            items.append(WidgetItem(kind, .small, isShown: isShown))
-        }
+        if let idx = index(of: kind) { items[idx].isShown = isShown }
+        else { items.append(WidgetItem(kind, .small, isShown: isShown)) }
         persist()
     }
 
-    /// Add a tile for each newly discovered login, right after its provider's
-    /// other tiles. A sibling login takes its default tile's size and starts
-    /// shown when that tile is shown, so a second account appears beside the first.
+    /// Inserts newly discovered logins right after their provider's existing tiles,
+    /// mirroring the default tile's size and visibility for sibling accounts.
     func ensureAIUsageIdentities(_ identities: [AIUsageIdentity]) {
         var next = items
         for identity in identities where !next.contains(where: { $0.kind == .aiUsage(identity) }) {
             let defaultTile = next.first { $0.kind == .aiUsage(identity.provider) }
             let item = WidgetItem(.aiUsage(identity), defaultTile?.size ?? .small,
                                   isShown: !identity.accountKey.isEmpty && defaultTile?.isShown == true)
-            let lastOfProvider = next.lastIndex { existing in
-                guard case .aiUsage(let other) = existing.kind else { return false }
-                return other.provider == identity.provider
+            let lastOfProvider = next.lastIndex {
+                if case .aiUsage(let other) = $0.kind { return other.provider == identity.provider }
+                return false
             }
             next.insert(item, at: lastOfProvider.map { $0 + 1 } ?? next.endIndex)
         }
@@ -364,49 +276,33 @@ final class WidgetLayoutStore: ObservableObject {
         persist()
     }
 
-    /// Live reorder while a drag is in flight: `dragged` takes `target`'s position and the
-    /// rest reflow. "Stage" = deliberately does NOT persist — this runs on every retarget
-    /// during a drag; the drop calls `persistNow()` once.
+    /// Live reorder during drag — intentionally skips persistence until `persistNow()` on drop.
     func stageMove(_ dragged: WidgetKind, toIndexOf target: WidgetKind) {
-        guard dragged != target,
-              let from = items.firstIndex(where: { $0.kind == dragged }),
-              let to = items.firstIndex(where: { $0.kind == target }),
-              from != to else { return }
+        guard dragged != target, let from = index(of: dragged), let to = index(of: target), from != to else { return }
         items.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
     }
 
-    func persistNow() {
-        persist()
+    func stageMoveToEnd(_ kind: WidgetKind) {
+        guard let from = index(of: kind), from != items.count - 1 else { return }
+        var updated = items
+        updated.append(updated.remove(at: from))
+        items = updated
     }
 
-    /// Abandon every staged (unpersisted) move, restoring the last committed order.
-    /// This is the Escape-cancels-the-drag path: staging never touched
-    /// `committedItems`, so the committed array *is* the pre-drag state.
+    func persistNow() { persist() }
+
+    /// Escape-cancel path: restores the last persisted order without modifying `committedItems`.
     func revertStagedChanges() {
-        guard items != committedItems else { return }
-        items = committedItems
+        if items != committedItems { items = committedItems }
     }
 
-    /// Move `dragged` so it sits immediately before `target` in the order.
     func move(_ dragged: WidgetKind, before target: WidgetKind) {
-        guard dragged != target,
-              let from = items.firstIndex(where: { $0.kind == dragged }) else { return }
+        guard dragged != target, let from = index(of: dragged) else { return }
         var arr = items
         let moved = arr.remove(at: from)
-        let insertAt = arr.firstIndex(where: { $0.kind == target }) ?? arr.count
-        arr.insert(moved, at: insertAt)
+        arr.insert(moved, at: arr.firstIndex { $0.kind == target } ?? arr.count)
         items = arr
         persist()
-    }
-
-    /// Live-drag companion to `stageMove(_:toIndexOf:)` — also leaves persisting to the drop.
-    func stageMoveToEnd(_ kind: WidgetKind) {
-        guard let index = items.firstIndex(where: { $0.kind == kind }),
-              index != items.count - 1 else { return }
-        var updated = items
-        let moved = updated.remove(at: index)
-        updated.append(moved)
-        items = updated
     }
 
     func reset() {
@@ -414,29 +310,13 @@ final class WidgetLayoutStore: ObservableObject {
         persist()
     }
 
-    /// Replace the whole layout from a control request. Unknown or duplicate
-    /// kinds are dropped, and every widget this build knows about is restored
-    /// (hidden when absent) so a partial payload can never leave the popover or
-    /// the menu-bar metric without a usable tile.
     func replaceItems(_ replacements: [WidgetItem]) {
-        var seen = Set<WidgetKind>()
-        var next = replacements.filter { seen.insert($0.kind).inserted }
-        guard !next.isEmpty else { return }
-        for kind in MetricKind.allCases where !seen.contains(.metric(kind)) {
-            next.append(Self.defaultItem(for: .metric(kind)))
-        }
-        if !seen.contains(.keepAwake) {
-            next.append(Self.defaultItem(for: .keepAwake))
-        }
-        if !seen.contains(.calendar) {
-            next.append(Self.defaultItem(for: .calendar))
-        }
-        for provider in AICodingProvider.allCases where !seen.contains(.aiUsage(provider)) {
-            next.append(Self.defaultItem(for: .aiUsage(provider)))
-        }
-        items = next
+        guard !replacements.isEmpty else { return }
+        items = Self.completed(replacements)
         persist()
     }
+
+    private func index(of kind: WidgetKind) -> Int? { items.firstIndex { $0.kind == kind } }
 
     private func persist() {
         let changed = committedItems != items
@@ -446,15 +326,11 @@ final class WidgetLayoutStore: ObservableObject {
     }
 
     private static func save(_ items: [WidgetItem], key: String, defaults: UserDefaults) {
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        defaults.set(data, forKey: key)
+        if let data = try? encoder.encode(items) { defaults.set(data, forKey: key) }
     }
 
     /// One-time v2/v1 upgrade: the approved design requires the full-width watch face.
-    /// Once saved under v3, later user-initiated resizes remain untouched.
-    nonisolated static func upgradingKeepAwakeToWatchPanel(
-        _ items: [WidgetItem]
-    ) -> [WidgetItem] {
+    nonisolated static func upgradingKeepAwakeToWatchPanel(_ items: [WidgetItem]) -> [WidgetItem] {
         var upgraded = items
         if let index = upgraded.firstIndex(where: { $0.kind == .keepAwake }) {
             upgraded[index].size = .large
@@ -462,52 +338,29 @@ final class WidgetLayoutStore: ObservableObject {
         return upgraded
     }
 
-    /// Mirrors a persisted `WidgetItem` but keeps kind and size as raw strings, so a saved
-    /// entry whose kind no longer exists (e.g. the old separate world-clocks widget)
-    /// can be skipped instead of failing the whole decode and wiping the layout.
     private struct StoredItem: Decodable {
         let kind: String
         let size: String
         let isShown: Bool?
     }
 
-    /// `legacySizes` decodes the v1 two-size scheme, where "large" meant a half-row
-    /// two-track tile — today's `.medium`. The calendar is pinned to full width either way.
-    private static func load(
-        key: String,
-        legacySizes: Bool,
-        defaults: UserDefaults
-    ) -> [WidgetItem]? {
+    /// `legacySizes` decodes the v1 two-size scheme where "large" meant `.medium` (except network).
+    private static func load(key: String, legacySizes: Bool, defaults: UserDefaults) -> [WidgetItem]? {
         guard let data = defaults.data(forKey: key),
-              let stored = try? JSONDecoder().decode([StoredItem].self, from: data) else { return nil }
+              let stored = try? decoder.decode([StoredItem].self, from: data) else { return nil }
         let decoded = stored.compactMap { item -> WidgetItem? in
             guard let kind = WidgetKind(id: item.kind) else { return nil }
             var size = WidgetSize(rawValue: item.size) ?? defaultItem(for: kind).size
-            if legacySizes, size == .large {
-                // v1 "large" was a two-track tile — today's medium. The network tile is
-                // the exception: its defining traffic chart only lives in the new full-width
-                // large, so migrating it to medium would silently drop the chart.
-                size = kind == .metric(.network) ? .large : .medium
-            }
+            if legacySizes, size == .large { size = kind == .metric(.network) ? .large : .medium }
             return WidgetItem(kind, size, isShown: item.isShown ?? true)
         }
-        guard !decoded.isEmpty else { return nil }
-        // Drop duplicates and append any newly-added widgets (including Keep Awake,
-        // for layouts saved before it existed) so the layout stays valid across updates.
+        return decoded.isEmpty ? nil : completed(decoded)
+    }
+
+    private static func completed(_ items: [WidgetItem]) -> [WidgetItem] {
         var seen = Set<WidgetKind>()
-        var result = decoded.filter { seen.insert($0.kind).inserted }
-        for kind in MetricKind.allCases where !seen.contains(.metric(kind)) {
-            result.append(defaultItem(for: .metric(kind)))
-        }
-        if !seen.contains(.keepAwake) {
-            result.append(defaultItem(for: .keepAwake))
-        }
-        if !seen.contains(.calendar) {
-            result.append(defaultItem(for: .calendar))
-        }
-        for provider in AICodingProvider.allCases where !seen.contains(.aiUsage(provider)) {
-            result.append(defaultItem(for: .aiUsage(provider)))
-        }
+        var result = items.filter { seen.insert($0.kind).inserted }
+        for kind in knownKinds where !seen.contains(kind) { result.append(defaultItem(for: kind)) }
         return result
     }
 

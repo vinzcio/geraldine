@@ -3,12 +3,7 @@ import SwiftUI
 /// Renderer-neutral metric state. Every Geraldine surface asks this policy for
 /// state first, then chooses the semantic or chart-strength color for that state.
 enum MetricVisualState: Equatable {
-    case unknown
-    case good
-    case warning
-    case hot
-    case bad
-    case critical
+    case unknown, good, warning, hot, bad, critical
 }
 
 struct MetricGradientStop {
@@ -19,15 +14,15 @@ struct MetricGradientStop {
 
 struct MetricGradientSpec {
     let stops: [MetricGradientStop]
+    let swiftUI: Gradient
 
-    var swiftUI: Gradient {
-        Gradient(stops: stops.map { .init(color: $0.color, location: $0.location) })
+    init(stops: [MetricGradientStop]) {
+        self.stops = stops
+        self.swiftUI = Gradient(stops: stops.map { .init(color: $0.color, location: $0.location) })
     }
 
     func opacity(_ opacity: Double) -> MetricGradientSpec {
-        MetricGradientSpec(stops: stops.map {
-            MetricGradientStop(color: $0.color.opacity(opacity), location: $0.location)
-        })
+        MetricGradientSpec(stops: stops.map { MetricGradientStop(color: $0.color.opacity(opacity), location: $0.location) })
     }
 }
 
@@ -52,8 +47,7 @@ enum MetricPresentationPolicy {
         .init(color: Theme.Chart.green, location: 1)
     ])
 
-    /// Charge is inverse severity: a high point is healthy green and the bottom
-    /// 20% transitions through warning into the critical 10% band.
+    /// Charge is inverse severity: high is green and the bottom 20% transitions into red.
     static let batteryChargeGradient = MetricGradientSpec(stops: [
         .init(color: Theme.Chart.green, location: 0),
         .init(color: Theme.Chart.amber, location: 0.80),  // 20%
@@ -79,14 +73,11 @@ enum MetricPresentationPolicy {
         }
     }
 
-    /// Battery magnitude is intentionally level-only. Charging is a separate
-    /// state communicated by the bolt/status copy; folding it into this color
-    /// would make a 5% charging battery green while its 5% chart point is red.
+    /// Battery magnitude is intentionally level-only; charging is communicated by bolt/copy.
     static func batteryChargeState(level: Double?) -> MetricVisualState {
         guard let level else { return .unknown }
         if level <= 0.10 { return .bad }
-        if level <= 0.20 { return .warning }
-        return .good
+        return level <= 0.20 ? .warning : .good
     }
 
     static func batteryHealthState(_ health: Double?) -> MetricVisualState {
@@ -97,7 +88,7 @@ enum MetricPresentationPolicy {
 
     static func semanticColor(for state: MetricVisualState) -> Color {
         switch state {
-        case .unknown: Color.secondary
+        case .unknown: .secondary
         case .good: Theme.good
         case .warning: Theme.warn
         case .hot: Theme.orange
@@ -108,7 +99,7 @@ enum MetricPresentationPolicy {
 
     static func chartColor(for state: MetricVisualState) -> Color {
         switch state {
-        case .unknown: Color.secondary
+        case .unknown: .secondary
         case .good: Theme.Chart.green
         case .warning: Theme.Chart.amber
         case .hot: Theme.Chart.orange
@@ -117,56 +108,22 @@ enum MetricPresentationPolicy {
         }
     }
 
-    /// Live numeric readouts deliberately use the visualization palette itself.
-    /// A readout and its chart endpoint must resolve to the exact same color, not
-    /// merely to two different palette colors that represent the same state.
-    static func readoutColor(for state: MetricVisualState) -> Color {
-        chartColor(for: state)
-    }
+    /// Live numeric readouts use the chart palette so readout and endpoint always match.
+    static func readoutColor(for state: MetricVisualState) -> Color { chartColor(for: state) }
 
-    static func usageSemanticColor(_ fraction: Double) -> Color {
-        semanticColor(for: usageState(fraction))
-    }
-
-    static func usageChartColor(_ fraction: Double) -> Color {
-        chartColor(for: usageState(fraction))
-    }
-
-    static func usageReadoutColor(_ fraction: Double) -> Color {
-        readoutColor(for: usageState(fraction))
-    }
-
-    static func temperatureSemanticColor(_ celsius: Double) -> Color {
-        semanticColor(for: temperatureState(celsius))
-    }
-
-    static func temperatureChartColor(_ celsius: Double) -> Color {
-        chartColor(for: temperatureState(celsius))
-    }
-
-    static func temperatureReadoutColor(_ celsius: Double) -> Color {
-        readoutColor(for: temperatureState(celsius))
-    }
-
-    static func batterySemanticColor(level: Double?) -> Color {
-        semanticColor(for: batteryChargeState(level: level))
-    }
-
-    static func batteryChartColor(level: Double?) -> Color {
-        chartColor(for: batteryChargeState(level: level))
-    }
-
-    static func batteryReadoutColor(level: Double?) -> Color {
-        readoutColor(for: batteryChargeState(level: level))
-    }
-
-    static func batteryHealthReadoutColor(_ health: Double?) -> Color {
-        readoutColor(for: batteryHealthState(health))
-    }
+    static func usageSemanticColor(_ fraction: Double) -> Color { semanticColor(for: usageState(fraction)) }
+    static func usageChartColor(_ fraction: Double) -> Color { chartColor(for: usageState(fraction)) }
+    static func usageReadoutColor(_ fraction: Double) -> Color { readoutColor(for: usageState(fraction)) }
+    static func temperatureSemanticColor(_ celsius: Double) -> Color { semanticColor(for: temperatureState(celsius)) }
+    static func temperatureChartColor(_ celsius: Double) -> Color { chartColor(for: temperatureState(celsius)) }
+    static func temperatureReadoutColor(_ celsius: Double) -> Color { readoutColor(for: temperatureState(celsius)) }
+    static func batterySemanticColor(level: Double?) -> Color { semanticColor(for: batteryChargeState(level: level)) }
+    static func batteryChartColor(level: Double?) -> Color { chartColor(for: batteryChargeState(level: level)) }
+    static func batteryReadoutColor(level: Double?) -> Color { readoutColor(for: batteryChargeState(level: level)) }
+    static func batteryHealthReadoutColor(_ health: Double?) -> Color { readoutColor(for: batteryHealthState(health)) }
 }
 
-/// Attention is intentionally separate from visual state. A red chart does not
-/// automatically mean Geraldine should interrupt the user.
+/// Attention is separate from visual state: a red chart does not automatically interrupt the user.
 enum MetricAttentionPolicy {
     static let cpuUsage = 0.88
     static let memoryUsage = 0.85

@@ -84,7 +84,7 @@ Every user-facing capability is classified as one of:
 
 | Surface | Where it lives | Class | CLI / reason |
 | --- | --- | --- | --- |
-| App presence, build, socket health | App lifecycle | A | `status`, `doctor` |
+| App presence, build, socket health | App lifecycle | A | `status`, `status --fresh`, `doctor` |
 | Keep Awake on / off / toggle | Keep Awake page, menu bar, `geraldine:` URLs | A | `awake on`, `awake off`, `awake toggle` |
 | Keep Awake duration | Keep Awake honeycomb, Settings | A | `awake on --for 90m`, `awake on --indefinitely`, `settings set keepAwake.defaultDuration` |
 | Keep Awake policies | Settings | A | `settings set keepAwake.allowDisplaySleep`, `.deactivateOnBattery`, `.pauseWhenScreenLocked` |
@@ -126,6 +126,7 @@ Every user-facing capability is classified as one of:
 | Network speed test | Network panel | C | Performs an explicit network transfer; the CLI adds no network traffic of its own |
 | Onboarding, notifications, design QA | App shell | C | Presentation-only |
 | Module navigation | Sidebar, Command Search | A | `open <page>` |
+| Many commands over kept-alive connections | Agent transport | A | `batch [--parallel]` (NDJSON in, one envelope per line out) |
 | `geraldine:` URL commands | URL handler | A (compatibility) | Existing `activate`, `deactivate`, and `toggle` URLs keep working; the CLI uses the control socket instead |
 
 ## Discovery for people and agents
@@ -136,6 +137,7 @@ geraldine awake --help           # one command: usage, args, side effects
 geraldine help awake             # same
 geraldine commands --json        # machine-readable catalog
 geraldine --version
+printf '["status"]\n["stats","cpu"]\n' | geraldine batch   # many calls, one connection
 ```
 
 `commands --json` returns the catalog inside the standard envelope (shown abridged):
@@ -219,12 +221,31 @@ are rejected before requests, launches, or installation.
 ### `status`
 
 ```text
-geraldine status [--json]
+geraldine status [--fresh] [--json]
 ```
 
 The single call an agent should prefer. It returns the app identity, Keep Awake
 and Stay Active state, the power assertions Geraldine actually holds, and every
 vital.
+
+`launchAtLogin` in `status` is a cached answer. macOS reports it through a
+synchronous `SMAppService` XPC query of about 90 ms, nearly all of a plain
+`status` call, and offers no supported change notification. So the app caches the
+answer with these rules:
+
+- Every change made through Geraldine (the UI or `settings set launchAtLogin`)
+  asks macOS again and replaces the cache.
+- App activation and control-server start drop the cache, so the next read asks
+  macOS.
+- A cached answer older than 30 seconds is still returned at once, but the app
+  revalidates it in the background. A change made in System Settings while
+  Geraldine stays inactive shows up on a later call.
+- `launchAtLoginCheckedAt` (ISO 8601, or `null` before the first answer) says
+  when macOS last answered.
+
+`status --fresh` asks macOS now and costs the XPC round trip. `doctor` and
+`settings get|set launchAtLogin` always ask macOS. `settings list` uses the
+cache, like plain `status`. The query never runs on the app's main actor.
 
 ```json
 {
@@ -236,6 +257,7 @@ vital.
     "pid": 51481,
     "appShape": "menuBarAndWindow",
     "launchAtLogin": true,
+    "launchAtLoginCheckedAt": "2026-10-23T09:09:58Z",
     "socket": "/Users/me/Library/Application Support/Geraldine/control.sock",
     "fullDiskAccess": true,
     "accessibility": true
@@ -353,6 +375,8 @@ Live behaviour:
   catalog order. `appRunning` is `true`.
 - `get` returns `key`, `value`, `kind`, `options`, `requiresRunningApp`, and
   `readOnly`.
+- `get launchAtLogin` and `set launchAtLogin` ask macOS for the current
+  registration first. `list` reports the cached value described under `status`.
 - `set` validates the key and value in the CLI, sends the change to the app, and
   returns `key`, `previousValue`, `value`, and `changed`. The change is applied
   through the live controller and persisted through its normal `didSet` path.
@@ -556,7 +580,8 @@ geraldine doctor [--json]
 ```
 
 Checks, in order: the app process, the control socket (type, owner, mode `0600`),
-Full Disk Access, Accessibility, launch at login, the Keep Awake assertion
+Full Disk Access, Accessibility, launch at login (always asked of macOS, never
+the `status` cache), the Keep Awake assertion
 invariants, installed-app directory presence, actual `geraldine` resolution on
 the caller's supplied `PATH`, and CLI/app build identity.
 
@@ -583,18 +608,37 @@ attributes alone never prove a successful handshake.
 ### Read-only scans
 
 ```text
-geraldine cleanup scan [--json]
-geraldine large-files scan [--path DIR] [--min-size MB] [--json]
-geraldine storage scan [--json]
-geraldine smart-care scan [--json]
-geraldine privacy scan [--json]
-geraldine uninstaller list [--json]
-geraldine login-items list [--json]
+geraldine cleanup scan [--cached] [--max-age SECONDS] [--json]
+geraldine large-files scan [--path DIR] [--min-size MB] [--cached] [--max-age SECONDS] [--json]
+geraldine storage scan [--cached] [--max-age SECONDS] [--json]
+geraldine smart-care scan [--cached] [--max-age SECONDS] [--json]
+geraldine privacy scan [--cached] [--max-age SECONDS] [--json]
+geraldine uninstaller list [--cached] [--max-age SECONDS] [--json]
+geraldine login-items list [--cached] [--max-age SECONDS] [--json]
 ```
 
 None of these deletes, moves, uninstalls, ejects, or changes launchd state.
 Human output shows a preview; JSON carries the full arrays returned by the
 existing scanners, without additional CLI adapter truncation.
+
+- `--cached` (opt-in) returns the app's most recent completed scan result for
+  the same scan key instead of rescanning.
+- `--max-age SECONDS` accepts any finite positive number of seconds (with no
+  artificial upper ceiling), rejects `0`, negatives, `nan`, `inf`, overflow, and
+  subnormal underflow (`1e-324`), and implies `--cached` (either flag order is
+  accepted).
+- Every scan response adds `"cached": true|false` and `"cachedAt": "<ISO-8601 UTC>"`
+  to its top-level `result` object. Cache hits also append
+  `Cached result from <timestamp>.` to human `text` output.
+- Concurrent identical scans coalesce via single-flight deduplication: cancelling
+  one waiter cancels only its own continuation, and the underlying detached scan
+  is cancelled only when all waiters leave. Cancelled scans and scans whose
+  `diagnostics.failure` is non-null are never cached. Up to 32 entries are kept,
+  evicting the oldest `cachedAt` first.
+- `large-files scan` validates `--min-size`, folder existence, and directory
+  status *before* checking the cache, so a deleted or replaced folder still
+  returns an error even with `--cached`. Cache keys normalize the folder via
+  `standardizedFileURL.path` while preserving the requested `root` path in JSON.
 
 `cleanup`, `large-files`, and `privacy` share this shape:
 
@@ -644,6 +688,56 @@ would need an action are reported, never queued.
 `scannedItems`, and `diagnostics`. `login-items list` returns `items[]` with
 `label`, `name`, `program`, `plistPath`, `scope`, `enabled`, `editable`, plus
 `count` and `diagnostics`.
+
+### `batch`
+
+```text
+geraldine batch [--parallel] [--json] < requests.ndjson
+```
+
+`batch` lets an agent issue many commands without starting a new process and a
+new connection for each one. Each stdin line is a JSON array of command-line
+arguments, such as `["stats","cpu"]` or `["settings","get","appShape"]`. Each
+line is answered by exactly one JSON envelope on stdout, in input order. Blank
+lines are skipped.
+
+```bash
+printf '%s\n' '["status"]' '["stats","cpu"]' '["usage"]' | geraldine batch
+printf '%s\n' '["stats","cpu"]' '["stats","gpu"]' '["cleanup","scan","--cached"]' | geraldine batch --parallel
+```
+
+- Each line goes through the same parser, validation, offline fallbacks, and
+  error envelope as the standalone command. Output is always JSON, and a failing
+  line prints its error envelope on stdout so the stream stays one per line.
+- By default (`batch` without `--parallel`), execution is strictly serial over
+  one kept-alive, peer-verified socket connection. If the server closed it while
+  idle, or is an older build that does not keep connections alive, the CLI
+  reconnects *before* writing the next request. It never retries a request it
+  already sent.
+- `--parallel` runs read-only lines concurrently (bounded to 8 pooled kept-alive
+  connections) while buffering out-of-order completions to stream envelopes in
+  exact input order:
+  - Parallel-safe: `--version`, `--help`, `help`, `commands`, `status`, `stats`,
+    `processes`, `devices`, `permissions`, `doctor`, `cleanup`, `large-files`,
+    `storage`, `smart-care`, `privacy`, `uninstaller`, `login-items`, `usage`
+    (only without `--refresh`), `settings list|get`, and `widgets list`.
+  - Serial barriers (wait for prior in-flight lines to finish, run alone on the
+    reader thread, then release subsequent lines): any line with `--launch`,
+    `awake`, `stay-active`, `settings set`, `widgets show|hide|size|move|reset`,
+    `usage --refresh`, `open`, `install-cli`, and unknown commands.
+  - Malformed or disallowed lines (`--socket`, nested `batch`, `stats --watch`)
+    complete immediately at their input index without waiting on a barrier or
+    consuming a worker slot.
+  - All other positional arguments or flags to `batch` (e.g. `--parallel=yes`,
+    duplicate `--parallel`) fail with exit code `2`.
+- `--socket` belongs on `batch` itself. `--timeout` on `batch` is the default
+  deadline for every line, and a line may set its own. `--socket` inside a line,
+  nested `batch`, and `stats --watch` are usage errors for that line only.
+- The exit code is the lowest-index failing line's code (even in `--parallel`
+  mode when a later line fails earlier in wall time), or `0` when every line
+  succeeded.
+- Local commands (`commands`, `help`, `--version`, offline `settings`) still
+  run locally inside a batch.
 
 ### `commands`, `install-cli`, `help`, `version`
 
@@ -790,6 +884,14 @@ as cached GPU/thermal observations whose sampling is paused.
 
 Requests and responses are newline framed without a product line-size cap.
 New chunks are searched once rather than repeatedly rescanning a growing frame.
+
+On the socket, a request may set `"keepAlive": true`. The app then answers on
+the same connection, echoes `"keepAlive": true` in that reply, and keeps
+reading further request lines, answering them one at a time in arrival order.
+A reply without the echo means a legacy server that will close the connection.
+A request without `keepAlive` keeps the original contract: one reply, then
+close. EOF still cancels the in-flight handler. `keepAlive` is a transport
+field: `geraldine batch` uses it and strips it from the envelopes it prints.
 There is no implicit server/client request deadline; an explicit `--timeout`
 bounds that caller's request. A partial reply cannot reset the budget.
 
@@ -889,6 +991,24 @@ local setters and app activation cannot cover external changes. Its Apple DTS
 reference is [thread 784801](https://developer.apple.com/forums/thread/784801).
 The deployment preserves fresh authoritative launch-at-login status and reports
 this OS-bound latency. No latency code or freshness-policy change was made.
+
+Superseded on 2026-12-07: plain `status` now serves launch-at-login from the
+revalidated, single-flight ticket cache described under [`status`](#status)
+(cold-start bursts coalesce onto one XPC query, and `invalidate()` during an
+in-flight revalidation launches a new `.utility` ticket without losing updates
+or leaking continuations). Fresh answers moved to `status --fresh`, `doctor`,
+and `settings get|set launchAtLogin`, and no XPC query runs on the main actor.
+`status` (when cold or `--fresh`) and `doctor` run `LaunchAtLogin` and IOPM
+assertion queries concurrently. `stats <metric>` builds only the requested
+metric instead of all seven, `SettingsCatalog.definitionsJSON` is cached once,
+`ControlFormat.iso(_:)` uses thread-safe `Date.ISO8601Format()`, and
+`ControlSocket` uses a cursor-based `LineFrameBuffer` (avoiding O(N²) prefix
+shifts on pipelined bursts and releasing buffers larger than 256 KiB on drain).
+`batch [--parallel]`, socket keep-alive, and opt-in scan caching (`--cached` /
+`--max-age`) with single-flight coalescing further reduce multi-call latency.
+Live latency against an installed build has not been re-measured; isolated
+fixture benchmarks live in `Track1AgentControlPerfTests` and
+`Neon4AgentControlPerfTests`.
 
 The server itself adds no idle work: it waits on a dispatch read source, not a
 timer, and request handling runs off the accept path. It retains the listener

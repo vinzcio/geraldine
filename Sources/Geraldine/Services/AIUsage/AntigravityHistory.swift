@@ -5,6 +5,14 @@ import SQLite3
 
 /// Reads only generation metadata from native conversation databases, never conversation text.
 enum AntigravityHistory {
+    private static let reasoningSuffixRegex = try! NSRegularExpression(pattern: "-(low|medium|high)$")
+    private static let trailingParenRegex = try! NSRegularExpression(pattern: #"\s*\([^)]*\)\s*$"#)
+    private static let claudeVersionRegex = try! NSRegularExpression(pattern: #"^claude-(4(?:\.\d+)?)-(sonnet|opus|haiku)"#)
+
+    private static func replacing(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
     static func read(_ file: URL) throws -> [AIHistoryRecord] {
         let db = try HistoryDatabase(file)
         let tables = try db.names("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -42,7 +50,7 @@ enum AntigravityHistory {
                     let modelName = (id < Double(Int.max) ? knownModels[Int(id)] : nil) ?? normalize(name, id: id)
                     records.append(AIHistoryRecord(model: modelName, date: date ?? fallback, tokens: tokens,
                         keys: keys.isEmpty ? ["antigravity:\(file.deletingPathExtension().lastPathComponent):\(step):\(idx):\(index)"] : keys,
-                        rateModel: modelName.replacingOccurrences(of: "-(low|medium|high)$", with: "", options: .regularExpression)))
+                        rateModel: replacing(reasoningSuffixRegex, in: modelName, with: "")))
                 }
             }
         }
@@ -51,9 +59,8 @@ enum AntigravityHistory {
 
     private static func normalize(_ name: String, id: Double) -> String {
         guard !name.isEmpty else { return "antigravity-unknown-\(String(format: "%.0f", id))" }
-        let normalized = name.lowercased().replacingOccurrences(of: #"\s*\([^)]*\)\s*$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: " ", with: "-")
-            .replacingOccurrences(of: #"^claude-(4(?:\.\d+)?)-(sonnet|opus|haiku)"#, with: "claude-$2-$1", options: .regularExpression)
+        let stripped = replacing(trailingParenRegex, in: name.lowercased(), with: "").replacingOccurrences(of: " ", with: "-")
+        let normalized = replacing(claudeVersionRegex, in: stripped, with: "claude-$2-$1")
         return normalized.hasPrefix("claude-") ? normalized.replacingOccurrences(of: ".", with: "-") : normalized
     }
     // Native numeric identifiers from T3's Antigravity metadata reader. Unrecognized IDs stay unpriced.

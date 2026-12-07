@@ -1,9 +1,9 @@
-import Foundation
 import AppKit
+import Foundation
+import IOKit
 
-/// One device attached to this Mac — an external drive, a Bluetooth peripheral,
-/// or a USB-connected iPhone/iPad. Mirrors CleanMyMac's "Connected Devices" module
-/// (peripherals attached to the Mac), not a scan of the local network.
+/// One peripheral attached to this Mac: an external drive, a USB iPhone/iPad,
+/// or a connected Bluetooth device.
 struct ConnectedDevice: Identifiable, Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case drive, iosDevice, bluetooth
@@ -34,8 +34,7 @@ struct ConnectedDevice: Identifiable, Equatable, Sendable {
     var volumeURL: URL?       // present when the device can be ejected
 
     var lowBattery: Bool {
-        guard battery != nil else { return false }
-        return MetricPresentationPolicy.batteryChargeState(level: battery) != .good
+        battery != nil && MetricPresentationPolicy.batteryChargeState(level: battery) != .good
     }
     var ejectable: Bool { volumeURL != nil }
 }
@@ -45,20 +44,14 @@ struct DeviceRefreshCoordinator {
     private(set) var hasPendingRequest = false
 
     mutating func requestRefresh() -> Bool {
-        guard !isRunning else {
-            hasPendingRequest = true
-            return false
-        }
+        guard !isRunning else { hasPendingRequest = true; return false }
         isRunning = true
         return true
     }
 
     mutating func completeRefresh() -> Bool {
         guard isRunning else { return false }
-        guard hasPendingRequest else {
-            isRunning = false
-            return false
-        }
+        guard hasPendingRequest else { isRunning = false; return false }
         hasPendingRequest = false
         return true
     }
@@ -78,6 +71,7 @@ final class DeviceMonitor: ObservableObject {
     private var refreshCoordinator = DeviceRefreshCoordinator()
     private let scanner: Scanner
     private let onScanPublication: PublicationObserver
+    nonisolated private static let bluetoothCache = CoalescedTTLCache<[ConnectedDevice]>(ttl: .seconds(5))
 
     init(
         scanner: @escaping Scanner = { await DeviceMonitor.scanAllDevices() },
@@ -89,7 +83,6 @@ final class DeviceMonitor: ObservableObject {
         ejectErrors = initialEjectErrors
     }
 
-    /// Begin watching for volume mount/unmount events and do an initial scan.
     func start() {
         guard !observing else { return }
         observing = true
@@ -113,12 +106,10 @@ final class DeviceMonitor: ObservableObject {
     private func startScan() {
         let scanner = scanner
         Task.detached(priority: .utility) {
-            let scanned = await scanner()
-            let all = scanned.sorted(by: Self.order)
+            let all = await scanner().sorted(by: Self.order)
             await MainActor.run {
                 self.devices = all
-                let currentIDs = Set(all.map(\.id))
-                self.ejectErrors = Self.pruneEjectErrors(self.ejectErrors, currentIDs: currentIDs)
+                self.ejectErrors = Self.pruneEjectErrors(self.ejectErrors, currentIDs: Set(all.map(\.id)))
                 if self.refreshCoordinator.completeRefresh() {
                     self.startScan()
                 } else {
@@ -137,12 +128,13 @@ final class DeviceMonitor: ObservableObject {
             guard let self else { return }
             await Task.yield()
             defer { ejectingIDs.remove(device.id) }
-            let errorMessage = await Task.detached(priority: .userInitiated) {
+            let errorMessage = await Task.detached(priority: .userInitiated) { () -> String? in
                 do {
                     try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-                    return nil as String?
+                    return nil
                 } catch {
-                    return Self.ejectMessage(for: error)
+                    let msg = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return msg.isEmpty ? "macOS reported an unknown error." : msg
                 }
             }.value
             if let errorMessage {
@@ -153,36 +145,21 @@ final class DeviceMonitor: ObservableObject {
         }
     }
 
-    func isEjecting(_ device: ConnectedDevice) -> Bool {
-        ejectingIDs.contains(device.id)
-    }
-
-    func ejectError(for device: ConnectedDevice) -> String? {
-        ejectErrors[device.id]
-    }
+    func isEjecting(_ device: ConnectedDevice) -> Bool { ejectingIDs.contains(device.id) }
+    func ejectError(for device: ConnectedDevice) -> String? { ejectErrors[device.id] }
 
     nonisolated static func order(_ a: ConnectedDevice, _ b: ConnectedDevice) -> Bool {
-        if a.lowBattery != b.lowBattery { return a.lowBattery }       // low battery floats to top
+        if a.lowBattery != b.lowBattery { return a.lowBattery }
         if a.kind.rank != b.kind.rank { return a.kind.rank < b.kind.rank }
         return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
     }
 
-    nonisolated private static func ejectMessage(for error: Error) -> String {
-        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        return message.isEmpty ? "macOS reported an unknown error." : message
-    }
-
-    nonisolated static func pruneEjectErrors(
-        _ errors: [String: String],
-        currentIDs: Set<String>
-    ) -> [String: String] {
+    nonisolated static func pruneEjectErrors(_ errors: [String: String], currentIDs: Set<String>) -> [String: String] {
         errors.filter { currentIDs.contains($0.key) }
     }
 
     nonisolated static func scanAllDevices() async -> [ConnectedDevice] {
-        let drives = scanDrives()
-        let profile = scanSystemProfiler()    // Bluetooth + USB iOS in one call
-        return drives + profile.ios + profile.bluetooth
+        scanDrives() + scanUSBiOSDevices() + scanBluetooth()
     }
 
     // MARK: - External drives
@@ -194,53 +171,79 @@ final class DeviceMonitor: ObservableObject {
         ]
         guard let urls = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else { return [] }
-
-        var out: [ConnectedDevice] = []
-        for url in urls {
-            guard let v = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+        let keySet = Set(keys)
+        return urls.compactMap { url in
+            guard let v = try? url.resourceValues(forKeys: keySet) else { return nil }
             let ejectable = v.volumeIsEjectable ?? false
-            let removable = v.volumeIsRemovable ?? false
-            // External storage only — skip the internal boot drive and network shares.
-            guard ejectable || removable else { continue }
-
-            let name = v.volumeName ?? url.lastPathComponent
+            guard ejectable || (v.volumeIsRemovable ?? false) else { return nil }
             let total = Double(v.volumeTotalCapacity ?? 0)
             let free = Double(v.volumeAvailableCapacity ?? 0)
             let detail = total > 0 ? "\(Fmt.size(free)) free of \(Fmt.size(total))" : "Mounted"
-            out.append(ConnectedDevice(id: "vol:\(url.path)", name: name, kind: .drive,
-                                       battery: nil, detail: detail,
-                                       volumeURL: ejectable ? url : nil))
+            return ConnectedDevice(id: "vol:\(url.path)", name: v.volumeName ?? url.lastPathComponent,
+                                   kind: .drive, battery: nil, detail: detail, volumeURL: ejectable ? url : nil)
         }
-        return out
     }
 
-    // MARK: - Bluetooth + USB (system_profiler)
+    // MARK: - USB iPhone/iPad (IO registry)
 
-    nonisolated private static func scanSystemProfiler()
-        -> (bluetooth: [ConnectedDevice], ios: [ConnectedDevice]) {
-        let r = Shell.run("/usr/sbin/system_profiler",
-                          ["SPBluetoothDataType", "SPUSBDataType", "-json"])
-        guard r.status == 0,
-              let data = r.output.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return ([], []) }
-        return (parseBluetooth(root), parseUSB(root))
+    nonisolated private static func scanUSBiOSDevices() -> [ConnectedDevice] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &iterator) == KERN_SUCCESS else {
+            return []
+        }
+        defer { IOObjectRelease(iterator) }
+        var devices: [(name: String, serial: String?)] = []
+        while case let device = IOIteratorNext(iterator), device != IO_OBJECT_NULL {
+            defer { IOObjectRelease(device) }
+            func string(_ keys: String...) -> String? {
+                for key in keys {
+                    if let value = IORegistryEntryCreateCFProperty(device, key as CFString, kCFAllocatorDefault, 0)?
+                        .takeRetainedValue() as? String, !value.isEmpty { return value }
+                }
+                return nil
+            }
+            devices.append((string("USB Product Name", "kUSBProductString") ?? "",
+                            string("USB Serial Number", "kUSBSerialNumberString")))
+        }
+        return iOSDevices(in: devices)
+    }
+
+    /// Phones, tablets and iPods among USB devices, one entry per serial number.
+    nonisolated static func iOSDevices(in devices: [(name: String, serial: String?)]) -> [ConnectedDevice] {
+        var seen = Set<String>()
+        return devices.compactMap { device in
+            let lower = device.name.lowercased()
+            guard lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod") else { return nil }
+            let id = "ios:\(device.serial ?? device.name)"
+            guard seen.insert(id).inserted else { return nil }
+            return ConnectedDevice(id: id, name: device.name, kind: .iosDevice, battery: nil,
+                                   detail: "Connected Via USB", volumeURL: nil)
+        }
+    }
+
+    // MARK: - Bluetooth (system_profiler)
+
+    /// Peripheral battery levels come from bluetoothd via System Information,
+    /// avoiding a Bluetooth privacy permission prompt. Coalesced with a 5 s TTL.
+    nonisolated private static func scanBluetooth() -> [ConnectedDevice] {
+        bluetoothCache.get {
+            let r = Shell.run("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"])
+            guard r.status == 0,
+                  let root = try? JSONSerialization.jsonObject(with: Data(r.stdout.utf8)) as? [String: Any]
+            else { return nil }
+            return parseBluetooth(root)
+        } ?? []
     }
 
     nonisolated private static func parseBluetooth(_ root: [String: Any]) -> [ConnectedDevice] {
         guard let controllers = root["SPBluetoothDataType"] as? [[String: Any]] else { return [] }
         var out: [ConnectedDevice] = []
         for controller in controllers {
-            guard let connected = controller["device_connected"] as? [[String: Any]] else { continue }
-            for wrapper in connected {
+            for wrapper in controller["device_connected"] as? [[String: Any]] ?? [] {
                 for (name, value) in wrapper {
                     guard let info = value as? [String: Any] else { continue }
-                    let battery = batteryLevel(info)
-                    // The adjacent indicator owns the battery value and its chart-matched
-                    // color; repeating it here creates a second, neutral-colored readout.
-                    let detail = "Connected"
                     out.append(ConnectedDevice(id: "bt:\(name)", name: name, kind: .bluetooth,
-                                               battery: battery, detail: detail, volumeURL: nil))
+                                               battery: batteryLevel(info), detail: "Connected", volumeURL: nil))
                 }
             }
         }
@@ -248,46 +251,15 @@ final class DeviceMonitor: ObservableObject {
     }
 
     nonisolated private static func batteryLevel(_ info: [String: Any]) -> Double? {
-        // Single-cell devices (mouse, keyboard, headphones) report one of these.
         for key in ["device_batteryLevelMain", "device_batteryLevelSingle", "device_batteryLevel"] {
             if let raw = info[key] as? String, let pct = percent(raw) { return pct }
         }
-        // Multi-cell devices (AirPods) report left/right/case — surface the lowest.
-        let multi = ["device_batteryLevelLeft", "device_batteryLevelRight", "device_batteryLevelCase"]
-            .compactMap { info[$0] as? String }
-            .compactMap(percent)
-        return multi.min()
+        return ["device_batteryLevelLeft", "device_batteryLevelRight", "device_batteryLevelCase"]
+            .compactMap { (info[$0] as? String).flatMap(percent) }.min()
     }
 
-    /// "85%" → 0.85
     nonisolated private static func percent(_ raw: String) -> Double? {
-        let digits = raw.trimmingCharacters(in: CharacterSet(charactersIn: "% "))
-        guard let value = Double(digits) else { return nil }
+        guard let value = Double(raw.trimmingCharacters(in: CharacterSet(charactersIn: "% "))) else { return nil }
         return max(0, min(1, value / 100))
-    }
-
-    nonisolated private static func parseUSB(_ root: [String: Any]) -> [ConnectedDevice] {
-        guard let controllers = root["SPUSBDataType"] as? [[String: Any]] else { return [] }
-        var found: [ConnectedDevice] = []
-        var seen = Set<String>()
-        func walk(_ items: [[String: Any]]) {
-            for item in items {
-                let name = (item["_name"] as? String) ?? ""
-                let lower = name.lowercased()
-                if lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod") {
-                    let id = "ios:\((item["serial_num"] as? String) ?? name)"
-                    if seen.insert(id).inserted {
-                        found.append(ConnectedDevice(id: id, name: name, kind: .iosDevice,
-                                                     battery: nil, detail: "Connected Via USB",
-                                                     volumeURL: nil))
-                    }
-                }
-                if let children = item["_items"] as? [[String: Any]] { walk(children) }
-            }
-        }
-        for controller in controllers {
-            if let items = controller["_items"] as? [[String: Any]] { walk(items) }
-        }
-        return found
     }
 }

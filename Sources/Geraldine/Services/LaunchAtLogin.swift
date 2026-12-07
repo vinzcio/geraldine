@@ -1,18 +1,151 @@
+import Foundation
 import ServiceManagement
 
+/// Launch-at-login state backed by a single-flight, ticket-ordered cache so the
+/// ~90 ms synchronous `SMAppService.mainApp.status` XPC call never blocks the
+/// caller's actor or fans out on cold-start bursts.
 enum LaunchAtLogin {
-    static var isEnabled: Bool {
-        SMAppService.mainApp.status == .enabled
-    }
+    static let maxAge: TimeInterval = 30
+    private static let cache = LaunchAtLoginStatusCache()
+
+    /// Authoritative: asks macOS now (blocking) and refreshes the cache.
+    static var isEnabled: Bool { cache.query() }
+    /// When the cached answer was obtained, if there is one.
+    static var checkedAt: Date? { cache.snapshot()?.at }
+    /// The cached answer, querying synchronously only when cold.
+    static var cachedIsEnabled: Bool { cache.cachedValue() ?? cache.query() }
+
+    /// Warm answer immediately when `fresh` is false; cold bursts coalesce onto
+    /// the active ticket. `fresh: true` forces a new background query.
+    static func value(fresh: Bool) async -> Bool { await cache.value(fresh: fresh) }
+
+    static func invalidate() { cache.invalidate() }
 
     @discardableResult
     static func set(_ enabled: Bool) -> Bool {
+        defer { _ = cache.query() } // Re-read even on failure (e.g. requiresApproval).
         do {
-            if enabled { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             return true
         } catch {
             return false
         }
+    }
+}
+
+final class LaunchAtLoginStatusCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let readStatus: @Sendable () -> Bool
+    private let now: @Sendable () -> Date
+    private var stored: (enabled: Bool, at: Date)?
+    private var issued = 0
+    private var storedTicket = 0
+    private var activeTicket: Int?
+    private var waitersByTicket: [Int: [CheckedContinuation<Bool, Never>]] = [:]
+
+    init(
+        readStatus: @escaping @Sendable () -> Bool = { SMAppService.mainApp.status == .enabled },
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.readStatus = readStatus
+        self.now = now
+    }
+
+    func snapshot() -> (enabled: Bool, at: Date)? { lock.withLock { stored } }
+
+    func query() -> Bool {
+        let ticket = lock.withLock { issued += 1; return issued }
+        let enabled = readStatus()
+        complete(ticket: ticket, enabled: enabled)
+        return enabled
+    }
+
+    func cachedValue() -> Bool? {
+        let (result, reval): (Bool?, Int?) = lock.withLock {
+            guard let current = stored else { return (nil, nil) }
+            let stale = now().timeIntervalSince(current.at) > LaunchAtLogin.maxAge
+            return (current.enabled, stale ? startRevalidationLocked() : nil)
+        }
+        if let reval { dispatch(ticket: reval, qos: .utility) }
+        return result
+    }
+
+    func value(fresh: Bool) async -> Bool {
+        if !fresh, let cached = cachedValue() { return cached }
+        return await withCheckedContinuation { continuation in
+            enum Action { case immediate(Bool, Int?), launched(Int), coalesced }
+            let action: Action = lock.withLock {
+                if !fresh, let current = stored {
+                    let stale = now().timeIntervalSince(current.at) > LaunchAtLogin.maxAge
+                    return .immediate(current.enabled, stale ? startRevalidationLocked() : nil)
+                }
+                if !fresh, let active = activeTicket, active > storedTicket {
+                    waitersByTicket[active, default: []].append(continuation)
+                    return .coalesced
+                }
+                let ticket = issueActiveTicketLocked()
+                waitersByTicket[ticket] = [continuation]
+                return .launched(ticket)
+            }
+            switch action {
+            case .immediate(let enabled, let reval):
+                if let reval { dispatch(ticket: reval, qos: .utility) }
+                continuation.resume(returning: enabled)
+            case .launched(let ticket):
+                dispatch(ticket: ticket, qos: .userInitiated)
+            case .coalesced:
+                break
+            }
+        }
+    }
+
+    /// Drops the cache, supersedes any in-flight query, moves waiting continuations
+    /// to a fresh `.utility` ticket so none can leak, and launches that ticket.
+    func invalidate() {
+        let ticket: Int = lock.withLock {
+            stored = nil
+            storedTicket = issued
+            let next = issueActiveTicketLocked()
+            var moved: [CheckedContinuation<Bool, Never>] = []
+            for key in waitersByTicket.keys where key < next {
+                if let list = waitersByTicket.removeValue(forKey: key) { moved += list }
+            }
+            if !moved.isEmpty { waitersByTicket[next] = moved }
+            return next
+        }
+        dispatch(ticket: ticket, qos: .utility)
+    }
+
+    private func issueActiveTicketLocked() -> Int {
+        issued += 1
+        activeTicket = issued
+        return issued
+    }
+
+    private func startRevalidationLocked() -> Int? {
+        if let active = activeTicket, active > storedTicket { return nil }
+        return issueActiveTicketLocked()
+    }
+
+    private func dispatch(ticket: Int, qos: DispatchQoS.QoSClass) {
+        DispatchQueue.global(qos: qos).async { [self] in
+            complete(ticket: ticket, enabled: readStatus())
+        }
+    }
+
+    private func complete(ticket: Int, enabled: Bool) {
+        let waiters: [CheckedContinuation<Bool, Never>] = lock.withLock {
+            if ticket > storedTicket {
+                stored = (enabled, now())
+                storedTicket = ticket
+            }
+            if let active = activeTicket, active <= ticket { activeTicket = nil }
+            var ready: [CheckedContinuation<Bool, Never>] = []
+            for key in waitersByTicket.keys where key <= ticket {
+                if let list = waitersByTicket.removeValue(forKey: key) { ready += list }
+            }
+            return ready
+        }
+        for waiter in waiters { waiter.resume(returning: enabled) }
     }
 }

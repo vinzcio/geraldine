@@ -1,11 +1,8 @@
 import Darwin
 import Foundation
 
-/// Drive an official agent TUI just long enough to run a local slash command.
-/// The child owns authentication; Geraldine only types the command and reads
-/// the screen. The TUI runs in its own session with the PTY as its controlling
-/// terminal: if Geraldine quits or crashes mid-capture, closing the master
-/// hangs that terminal up and the TUI exits instead of running on unowned.
+/// Drives an official agent TUI inside its own session with a PTY as its
+/// controlling terminal so closing the master hangs it up on exit or crash.
 enum AgentPTY {
     struct Step: Sendable {
         var afterContaining: String?
@@ -13,17 +10,20 @@ enum AgentPTY {
         var write: Data
     }
 
-    /// A screen that may or may not appear, such as an approval dialog. Answered
-    /// once, and only while its text is on screen.
     struct PromptReply: Sendable {
         var containing: String
         var write: Data
     }
 
-    /// Screens are matched on text with the escape sequences removed, so styling
-    /// such as a reverse-video fake cursor inside a placeholder cannot hide it.
-    /// After each step or prompt reply, the next trigger must arrive in new
-    /// output: a keystroke never lands on a dialog that opened in between.
+    private static let ansiReplacements: [(regex: NSRegularExpression, template: String)] = [
+        // Cursor-positioned redraws contain no newlines; separate their text.
+        (try! NSRegularExpression(pattern: #"\x{1B}\[[0-9;]*[Hf]"#), "\n"),
+        // Any CSI sequence, including private forms like kitty keyboard `ESC[>1u`.
+        (try! NSRegularExpression(pattern: #"\x{1B}\[[0-?]*[ -/]*[@-~]"#), ""),
+        (try! NSRegularExpression(pattern: #"\x{1B}\][^\x{07}]*\x{07}"#), ""),
+        (try! NSRegularExpression(pattern: #"\x{1B}[=>]"#), "")
+    ]
+
     static func capture(
         executable: URL,
         arguments: [String],
@@ -43,15 +43,9 @@ enum AgentPTY {
             if master >= 0 { close(master) }
             return ""
         }
-        // The window size only sticks once the slave is open; set before that,
-        // the child's first open resets it and the TUI lays out one column
-        // wide. O_NOCTTY keeps this descriptor from claiming the terminal, and
-        // it closes once the child has opened its own.
+        // Hold the slave open briefly so TIOCSWINSZ sticks before the child's first open.
         let sizer = open(slaveName, O_RDWR | O_NOCTTY | O_CLOEXEC)
-        guard sizer >= 0 else {
-            close(master)
-            return ""
-        }
+        guard sizer >= 0 else { close(master); return "" }
         var size = winsize(ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(sizer, TIOCSWINSZ, &size)
         _ = ioctl(master, TIOCSWINSZ, &size)
@@ -63,25 +57,19 @@ enum AgentPTY {
         env["LINES"] = "40"
         env["TERM"] = env["TERM"].flatMap { $0.isEmpty ? nil : $0 } ?? "xterm-256color"
         env["COLORTERM"] = env["COLORTERM"] ?? "truecolor"
-        environment.forEach { env[$0.key] = $0.value }
+        for (k, v) in environment { env[k] = v }
+
         let spawned = spawnSession(executable: executable, arguments: arguments, terminal: slaveName,
                                    directory: workingDirectory ?? homeDirectory, environment: env)
         close(sizer)
-        guard let pid = spawned else {
-            close(master)
-            return ""
-        }
+        guard let pid = spawned else { close(master); return "" }
         setNonBlocking(master)
         kill(pid, SIGWINCH)
 
         let started = Date()
         var collected = Data()
-        var raw = ""
-        var plain = ""
-        // Bytes before `fresh` were on screen before the last keystroke.
-        var fresh = 0
-        var freshPlain = ""
-        var nextStep = 0
+        var raw = "", plain = "", freshPlain = ""
+        var fresh = 0, nextStep = 0
         var lastStepAt = started
         var answered = Set<Int>()
         var queries = QueryResponder()
@@ -96,23 +84,22 @@ enum AgentPTY {
         }
 
         while Date().timeIntervalSince(started) < timeout {
-            if let chunk = readAvailable(master), !chunk.isEmpty {
+            let chunk = readAvailable(master)
+            if let chunk, !chunk.isEmpty {
                 collected.append(chunk)
                 raw = decode(collected)
                 plain = stripANSI(raw)
                 freshPlain = fresh == 0 ? plain : stripANSI(decode(collected.suffix(from: fresh)))
             } else if !isRunning(pid, reaped: &reaped) {
-                if let rest = readAvailable(master) {
-                    collected.append(rest)
-                }
+                if let rest = readAvailable(master) { collected.append(rest) }
                 break
+            } else if chunk == nil {
+                AgentCLI.waitReadable(master, timeout: 0.05)
             } else {
-                Thread.sleep(forTimeInterval: 0.05)
+                AgentCLI.waitForExit([pid], until: Date().addingTimeInterval(0.05))
             }
 
-            if abortContaining.contains(where: { containsLoose(plain, $0) }) {
-                break
-            }
+            if abortContaining.contains(where: { containsLoose(plain, $0) }) { break }
             for reply in queries.replies(for: raw, colorQuery: replyColorQuery) {
                 writeMaster(master, reply)
             }
@@ -125,20 +112,20 @@ enum AgentPTY {
             }
             if nextStep < steps.count {
                 let step = steps[nextStep]
-                let elapsed = Date().timeIntervalSince(lastStepAt)
                 let matched = step.afterContaining.map { containsLoose(freshPlain, $0) } ?? true
-                if matched, elapsed >= step.afterSeconds {
+                if matched, Date().timeIntervalSince(lastStepAt) >= step.afterSeconds {
                     keystroke(step.write)
                     nextStep += 1
                 }
             } else if stopContaining.contains(where: { containsLoose(freshPlain, $0) }) {
                 let drainUntil = Date().addingTimeInterval(0.9)
                 while Date() < drainUntil {
-                    if let extra = readAvailable(master), !extra.isEmpty {
-                        collected.append(extra)
-                    } else {
-                        Thread.sleep(forTimeInterval: 0.05)
+                    guard let extra = readAvailable(master) else {
+                        AgentCLI.waitReadable(master, timeout: drainUntil.timeIntervalSinceNow)
+                        continue
                     }
+                    guard !extra.isEmpty else { break }
+                    collected.append(extra)
                 }
                 break
             }
@@ -146,8 +133,7 @@ enum AgentPTY {
         return stripANSI(decode(collected))
     }
 
-    /// Answers the queries Grok (and similar TUIs) send before they will paint.
-    /// A PTY that ignores DA / kitty keyboard / cursor-position hangs on a blank screen.
+    /// Table-driven responder for terminal queries TUIs send before painting.
     struct QueryResponder {
         var cursor = false
         var version = false
@@ -156,41 +142,47 @@ enum AgentPTY {
         var kittyKeyboard = false
         var trustedDirectory = false
 
+        private struct Rule {
+            let flag: WritableKeyPath<QueryResponder, Bool>
+            let requiresColorQuery: Bool
+            let matches: (String) -> Bool
+            let responses: [Data]
+        }
+
+        private static let rules: [Rule] = [
+            Rule(flag: \.cursor, requiresColorQuery: false,
+                 matches: { $0.contains("[6n") },
+                 responses: [Data("\u{1b}[1;1R".utf8)]),
+            Rule(flag: \.version, requiresColorQuery: false,
+                 matches: { $0.contains("[>0q") },
+                 responses: [Data("\u{1b}P>|xterm-256color\u{1b}\\".utf8)]),
+            Rule(flag: \.deviceAttributes, requiresColorQuery: false,
+                 matches: { $0.contains("\u{1b}[c") || $0.contains("\u{1b}[0c") },
+                 responses: [Data("\u{1b}[?62;1;4;6;9;15;22;29c".utf8)]),
+            Rule(flag: \.kittyKeyboard, requiresColorQuery: false,
+                 matches: { $0.contains("[?u") },
+                 responses: [Data("\u{1b}[?0u".utf8)]),
+            Rule(flag: \.color, requiresColorQuery: true,
+                 matches: { $0.contains("]11;?") },
+                 responses: [Data("\u{1b}]11;rgb:1e1e/1e1e/1e1e\u{07}".utf8),
+                             Data("\u{1b}]10;rgb:ffff/ffff/ffff\u{07}".utf8)]),
+            Rule(flag: \.trustedDirectory, requiresColorQuery: false,
+                 matches: { AgentPTY.containsLoose($0, "Do you trust the contents of this directory") },
+                 responses: [Data("y\r".utf8)])
+        ]
+
         mutating func replies(for text: String, colorQuery: Bool) -> [Data] {
             var out: [Data] = []
-            if !cursor, text.contains("[6n") {
-                out.append(Data("\u{1b}[1;1R".utf8))
-                cursor = true
-            }
-            if !version, text.contains("[>0q") {
-                out.append(Data("\u{1b}P>|xterm-256color\u{1b}\\".utf8))
-                version = true
-            }
-            if !deviceAttributes, text.contains("\u{1b}[c") || text.contains("\u{1b}[0c") {
-                out.append(Data("\u{1b}[?62;1;4;6;9;15;22;29c".utf8))
-                deviceAttributes = true
-            }
-            if !kittyKeyboard, text.contains("[?u") {
-                out.append(Data("\u{1b}[?0u".utf8))
-                kittyKeyboard = true
-            }
-            if colorQuery, !color, text.contains("]11;?") {
-                out.append(Data("\u{1b}]11;rgb:1e1e/1e1e/1e1e\u{07}".utf8))
-                out.append(Data("\u{1b}]10;rgb:ffff/ffff/ffff\u{07}".utf8))
-                color = true
-            }
-            if !trustedDirectory, AgentPTY.containsLoose(text, "Do you trust the contents of this directory") {
-                out.append(Data("y\r".utf8))
-                trustedDirectory = true
+            for rule in Self.rules {
+                if rule.requiresColorQuery && !colorQuery { continue }
+                guard !self[keyPath: rule.flag], rule.matches(text) else { continue }
+                self[keyPath: rule.flag] = true
+                out.append(contentsOf: rule.responses)
             }
             return out
         }
     }
 
-    /// posix_spawn with POSIX_SPAWN_SETSID. The child opens the slave itself,
-    /// which makes it the new session's controlling terminal, so the child gets
-    /// SIGHUP when the master closes, including when Geraldine exits. Every
-    /// other descriptor is closed in the child, so it never holds the master.
     private static func spawnSession(executable: URL, arguments: [String], terminal: String,
                                      directory: URL, environment: [String: String]) -> pid_t? {
         var attributes: posix_spawnattr_t?
@@ -206,39 +198,33 @@ enum AgentPTY {
               posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) == 0 else { return nil }
         let argv = ([executable.path] + arguments).map { strdup($0) } + [nil]
         let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
-        defer {
-            argv.forEach { free($0) }
-            envp.forEach { free($0) }
-        }
+        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
         var pid: pid_t = 0
-        guard posix_spawn(&pid, executable.path, &actions, &attributes, argv, envp) == 0 else { return nil }
-        return pid
+        return posix_spawn(&pid, executable.path, &actions, &attributes, argv, envp) == 0 ? pid : nil
     }
 
-    /// Reaps the child once it has exited; false from then on.
     private static func isRunning(_ pid: pid_t, reaped: inout Bool) -> Bool {
         guard !reaped else { return false }
         var status: Int32 = 0
         let result = waitpid(pid, &status, WNOHANG)
-        if result == pid || (result < 0 && errno == ECHILD) {
-            reaped = true
-            return false
-        }
+        if result == pid || (result < 0 && errno == ECHILD) { reaped = true; return false }
         return true
     }
 
-    /// Hang up before waiting: a child can block in exit while terminal output
-    /// drains. TERM gives the whole group a chance to exit; KILL also cleans up
-    /// descendants that ignore TERM or outlive the session leader.
+    /// Close master before waiting so output drain cannot block exit; SIGTERM then SIGKILL the group.
     private static func finish(pid: pid_t, master: Int32, reaped: Bool) {
         killpg(pid, SIGTERM)
         close(master)
         var reaped = reaped
         let grace = Date().addingTimeInterval(1)
         while Date() < grace {
-            _ = isRunning(pid, reaped: &reaped)
-            if reaped && killpg(pid, 0) != 0 { return }
-            Thread.sleep(forTimeInterval: 0.05)
+            if isRunning(pid, reaped: &reaped) {
+                AgentCLI.waitForExit([pid], until: min(grace, Date().addingTimeInterval(0.25)))
+                continue
+            }
+            let members = groupMembers(pid)
+            if members.isEmpty || killpg(pid, 0) != 0 { return }
+            AgentCLI.waitForExit(members, until: grace)
         }
         killpg(pid, SIGKILL)
         if !reaped { kill(pid, SIGKILL) }
@@ -247,43 +233,39 @@ enum AgentPTY {
         while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
     }
 
+    private static func groupMembers(_ group: pid_t) -> [pid_t] {
+        var members = [pid_t](repeating: 0, count: 256)
+        let bytes = proc_listpgrppids(group, &members, Int32(members.count * MemoryLayout<pid_t>.stride))
+        guard bytes > 0 else { return [] }
+        return members.prefix(Int(bytes) / MemoryLayout<pid_t>.stride).filter { $0 > 0 }
+    }
+
     private static func setNonBlocking(_ fd: Int32) {
         let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0 else { return }
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
     }
 
     /// nil = nothing ready yet; empty = EOF.
     private static func readAvailable(_ fd: Int32) -> Data? {
         var buffer = [UInt8](repeating: 0, count: 65_536)
         let count = buffer.withUnsafeMutableBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return -1 }
-            return read(fd, base, raw.count)
+            raw.baseAddress.map { read(fd, $0, raw.count) } ?? -1
         }
-        if count > 0 {
-            return Data(buffer.prefix(count))
-        }
-        if count == 0 {
-            return Data()
-        }
-        if errno == EAGAIN || errno == EWOULDBLOCK {
-            return nil
-        }
+        if count > 0 { return Data(buffer.prefix(count)) }
+        if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return nil }
         return Data()
     }
 
     static func containsLoose(_ text: String, _ needle: String) -> Bool {
         if text.contains(needle) { return true }
-        let compact = text.filter { !$0.isWhitespace && !$0.isNewline }
         let target = needle.filter { !$0.isWhitespace && !$0.isNewline }
-        return !target.isEmpty && compact.contains(target)
+        guard !target.isEmpty else { return false }
+        return text.filter { !$0.isWhitespace && !$0.isNewline }.contains(target)
     }
 
     private static func writeMaster(_ master: Int32, _ data: Data) {
         data.withUnsafeBytes { raw in
-            if let base = raw.bindMemory(to: UInt8.self).baseAddress {
-                _ = write(master, base, raw.count)
-            }
+            if let base = raw.baseAddress { _ = write(master, base, raw.count) }
         }
     }
 
@@ -292,25 +274,12 @@ enum AgentPTY {
     }
 
     static func stripANSI(_ text: String) -> String {
-        let replacements = [
-            // Cursor-positioned redraws contain no newlines. Separate their
-            // text so a reset date cannot absorb the next row's session usage.
-            (#"\x{1B}\[[0-9;]*[Hf]"#, "\n"),
-            // Any CSI: parameter bytes 0-?, which includes private `<=>`
-            // forms such as the kitty keyboard `ESC[>1u`.
-            (#"\x{1B}\[[0-?]*[ -/]*[@-~]"#, ""),
-            (#"\x{1B}\][^\x{07}]*\x{07}"#, ""),
-            (#"\x{1B}[=>]"#, "")
-        ]
+        guard text.utf8.contains(0x1B) else { return text }
         var stripped = text
-        for (pattern, replacement) in replacements {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                stripped = regex.stringByReplacingMatches(
-                    in: stripped,
-                    range: NSRange(stripped.startIndex..., in: stripped),
-                    withTemplate: replacement
-                )
-            }
+        for entry in ansiReplacements {
+            stripped = entry.regex.stringByReplacingMatches(
+                in: stripped, range: NSRange(stripped.startIndex..., in: stripped), withTemplate: entry.template
+            )
         }
         return stripped
     }

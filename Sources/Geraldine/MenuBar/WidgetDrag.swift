@@ -24,8 +24,7 @@ enum WidgetReorderPolicy {
     static let dwell: TimeInterval = 0.12
 
     /// Where every tile will rest for `items` once animations settle.
-    static func settledSlots(items: [WidgetItem],
-                             heights: [String: CGFloat],
+    static func settledSlots(items: [WidgetItem], heights: [String: CGFloat],
                              width: CGFloat) -> [WidgetGridMetrics.Slot] {
         let entries = items.map { item in
             WidgetGridMetrics.Entry(
@@ -40,13 +39,9 @@ enum WidgetReorderPolicy {
     }
 
     /// The staged reorder (if any) for a floating tile centered at `center` (grid space).
-    static func decision(center rawCenter: CGPoint,
-                         draggedID: String,
-                         items: [WidgetItem],
-                         heights: [String: CGFloat],
-                         width: CGFloat) -> Decision {
-        guard items.count > 1,
-              items.contains(where: { $0.kind.id == draggedID }) else { return .none }
+    static func decision(center rawCenter: CGPoint, draggedID: String, items: [WidgetItem],
+                         heights: [String: CGFloat], width: CGFloat) -> Decision {
+        guard items.count > 1, items.contains(where: { $0.kind.id == draggedID }) else { return .none }
         let slots = settledSlots(items: items, heights: heights, width: width)
         guard let first = slots.first, let last = slots.last else { return .none }
 
@@ -63,61 +58,58 @@ enum WidgetReorderPolicy {
 
         // Beyond the last slot (below the grid, or trailing it within the last row).
         if last.id != draggedID,
-           center.y > last.frame.maxY
-            || (center.y > last.frame.minY && center.x > last.frame.maxX) {
+           center.y > last.frame.maxY || (center.y > last.frame.minY && center.x > last.frame.maxX) {
             return .moveToEnd
         }
 
         // Inside another tile's settled slot — the ordinary swap. Only commit if the
         // center would rest inside the dragged tile's own slot afterwards (a fixed
         // point), so mixed-span swaps can't ping-pong.
-        if let hit = slots.first(where: { slot in
-            slot.id != draggedID && slot.frame.insetBy(dx: hitInset, dy: hitInset).contains(center)
-        }) {
+        if let hit = firstHit(in: slots, excluding: draggedID, at: center) {
             let candidate = moved(items, draggedID: draggedID, toIndexOf: hit.id)
-            guard converges(items: candidate, center: center, draggedID: draggedID,
-                            heights: heights, width: width) else { return .none }
-            return .move(targetID: hit.id)
+            let converges = settledSlots(items: candidate, heights: heights, width: width)
+                .first { $0.id == draggedID }?.frame.contains(center) ?? false
+            return converges ? .move(targetID: hit.id) : .none
         }
 
         // Empty trailing space in a partially filled row: drop after that row's last
         // tile. The cursor may sit deeper in the gap than the tile will land, so the
         // fixed-point test here is on the *decision*, not the cursor's resting slot:
         // the candidate layout must not immediately demand another move.
-        if let gap = trailingGapTarget(center: center, draggedID: draggedID,
-                                       items: items, slots: slots) {
+        if let gap = trailingGapTarget(center: center, draggedID: draggedID, items: items, slots: slots) {
             let candidate: [WidgetItem]
             switch gap {
             case .move(let targetID): candidate = moved(items, draggedID: draggedID, toIndexOf: targetID)
-            case .moveToEnd: candidate = movedToEnd(items, draggedID: draggedID)
-            case .none: return .none
+            case .moveToEnd:          candidate = movedToEnd(items, draggedID: draggedID)
+            case .none:               return .none
             }
             let candidateSlots = settledSlots(items: candidate, heights: heights, width: width)
-            let hitsAnotherTile = candidateSlots.contains { slot in
-                slot.id != draggedID && slot.frame.insetBy(dx: hitInset, dy: hitInset).contains(center)
+            guard firstHit(in: candidateSlots, excluding: draggedID, at: center) == nil,
+                  trailingGapTarget(center: center, draggedID: draggedID, items: candidate,
+                                    slots: candidateSlots) == nil else {
+                return .none
             }
-            let retriggers = trailingGapTarget(center: center, draggedID: draggedID,
-                                               items: candidate, slots: candidateSlots) != nil
-            guard !hitsAnotherTile, !retriggers else { return .none }
             return gap
         }
-
         return .none
     }
 
+    private static func firstHit(in slots: [WidgetGridMetrics.Slot], excluding draggedID: String,
+                                 at center: CGPoint) -> WidgetGridMetrics.Slot? {
+        slots.first { $0.id != draggedID && $0.frame.insetBy(dx: hitInset, dy: hitInset).contains(center) }
+    }
+
     /// A decision for a center that sits in a row's empty trailing space.
-    private static func trailingGapTarget(center: CGPoint,
-                                          draggedID: String,
-                                          items: [WidgetItem],
+    private static func trailingGapTarget(center: CGPoint, draggedID: String, items: [WidgetItem],
                                           slots: [WidgetGridMetrics.Slot]) -> Decision? {
         // Rows share exactly one frame band by construction.
-        let row = slots.filter { $0.frame.minY <= center.y && center.y <= $0.frame.maxY }
-        guard let rowLast = row.max(by: { $0.frame.maxX < $1.frame.maxX }),
-              center.x > rowLast.frame.maxX + hitInset,
-              rowLast.id != draggedID else { return nil }
-        guard let draggedIndex = items.firstIndex(where: { $0.kind.id == draggedID }),
+        var rowLast: WidgetGridMetrics.Slot?
+        for slot in slots where slot.frame.minY <= center.y && center.y <= slot.frame.maxY {
+            if rowLast.map({ slot.frame.maxX > $0.frame.maxX }) ?? true { rowLast = slot }
+        }
+        guard let rowLast, center.x > rowLast.frame.maxX + hitInset, rowLast.id != draggedID,
+              let draggedIndex = items.firstIndex(where: { $0.kind.id == draggedID }),
               let rowLastIndex = items.firstIndex(where: { $0.kind.id == rowLast.id }) else { return nil }
-
         if draggedIndex < rowLastIndex {
             // Taking the row-last's spot from earlier lands the tile right after it.
             return .move(targetID: rowLast.id)
@@ -129,15 +121,6 @@ enum WidgetReorderPolicy {
         // Taking the follower's spot from later lands the tile right before it —
         // immediately after the row's last tile.
         return .move(targetID: follower.kind.id)
-    }
-
-    /// The fixed-point test: in the candidate order, would the floating center sit
-    /// inside the dragged tile's own predicted slot?
-    private static func converges(items: [WidgetItem], center: CGPoint, draggedID: String,
-                                  heights: [String: CGFloat], width: CGFloat) -> Bool {
-        settledSlots(items: items, heights: heights, width: width)
-            .first { $0.id == draggedID }?
-            .frame.contains(center) ?? false
     }
 
     /// `WidgetLayoutStore.stageMove(_:toIndexOf:)` simulated on a copy.
@@ -154,8 +137,7 @@ enum WidgetReorderPolicy {
         guard let from = items.firstIndex(where: { $0.kind.id == draggedID }),
               from != items.count - 1 else { return items }
         var updated = items
-        let item = updated.remove(at: from)
-        updated.append(item)
+        updated.append(updated.remove(at: from))
         return updated
     }
 }
@@ -176,16 +158,11 @@ enum WidgetAutoScrollPolicy {
 
     /// Scroll velocity in pt/s; negative scrolls toward the top. Zero outside the bands.
     static func velocity(tileRect: CGRect, visible: CGRect) -> CGFloat {
-        let topPenetration = (visible.minY + band) - tileRect.minY
-        let bottomPenetration = tileRect.maxY - (visible.maxY - band)
-
+        let top = (visible.minY + band) - tileRect.minY
+        let bottom = tileRect.maxY - (visible.maxY - band)
         // A tile taller than the viewport can press both bands; follow the deeper one.
-        if topPenetration > deadZone, topPenetration >= bottomPenetration {
-            return -speed(for: topPenetration)
-        }
-        if bottomPenetration > deadZone {
-            return speed(for: bottomPenetration)
-        }
+        if top > deadZone, top >= bottom { return -speed(for: top) }
+        if bottom > deadZone { return speed(for: bottom) }
         return 0
     }
 
@@ -269,20 +246,13 @@ final class WidgetDragController: ObservableObject {
     func dragChanged(_ kind: WidgetKind, value: DragGesture.Value) {
         guard !suppressedUntilRelease else { return }
         if let current = active {
-            if current.kind != kind, !isSettling {
-                // A live drag owns the session; ignore stray gestures.
-                return
-            }
-            if isSettling {
-                // A settling tile is immediately re-grabbable, and a quick second drag
-                // shouldn't be eaten either — the settling drop's order is already
-                // committed, so finalize it instantly and start fresh.
-                finish()
-            }
+            if current.kind != kind, !isSettling { return }
+            // A settling tile is immediately re-grabbable, and a quick second drag
+            // shouldn't be eaten either — the settling drop's order is already
+            // committed, so finalize it instantly and start fresh.
+            if isSettling { finish() }
         }
-        if active == nil {
-            pickUp(kind, startLocation: value.startLocation, location: value.location)
-        }
+        if active == nil { pickUp(kind, startLocation: value.startLocation, location: value.location) }
         guard let active, active.kind == kind, !isSettling else { return }
         pointer.location = value.location
         reassertDragCursor()
@@ -331,12 +301,10 @@ final class WidgetDragController: ObservableObject {
         // mid-reflow would otherwise bake an animation offset into the drag.
         guard let frame = settledSlot(for: kind)?.frame ?? liveFrames[kind] else { return }
         pointer.location = location
-        active = Active(
-            kind: kind,
-            grabOffset: CGSize(width: startLocation.x - frame.midX,
-                               height: startLocation.y - frame.midY),
-            size: frame.size
-        )
+        active = Active(kind: kind,
+                        grabOffset: CGSize(width: startLocation.x - frame.midX,
+                                           height: startLocation.y - frame.midY),
+                        size: frame.size)
         pendingDecision = .none
         WidgetDragFeedback.pickup()
         NSCursor.closedHand.set()
@@ -353,15 +321,9 @@ final class WidgetDragController: ObservableObject {
         removeEventMonitor()
         NSCursor.arrow.set()
 
-        if cancelled {
-            layout?.revertStagedChanges()
-        } else {
-            layout?.persistNow()
-        }
+        if cancelled { layout?.revertStagedChanges() } else { layout?.persistNow() }
 
-        let destination = settledSlot(for: active.kind)?.frame
-            ?? liveFrames[active.kind]
-            ?? .zero
+        let destination = settledSlot(for: active.kind)?.frame ?? liveFrames[active.kind] ?? .zero
         let restingPoint = CGPoint(x: destination.midX + active.grabOffset.width,
                                    y: destination.midY + active.grabOffset.height)
         guard let animation = settleAnimation(from: pointer.location, to: restingPoint,
@@ -373,9 +335,8 @@ final class WidgetDragController: ObservableObject {
             isSettling = true
             pointer.location = restingPoint
         } completion: { [weak self] in
-            guard let self else { return }
             // A new pickup may have finalized this drop early; don't clobber its state.
-            guard self.isSettling, self.active?.kind == active.kind else { return }
+            guard let self, self.isSettling, self.active?.kind == active.kind else { return }
             self.finish()
         }
     }
@@ -392,12 +353,10 @@ final class WidgetDragController: ObservableObject {
 
     /// Runs on every gesture change and every drive tick, so retargeting (and its
     /// dwell clock) keeps working while the cursor holds still during an autoscroll.
-    private func retarget() {
+    private func retarget(now: Date = Date()) {
         guard let active, let layout, !isSettling else { return }
-        let center = CGPoint(x: pointer.location.x - active.grabOffset.width,
-                             y: pointer.location.y - active.grabOffset.height)
         let items = visibleItems()
-        let decision = WidgetReorderPolicy.decision(center: center,
+        let decision = WidgetReorderPolicy.decision(center: floatingCenter(active),
                                                     draggedID: active.kind.id,
                                                     items: items,
                                                     heights: heights(for: items),
@@ -408,10 +367,10 @@ final class WidgetDragController: ObservableObject {
         }
         if decision != pendingDecision {
             pendingDecision = decision
-            pendingDecisionSince = Date()
+            pendingDecisionSince = now
             return
         }
-        guard Date().timeIntervalSince(pendingDecisionSince) >= WidgetReorderPolicy.dwell else { return }
+        guard now.timeIntervalSince(pendingDecisionSince) >= WidgetReorderPolicy.dwell else { return }
         pendingDecision = .none
 
         withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
@@ -428,19 +387,21 @@ final class WidgetDragController: ObservableObject {
         WidgetDragFeedback.aligned()
     }
 
+    /// The floating tile's center in grid space: the cursor minus the grab offset.
+    private func floatingCenter(_ active: Active) -> CGPoint {
+        CGPoint(x: pointer.location.x - active.grabOffset.width,
+                y: pointer.location.y - active.grabOffset.height)
+    }
+
     private func heights(for items: [WidgetItem]) -> [String: CGFloat] {
-        var result: [String: CGFloat] = [:]
-        for item in items {
+        items.reduce(into: [:]) { result, item in
             if let height = settledHeights[item.kind] { result[item.kind.id] = height }
         }
-        return result
     }
 
     private func settledSlot(for kind: WidgetKind) -> WidgetGridMetrics.Slot? {
         let items = visibleItems()
-        return WidgetReorderPolicy.settledSlots(items: items,
-                                                heights: heights(for: items),
-                                                width: gridWidth)
+        return WidgetReorderPolicy.settledSlots(items: items, heights: heights(for: items), width: gridWidth)
             .first { $0.id == kind.id }
     }
 
@@ -469,14 +430,12 @@ final class WidgetDragController: ObservableObject {
         let dt = min(now.timeIntervalSince(lastDriveTick), 1.0 / 20.0)
         lastDriveTick = now
         autoscrollIfNeeded(dt: dt)
-        retarget()
+        retarget(now: now)
         reassertDragCursor()
     }
 
     private func autoscrollIfNeeded(dt: TimeInterval) {
-        guard let active,
-              let scrollView,
-              let anchor = scrollAnchor,
+        guard let active, let scrollView, let anchor = scrollAnchor,
               let documentView = scrollView.documentView else { return }
         let clip = scrollView.contentView
         let visible = clip.documentVisibleRect
@@ -484,12 +443,10 @@ final class WidgetDragController: ObservableObject {
         let scrollRange = documentHeight - visible.height
         guard scrollRange > 1 else { return }
 
-        let center = CGPoint(x: pointer.location.x - active.grabOffset.width,
-                             y: pointer.location.y - active.grabOffset.height)
+        let center = floatingCenter(active)
         let tileInGrid = CGRect(x: center.x - active.size.width / 2,
                                 y: center.y - active.size.height / 2,
-                                width: active.size.width,
-                                height: active.size.height)
+                                width: active.size.width, height: active.size.height)
         // The probe shares the grid's frame and is flipped like SwiftUI's own space,
         // so AppKit's rect conversion lands the tile in document coordinates whether
         // or not the hosted document view is itself flipped.
@@ -504,8 +461,7 @@ final class WidgetDragController: ObservableObject {
         }
         let tileDown = CGRect(x: tileInDocument.minX,
                               y: toDown(tileInDocument.minY, height: tileInDocument.height),
-                              width: tileInDocument.width,
-                              height: tileInDocument.height)
+                              width: tileInDocument.width, height: tileInDocument.height)
         let visibleDownOriginY = toDown(visible.origin.y, height: visible.height)
         let visibleDown = CGRect(x: visible.origin.x, y: visibleDownOriginY,
                                  width: visible.width, height: visible.height)
@@ -530,10 +486,8 @@ final class WidgetDragController: ObservableObject {
     /// Hover effects and view updates keep resetting the AppKit cursor, so the closed
     /// hand is re-asserted on every gesture change and drive tick.
     private func reassertDragCursor() {
-        guard isDragging, !isSettling else { return }
-        if NSCursor.current != NSCursor.closedHand {
-            NSCursor.closedHand.set()
-        }
+        guard isDragging, !isSettling, NSCursor.current != NSCursor.closedHand else { return }
+        NSCursor.closedHand.set()
     }
 
     private func installEventMonitor() {
@@ -554,10 +508,9 @@ final class WidgetDragController: ObservableObject {
     }
 
     private func removeEventMonitor() {
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
-        }
+        guard let eventMonitor else { return }
+        NSEvent.removeMonitor(eventMonitor)
+        self.eventMonitor = nil
     }
 
     // MARK: Settle spring
@@ -568,8 +521,8 @@ final class WidgetDragController: ObservableObject {
         guard !reduceMotion else { return nil }
         let dx = to.x - from.x
         let dy = to.y - from.y
-        let distance = (dx * dx + dy * dy).squareRoot()
-        let speed = (velocity.width * velocity.width + velocity.height * velocity.height).squareRoot()
+        let distance = hypot(dx, dy)
+        let speed = hypot(velocity.width, velocity.height)
         guard distance > 0.5, speed > 40 else {
             return GeraldineMotion.animation(.gentleSpring, reduceMotion: false)
         }
@@ -579,8 +532,7 @@ final class WidgetDragController: ObservableObject {
         let initialVelocity = min(max(along / distance, -4), 12)
         // response ≈ 0.35 s, damping ratio ≈ 0.78 — springy for the hero tile, while
         // the displaced neighbors keep the overshoot-free gentleSpring.
-        return .interpolatingSpring(mass: 1, stiffness: 320, damping: 28,
-                                    initialVelocity: initialVelocity)
+        return .interpolatingSpring(mass: 1, stiffness: 320, damping: 28, initialVelocity: initialVelocity)
     }
 }
 
@@ -589,18 +541,14 @@ final class WidgetDragController: ObservableObject {
 /// Trackpad feedback for the drag's key moments. Force Touch trackpads only — silent
 /// on other hardware, so it is never the sole feedback channel.
 enum WidgetDragFeedback {
-    static func pickup() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-    }
-
+    static func pickup() { perform(.generic) }
     /// One tick per committed reorder, mirroring Apple's documented use of
     /// `.alignment` for drag snapping. Never per pointer-move or autoscroll frame.
-    static func aligned() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-    }
+    static func aligned() { perform(.alignment) }
+    static func cancel() { perform(.generic) }
 
-    static func cancel() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    private static func perform(_ pattern: NSHapticFeedbackManager.FeedbackPattern) {
+        NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
     }
 }
 
@@ -631,19 +579,13 @@ struct WidgetScrollViewProbe: NSViewRepresentable {
 
     final class ProbeView: NSView {
         var onResolve: ((NSScrollView?, NSView) -> Void)?
-
         // Match SwiftUI's y-down space so grid coordinates convert 1:1.
         override var isFlipped: Bool { true }
-
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             resolve()
         }
-
-        func resolve() {
-            onResolve?(enclosingScrollView, self)
-        }
-
+        func resolve() { onResolve?(enclosingScrollView, self) }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
@@ -664,9 +606,7 @@ struct GrabHandCursor: ViewModifier {
                 hovering = inside
                 if inside { NSCursor.openHand.push() } else { NSCursor.pop() }
             }
-            .onChange(of: active) { _, isActive in
-                if !isActive { releaseCursor() }
-            }
+            .onChange(of: active) { _, isActive in if !isActive { releaseCursor() } }
             .onDisappear { releaseCursor() }
     }
 
@@ -680,7 +620,5 @@ struct GrabHandCursor: ViewModifier {
 
 extension View {
     /// Cue that the tile can be grabbed: an open hand on hover while `active`.
-    func grabHandCursor(active: Bool) -> some View {
-        modifier(GrabHandCursor(active: active))
-    }
+    func grabHandCursor(active: Bool) -> some View { modifier(GrabHandCursor(active: active)) }
 }
