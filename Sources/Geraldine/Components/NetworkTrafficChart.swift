@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct NetworkThroughputStats {
+struct NetworkThroughputStats: Equatable {
     let currentDown: Double
     let currentUp: Double
     let peakDown: Double
@@ -10,22 +10,31 @@ struct NetworkThroughputStats {
     let hasSamples: Bool
 
     init(samples: [NetworkSample], currentDown: Double, currentUp: Double) {
-        self.currentDown = Self.rate(currentDown)
-        self.currentUp = Self.rate(currentUp)
-        peakDown = samples.lazy.map(\.down).max() ?? 0
-        peakUp = samples.lazy.map(\.up).max() ?? 0
-        averageDown = Self.average(samples.lazy.map(\.down), count: samples.count)
-        averageUp = Self.average(samples.lazy.map(\.up), count: samples.count)
+        self.currentDown = currentDown.isFinite ? max(0, currentDown) : 0
+        self.currentUp = currentUp.isFinite ? max(0, currentUp) : 0
+        if let first = samples.first {
+            var maxDown = first.down
+            var maxUp = first.up
+            var sumDown = first.down
+            var sumUp = first.up
+            for sample in samples.dropFirst() {
+                if sample.down > maxDown { maxDown = sample.down }
+                if sample.up > maxUp { maxUp = sample.up }
+                sumDown += sample.down
+                sumUp += sample.up
+            }
+            let count = Double(samples.count)
+            peakDown = maxDown
+            peakUp = maxUp
+            averageDown = sumDown / count
+            averageUp = sumUp / count
+        } else {
+            peakDown = 0
+            peakUp = 0
+            averageDown = 0
+            averageUp = 0
+        }
         hasSamples = samples.count >= 2
-    }
-
-    private static func rate(_ value: Double) -> Double {
-        value.isFinite ? max(0, value) : 0
-    }
-
-    private static func average<Values: Sequence<Double>>(_ values: Values, count: Int) -> Double {
-        guard count > 0 else { return 0 }
-        return values.reduce(0, +) / Double(count)
     }
 }
 
@@ -35,6 +44,7 @@ struct NetworkTrafficChart<StatsAccessory: View>: View {
     let chartHeight: CGFloat
     let showsInspection: Bool
     let rateUnit: NetworkRateUnit
+    let now: Date
     /// When true the Now/Avg/Peak columns stretch to fill the width beside the accessory,
     /// so they don't hug the left with a cavernous gap. The dashboard (no accessory) keeps
     /// the compact fixed-width table.
@@ -46,6 +56,7 @@ struct NetworkTrafficChart<StatsAccessory: View>: View {
          chartHeight: CGFloat = 60,
          showsInspection: Bool = false,
          rateUnit: NetworkRateUnit = .bytesPerSecond,
+         now: Date = Date(),
          distributesColumns: Bool = true,
          @ViewBuilder statsAccessory: () -> StatsAccessory) {
         self.samples = samples
@@ -53,30 +64,24 @@ struct NetworkTrafficChart<StatsAccessory: View>: View {
         self.chartHeight = chartHeight
         self.showsInspection = showsInspection
         self.rateUnit = rateUnit
+        self.now = now
         self.distributesColumns = distributesColumns
         self.statsAccessory = statsAccessory()
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            NetworkTimelineGraph(samples: samples,
-                                 window: SystemMonitor.liveHistoryWindow,
-                                 now: Date(),
-                                 downTint: Theme.Chart.blue,
-                                 upTint: Theme.Chart.mint,
-                                 downReference: stats.averageDown,
-                                 upReference: stats.averageUp,
-                                 showsInspection: showsInspection,
-                                 rateUnit: rateUnit)
+            NetworkTimelineGraph(samples: samples, window: SystemMonitor.liveHistoryWindow, now: now,
+                                 downTint: Theme.Chart.blue, upTint: Theme.Chart.mint,
+                                 downReference: stats.averageDown, upReference: stats.averageUp,
+                                 showsInspection: showsInspection, rateUnit: rateUnit)
                 .frame(height: chartHeight)
                 .accessibilityLabel("Network throughput history")
             HStack(alignment: .top, spacing: 12) {
                 NetworkThroughputStatsTable(stats: stats, rateUnit: rateUnit,
                                             distributesColumns: distributesColumns)
                     .frame(maxWidth: distributesColumns ? .infinity : nil, alignment: .leading)
-                if !distributesColumns {
-                    Spacer(minLength: 8)
-                }
+                if !distributesColumns { Spacer(minLength: 8) }
                 statsAccessory
             }
         }
@@ -88,22 +93,18 @@ extension NetworkTrafficChart where StatsAccessory == EmptyView {
          stats: NetworkThroughputStats,
          chartHeight: CGFloat = 60,
          showsInspection: Bool = false,
-         rateUnit: NetworkRateUnit = .bytesPerSecond) {
-        self.init(samples: samples,
-                  stats: stats,
-                  chartHeight: chartHeight,
-                  showsInspection: showsInspection,
-                  rateUnit: rateUnit,
-                  distributesColumns: false) {
-            EmptyView()
-        }
+         rateUnit: NetworkRateUnit = .bytesPerSecond,
+         now: Date = Date()) {
+        self.init(samples: samples, stats: stats, chartHeight: chartHeight,
+                  showsInspection: showsInspection, rateUnit: rateUnit,
+                  now: now, distributesColumns: false) { EmptyView() }
     }
 }
 
 private struct NetworkThroughputStatsTable: View {
     let stats: NetworkThroughputStats
     let rateUnit: NetworkRateUnit
-    var distributesColumns: Bool = false
+    var distributesColumns = false
 
     private let labelWidth: CGFloat = 54
     private let valueWidth: CGFloat = 58
@@ -120,13 +121,16 @@ private struct NetworkThroughputStatsTable: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            headerRow
-            statRow("arrow.down", "Down", tint: Theme.Chart.blue,
-                    now: stats.currentDown,
+            HStack(spacing: 6) {
+                Text("").frame(width: labelWidth, alignment: .leading)
+                header("Now")
+                header("Avg 5m")
+                header("Peak 5m")
+            }
+            statRow("arrow.down", "Down", tint: Theme.Chart.blue, now: stats.currentDown,
                     average: stats.hasSamples ? stats.averageDown : nil,
                     peak: stats.hasSamples ? stats.peakDown : nil)
-            statRow("arrow.up", "Up", tint: Theme.Chart.mint,
-                    now: stats.currentUp,
+            statRow("arrow.up", "Up", tint: Theme.Chart.mint, now: stats.currentUp,
                     average: stats.hasSamples ? stats.averageUp : nil,
                     peak: stats.hasSamples ? stats.peakUp : nil)
         }
@@ -137,38 +141,18 @@ private struct NetworkThroughputStatsTable: View {
         .accessibilityValue(accessibilityValue)
     }
 
-    private var headerRow: some View {
-        HStack(spacing: 6) {
-            Text("")
-                .frame(width: labelWidth, alignment: .leading)
-            header("Now")
-            header("Avg 5m")
-            header("Peak 5m")
-        }
-    }
-
     private func header(_ text: String) -> some View {
-        columnFrame(
-            Text(text)
-                .font(.rounded(10, .semibold))
-                .foregroundStyle(.secondary)
-        )
+        columnFrame(Text(text).font(.rounded(10, .semibold)).foregroundStyle(.secondary))
     }
 
     private func statRow(_ icon: String, _ label: String, tint: Color,
                          now: Double, average: Double?, peak: Double?) -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.rounded(10, .bold))
-                    .foregroundStyle(tint)
-                    .frame(width: 9)
-                Text(label)
-                    .font(.rounded(10, .semibold))
-                    .foregroundStyle(.secondary)
+                Image(systemName: icon).font(.rounded(10, .bold)).foregroundStyle(tint).frame(width: 9)
+                Text(label).font(.rounded(10, .semibold)).foregroundStyle(.secondary)
             }
             .frame(width: labelWidth, alignment: .leading)
-
             statValue(now, tint: tint)
             statValue(average, tint: tint)
             statValue(peak, tint: tint)
@@ -186,21 +170,20 @@ private struct NetworkThroughputStatsTable: View {
             )
         } else {
             columnFrame(
-                Text("-")
-                    .font(.rounded(11, .semibold).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                Text("-").font(.rounded(11, .semibold).monospacedDigit()).foregroundStyle(.tertiary)
             )
         }
     }
 
     private var accessibilityValue: String {
+        let down = Fmt.rate(stats.currentDown, unit: rateUnit)
+        let up = Fmt.rate(stats.currentUp, unit: rateUnit)
         guard stats.hasSamples else {
-            return "Current download \(Fmt.rate(stats.currentDown, unit: rateUnit)), current upload \(Fmt.rate(stats.currentUp, unit: rateUnit)), collecting history for averages and peaks"
+            return "Current download \(down), current upload \(up), collecting history for averages and peaks"
         }
-
         return [
-            "Current download \(Fmt.rate(stats.currentDown, unit: rateUnit))",
-            "current upload \(Fmt.rate(stats.currentUp, unit: rateUnit))",
+            "Current download \(down)",
+            "current upload \(up)",
             "average download \(Fmt.rate(stats.averageDown, unit: rateUnit))",
             "average upload \(Fmt.rate(stats.averageUp, unit: rateUnit))",
             "peak download \(Fmt.rate(stats.peakDown, unit: rateUnit))",
