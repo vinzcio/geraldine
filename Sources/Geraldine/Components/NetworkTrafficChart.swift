@@ -10,25 +10,22 @@ struct NetworkThroughputStats {
     let hasSamples: Bool
 
     init(samples: [NetworkSample], currentDown: Double, currentUp: Double) {
-        let downSamples = samples.map(\.down)
-        let upSamples = samples.map(\.up)
-
         self.currentDown = Self.rate(currentDown)
         self.currentUp = Self.rate(currentUp)
-        peakDown = downSamples.max() ?? 0
-        peakUp = upSamples.max() ?? 0
-        averageDown = Self.average(downSamples)
-        averageUp = Self.average(upSamples)
-        hasSamples = downSamples.count >= 2 || upSamples.count >= 2
+        peakDown = samples.lazy.map(\.down).max() ?? 0
+        peakUp = samples.lazy.map(\.up).max() ?? 0
+        averageDown = Self.average(samples.lazy.map(\.down), count: samples.count)
+        averageUp = Self.average(samples.lazy.map(\.up), count: samples.count)
+        hasSamples = samples.count >= 2
     }
 
     private static func rate(_ value: Double) -> Double {
         value.isFinite ? max(0, value) : 0
     }
 
-    private static func average(_ values: [Double]) -> Double {
-        guard !values.isEmpty else { return 0 }
-        return values.reduce(0, +) / Double(values.count)
+    private static func average<Values: Sequence<Double>>(_ values: Values, count: Int) -> Double {
+        guard count > 0 else { return 0 }
+        return values.reduce(0, +) / Double(count)
     }
 }
 
@@ -74,17 +71,13 @@ struct NetworkTrafficChart<StatsAccessory: View>: View {
                 .frame(height: chartHeight)
                 .accessibilityLabel("Network throughput history")
             HStack(alignment: .top, spacing: 12) {
-                if distributesColumns {
-                    NetworkThroughputStatsTable(stats: stats, rateUnit: rateUnit,
-                                                distributesColumns: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    statsAccessory
-                } else {
-                    NetworkThroughputStatsTable(stats: stats, rateUnit: rateUnit,
-                                                distributesColumns: false)
+                NetworkThroughputStatsTable(stats: stats, rateUnit: rateUnit,
+                                            distributesColumns: distributesColumns)
+                    .frame(maxWidth: distributesColumns ? .infinity : nil, alignment: .leading)
+                if !distributesColumns {
                     Spacer(minLength: 8)
-                    statsAccessory
                 }
+                statsAccessory
             }
         }
     }
@@ -128,11 +121,11 @@ private struct NetworkThroughputStatsTable: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             headerRow
-            statRow("arrow.down", "Down", iconTint: Theme.Chart.blue, textTint: Theme.Chart.blue,
+            statRow("arrow.down", "Down", tint: Theme.Chart.blue,
                     now: stats.currentDown,
                     average: stats.hasSamples ? stats.averageDown : nil,
                     peak: stats.hasSamples ? stats.peakDown : nil)
-            statRow("arrow.up", "Up", iconTint: Theme.Chart.mint, textTint: Theme.Chart.mint,
+            statRow("arrow.up", "Up", tint: Theme.Chart.mint,
                     now: stats.currentUp,
                     average: stats.hasSamples ? stats.averageUp : nil,
                     peak: stats.hasSamples ? stats.peakUp : nil)
@@ -162,13 +155,13 @@ private struct NetworkThroughputStatsTable: View {
         )
     }
 
-    private func statRow(_ icon: String, _ label: String, iconTint: Color, textTint: Color,
+    private func statRow(_ icon: String, _ label: String, tint: Color,
                          now: Double, average: Double?, peak: Double?) -> some View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.rounded(10, .bold))
-                    .foregroundStyle(iconTint)
+                    .foregroundStyle(tint)
                     .frame(width: 9)
                 Text(label)
                     .font(.rounded(10, .semibold))
@@ -176,9 +169,9 @@ private struct NetworkThroughputStatsTable: View {
             }
             .frame(width: labelWidth, alignment: .leading)
 
-            statValue(now, tint: textTint)
-            statValue(average, tint: textTint)
-            statValue(peak, tint: textTint)
+            statValue(now, tint: tint)
+            statValue(average, tint: tint)
+            statValue(peak, tint: tint)
         }
     }
 
