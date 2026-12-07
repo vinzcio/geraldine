@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.ps
+import os
 
 // MARK: - Models
 
@@ -127,6 +128,40 @@ enum HistoryRange: String, CaseIterable, Identifiable {
 
 // MARK: - Data source
 
+/// AppleSmartBattery's registry entry. macOS 27 moved the raw mAh capacities
+/// into the nested `BatteryData` dictionary, so each capacity falls back there;
+/// the top-level `MaxCapacity` is a percentage and never stands in for mAh.
+struct SmartBatteryRegistry {
+    private let properties: [String: Any]
+
+    init?() {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var raw: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &raw, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let dictionary = raw?.takeRetainedValue() as? [String: Any] else { return nil }
+        properties = dictionary
+    }
+
+    func int(_ key: String) -> Int? { (properties[key] as? NSNumber)?.intValue }
+    func bool(_ key: String) -> Bool { (properties[key] as? NSNumber)?.boolValue ?? false }
+
+    private func capacity(_ key: String) -> Int? {
+        int(key) ?? ((properties["BatteryData"] as? [String: Any])?[key] as? NSNumber)?.intValue
+    }
+
+    var designCapacity: Int? { capacity("DesignCapacity") }
+    var maxCapacity: Int? { capacity("AppleRawMaxCapacity") }
+    var hasBattery: Bool {
+        bool("BatteryInstalled") || [designCapacity, maxCapacity, int("CurrentCapacity")].contains { ($0 ?? 0) > 0 }
+    }
+    var health: Double? {
+        guard let maxCapacity, let designCapacity, designCapacity > 0 else { return nil }
+        return min(1, Double(maxCapacity) / Double(designCapacity))
+    }
+}
+
 /// Reads battery history, energy consumers, and lifecycle details. All calls are
 /// safe to run off the main actor (they shell out or read the IO registry) and
 /// return `Sendable` values, so the view model can hop them back to `@MainActor`.
@@ -134,23 +169,56 @@ enum BatteryInfo {
 
     // MARK: Charge history (pmset -g log)
 
+    private struct HistoryCache {
+        var fingerprint: [String]
+        var samples: [ChargeSample]
+    }
+
+    private static let historyCache = OSAllocatedUnfairLock<HistoryCache?>(initialState: nil)
+    private static let powerLogDirectory = URL(fileURLWithPath: "/private/var/log/powermanagement", isDirectory: true)
+
     /// Reconstructs the charge-level timeline from the system power-management log,
     /// the same source macOS Battery settings draws its 24-hour / 10-day graphs from.
+    /// `pmset -g log` renders megabytes of text (seconds of CPU), so its parsed result
+    /// is reused until powerd's log files change.
     static func chargeHistory() -> [ChargeSample] {
+        let fingerprint = powerLogFingerprint()
+        if let fingerprint, let cached = historyCache.withLock({ $0 }), cached.fingerprint == fingerprint {
+            return cached.samples
+        }
         let r = Shell.run("/usr/bin/pmset", ["-g", "log"])
         guard r.status == 0 else { return [] }
+        let samples = parseChargeHistory(r.stdout)
+        if let fingerprint {
+            historyCache.withLock { $0 = HistoryCache(fingerprint: fingerprint, samples: samples) }
+        }
+        return samples
+    }
 
+    /// Names, sizes and modification times of powerd's log files; nil when unreadable,
+    /// which disables reuse rather than risking a stale history.
+    private static func powerLogFingerprint() -> [String]? {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: powerLogDirectory, includingPropertiesForKeys: Array(keys)), !files.isEmpty else { return nil }
+        return files.map { file in
+            let values = try? file.resourceValues(forKeys: keys)
+            let modified = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? -1
+            return "\(file.lastPathComponent)|\(values?.fileSize ?? -1)|\(modified)"
+        }.sorted()
+    }
+
+    static func parseChargeHistory(_ log: String) -> [ChargeSample] {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
 
         var samples: [ChargeSample] = []
-        for raw in r.output.split(separator: "\n") {
+        for raw in log.split(separator: "\n") where raw.contains("Charge") && raw.contains("Using") {
             let line = String(raw)
-            guard line.contains("Charge"), line.contains("Using") else { continue }
-            guard let stamp = firstMatch(timeRegex, in: line, range: line.startIndex..<line.endIndex),
-                  let date = formatter.date(from: stamp) else { continue }
-            guard let (source, pct) = chargeMatch(in: line) else { continue }
+            guard let stamp = firstMatch(timeRegex, in: line),
+                  let date = formatter.date(from: stamp),
+                  let (source, pct) = chargeMatch(in: line) else { continue }
             samples.append(ChargeSample(date: date,
                                         level: min(1, max(0, Double(pct) / 100)),
                                         onAC: source.uppercased() == "AC"))
@@ -164,19 +232,16 @@ enum BatteryInfo {
         pattern: "Using\\s+(AC|BATT)\\s*\\(Charge\\s*:\\s*([0-9]{1,3})\\s*%?\\s*\\)",
         options: [.caseInsensitive])
 
-    private static func firstMatch(_ regex: NSRegularExpression?, in s: String,
-                                   range: Range<String.Index>) -> String? {
-        guard let regex else { return nil }
-        let ns = NSRange(range, in: s)
-        guard let m = regex.firstMatch(in: s, range: ns), m.numberOfRanges > 1,
+    private static func firstMatch(_ regex: NSRegularExpression?, in s: String) -> String? {
+        guard let regex,
+              let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), m.numberOfRanges > 1,
               let r = Range(m.range(at: 1), in: s) else { return nil }
         return String(s[r])
     }
 
     static func chargeMatch(in s: String) -> (source: String, pct: Int)? {
-        guard let regex = chargeRegex else { return nil }
-        let ns = NSRange(s.startIndex..<s.endIndex, in: s)
-        guard let m = regex.firstMatch(in: s, range: ns), m.numberOfRanges > 2,
+        guard let regex = chargeRegex,
+              let m = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), m.numberOfRanges > 2,
               let sr = Range(m.range(at: 1), in: s),
               let pr = Range(m.range(at: 2), in: s),
               let pct = Int(s[pr]),
@@ -188,94 +253,88 @@ enum BatteryInfo {
 
     /// Top processes by energy impact. `top -l 2` is required: the first sample
     /// establishes a baseline and the second carries the real per-interval figures.
-    /// We read PIDs (not `top`'s truncated command column) and resolve full names
-    /// via `ps`, so the list shows "WindowServer" rather than "WindowServ".
+    /// `top` stays the source because it is setuid root: an unprivileged
+    /// `proc_pid_rusage` cannot see system-owned processes such as WindowServer,
+    /// and has no Energy Impact figure. PIDs (not `top`'s truncated command column)
+    /// resolve to full names natively, so the list shows "WindowServer" rather
+    /// than "WindowServ".
     static func energyConsumers(limit: Int = 6) -> [EnergyConsumer] {
         let r = Shell.run("/usr/bin/top", ["-l", "2", "-s", "1", "-o", "power",
                                            "-stats", "pid,power", "-n", "20"])
         guard r.status == 0 else { return [] }
-        let lines = r.output.components(separatedBy: "\n")
+        return parseEnergyConsumers(r.stdout, limit: limit).map {
+            EnergyConsumer(pid: $0.pid, name: processName($0.pid) ?? "PID \($0.pid)", impact: $0.impact)
+        }
+    }
+
+    static func parseEnergyConsumers(_ output: String, limit: Int) -> [(pid: Int, impact: Double)] {
+        let lines = output.components(separatedBy: "\n")
         // Parse rows after the LAST column header, i.e. the second sample block.
         guard let headerIdx = lines.lastIndex(where: { $0.hasPrefix("PID") }) else { return [] }
-
         var ranked: [(pid: Int, impact: Double)] = []
-        for line in lines[(headerIdx + 1)...] {
+        for line in lines[(headerIdx + 1)...] where ranked.count < limit {
             let tokens = line.split(separator: " ", omittingEmptySubsequences: true)
             guard tokens.count >= 2, let pid = Int(tokens[0]),
                   let power = Double(tokens[tokens.count - 1]), power > 0 else { continue }
             ranked.append((pid, power))
-            if ranked.count >= limit { break }
         }
-        guard !ranked.isEmpty else { return [] }
-
-        let names = processNames(for: ranked.map(\.pid))
-        return ranked.map {
-            EnergyConsumer(pid: $0.pid,
-                           name: names[$0.pid] ?? "PID \($0.pid)",
-                           impact: $0.impact)
-        }
+        return ranked
     }
 
-    /// Maps PIDs to friendly executable names in one `ps` call.
-    private static func processNames(for pids: [Int]) -> [Int: String] {
-        guard !pids.isEmpty else { return [:] }
-        let r = Shell.run("/bin/ps", ["-p", pids.map(String.init).joined(separator: ","),
-                                      "-o", "pid=,comm="])
-        guard r.status == 0 else { return [:] }
-        var map: [Int: String] = [:]
-        for line in r.output.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            guard parts.count == 2, let pid = Int(parts[0]) else { continue }
-            map[pid] = (String(parts[1]) as NSString).lastPathComponent
+    /// The executable's file name; `proc_pidpath` answers for every user's processes.
+    static func processName(_ pid: Int) -> String? {
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        if proc_pidpath(Int32(pid), &path, UInt32(path.count)) > 0 {
+            let name = (String(cString: path) as NSString).lastPathComponent
+            if !name.isEmpty { return name }
         }
-        return map
+        var short = [CChar](repeating: 0, count: 2 * Int(MAXCOMLEN) + 1)
+        guard proc_name(Int32(pid), &short, UInt32(short.count)) > 0 else { return nil }
+        let name = String(cString: short)
+        return name.isEmpty ? nil : name
     }
 
     // MARK: Lifecycle / health
 
+    private struct HealthReport: Sendable {
+        var cycleCount: Int?
+        var maxCapacityPercent: Int?
+        var condition: String?
+    }
+
+    private static let healthCache = OSAllocatedUnfairLock<HealthReport?>(initialState: nil)
+
     static func detail() -> BatteryDetail {
         var d = registryDetail()
-        applySystemProfiler(into: &d)
+        guard d.hasBattery else { return d }
+        if let report = healthReport(cycleCount: d.cycleCount) {
+            d.cycleCount = report.cycleCount ?? d.cycleCount
+            d.maxCapacityPercent = report.maxCapacityPercent
+            d.condition = report.condition
+        }
+        applyAdapterDetails(into: &d)
         return d
     }
 
     /// Reads AppleSmartBattery straight from the IO registry — no text parsing.
     private static func registryDetail() -> BatteryDetail {
         var d = BatteryDetail()
-        let service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                  IOServiceMatching("AppleSmartBattery"))
-        guard service != 0 else { return d }
-        defer { IOObjectRelease(service) }
-
-        func prop(_ key: String) -> Any? {
-            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue()
-        }
-        func int(_ key: String) -> Int? { (prop(key) as? NSNumber)?.intValue }
-        func bool(_ key: String) -> Bool { (prop(key) as? NSNumber)?.boolValue ?? false }
-
-        d.designCapacity = int("DesignCapacity")
-        d.currentMaxCapacity = int("AppleRawMaxCapacity") ?? int("MaxCapacity")
-        let currentCapacity = int("CurrentCapacity")
-        d.hasBattery = bool("BatteryInstalled") || [
-            d.designCapacity,
-            d.currentMaxCapacity,
-            currentCapacity
-        ].contains { ($0 ?? 0) > 0 }
-
+        guard let battery = SmartBatteryRegistry() else { return d }
+        d.designCapacity = battery.designCapacity
+        d.currentMaxCapacity = battery.maxCapacity
+        d.hasBattery = battery.hasBattery
         guard d.hasBattery else { return d }
 
-        d.cycleCount = int("CycleCount")
-        d.isCharging = bool("IsCharging")
-        d.fullyCharged = bool("FullyCharged")
-        d.externalConnected = bool("ExternalConnected")
-        if let t = int("Temperature") { d.temperatureC = Double(t) / 100 }
-        if let v = int("Voltage") { d.voltageV = Double(v) / 1000 }
+        d.cycleCount = battery.int("CycleCount")
+        d.isCharging = battery.bool("IsCharging")
+        d.fullyCharged = battery.bool("FullyCharged")
+        d.externalConnected = battery.bool("ExternalConnected")
+        if let t = battery.int("Temperature") { d.temperatureC = Double(t) / 100 }
+        if let v = battery.int("Voltage") { d.voltageV = Double(v) / 1000 }
 
         // Time estimates: 65535 / 0 mean "still calculating".
         func minutes(_ key: String) -> Int? {
-            guard let v = int(key), v > 0, v != 65535 else { return nil }
+            guard let v = battery.int(key), v > 0, v != 65535 else { return nil }
             return v
         }
         d.minutesToFull = minutes("AvgTimeToFull")
@@ -283,30 +342,41 @@ enum BatteryInfo {
         return d
     }
 
-    /// Fills in the values macOS surfaces in System Settings (the official health
-    /// percentage, battery condition, and connected-adapter details).
-    private static func applySystemProfiler(into d: inout BatteryDetail) {
+    /// The connected adapter as power management reports it.
+    private static func applyAdapterDetails(into d: inout BatteryDetail) {
+        guard let adapter = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any] else { return }
+        d.adapterConnected = true
+        d.adapterWatts = (adapter[kIOPSPowerAdapterWattsKey as String] as? NSNumber)?.intValue
+        d.adapterName = (adapter["Name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The official health percentage and condition shown in System Settings come
+    /// only from System Information's battery model. Both move on the scale of
+    /// charge cycles, so the report is reused until the cycle count changes.
+    private static func healthReport(cycleCount: Int?) -> HealthReport? {
+        if let cached = healthCache.withLock({ $0 }), cycleCount != nil, cached.cycleCount == cycleCount {
+            return cached
+        }
         let r = Shell.run("/usr/sbin/system_profiler", ["SPPowerDataType"])
-        guard r.status == 0 else { return }
-        var inCharger = false
-        for raw in r.output.components(separatedBy: "\n") {
+        guard r.status == 0 else { return nil }
+        let report = parseHealthReport(r.stdout)
+        healthCache.withLock { $0 = report }
+        return report
+    }
+
+    private static func parseHealthReport(_ output: String) -> HealthReport {
+        var report = HealthReport()
+        for raw in output.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasSuffix("Information:") {
-                inCharger = line.contains("AC Charger")
-            }
             func value(after label: String) -> String? {
                 guard line.hasPrefix(label) else { return nil }
                 return line.dropFirst(label.count).trimmingCharacters(in: .whitespaces)
             }
-            if let v = value(after: "Cycle Count:") { d.cycleCount = Int(v) ?? d.cycleCount }
-            else if let v = value(after: "Condition:") { d.condition = v }
-            else if let v = value(after: "Maximum Capacity:") {
-                d.maxCapacityPercent = Int(v.filter(\.isNumber)) ?? d.maxCapacityPercent
-            }
-            else if inCharger, let v = value(after: "Connected:") { d.adapterConnected = v == "Yes" }
-            else if inCharger, let v = value(after: "Wattage (W):") { d.adapterWatts = Int(v) }
-            else if inCharger, let v = value(after: "Name:") { d.adapterName = v }
+            if let v = value(after: "Cycle Count:") { report.cycleCount = Int(v) ?? report.cycleCount }
+            else if let v = value(after: "Condition:") { report.condition = v }
+            else if let v = value(after: "Maximum Capacity:") { report.maxCapacityPercent = Int(v.filter(\.isNumber)) }
         }
+        return report
     }
 
     /// "1h 23m" style duration from a minute count.

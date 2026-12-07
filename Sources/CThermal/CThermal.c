@@ -35,6 +35,11 @@ static void load_symbols(void) {
     g_getFloat     = (GetFloatFn)     dlsym(io, "IOHIDEventGetFloatValue");
 }
 
+// Each read costs about 1.3 ms per sensor inside the HID event server, which
+// samples sensors one at a time. Concurrent queries do not overlap, and the
+// service list and "Product" names are already cached by the client library,
+// so the per-sample cost is the sensor reads themselves.
+//
 // Cached for the lifetime of the process. Creating an IOHIDEventSystemClient
 // opens a connection to the system-wide HID event server — the same one that
 // services the keyboard and mouse — so it must be reused, never recreated per
@@ -149,28 +154,12 @@ static uint32_t smc_fourcc(const char *s) {
            ((uint32_t)(uint8_t)s[3]);
 }
 
-static void smc_fourcc_string(uint32_t value, char out[5]) {
-    out[0] = (char)((value >> 24) & 0xff);
-    out[1] = (char)((value >> 16) & 0xff);
-    out[2] = (char)((value >> 8) & 0xff);
-    out[3] = (char)(value & 0xff);
-    out[4] = '\0';
-}
-
-static double smc_decode_temperature(const char type[5], const uint8_t *bytes, uint32_t size) {
-    if (!strcmp(type, "sp78") && size >= 2) {
-        int16_t raw = (int16_t)((bytes[0] << 8) | bytes[1]);
-        return (double)raw / 256.0;
-    }
-    if (!strcmp(type, "fp88") && size >= 2) {
-        uint16_t raw = (uint16_t)((bytes[0] << 8) | bytes[1]);
-        return (double)raw / 256.0;
-    }
-    if (!strcmp(type, "fpe2") && size >= 2) {
-        uint16_t raw = (uint16_t)((bytes[0] << 8) | bytes[1]);
-        return (double)raw / 4.0;
-    }
-    if (!strcmp(type, "flt ") && size >= 4) {
+static double smc_decode_temperature(uint32_t type, const uint8_t *bytes, uint32_t size) {
+    uint16_t raw16 = size >= 2 ? (uint16_t)((bytes[0] << 8) | bytes[1]) : 0;
+    if (type == smc_fourcc("sp78") && size >= 2) return (double)(int16_t)raw16 / 256.0;
+    if (type == smc_fourcc("fp88") && size >= 2) return (double)raw16 / 256.0;
+    if (type == smc_fourcc("fpe2") && size >= 2) return (double)raw16 / 4.0;
+    if (type == smc_fourcc("flt ") && size >= 4) {
         float native = 0;
         memcpy(&native, bytes, sizeof(native));
         return native;
@@ -179,20 +168,26 @@ static double smc_decode_temperature(const char type[5], const uint8_t *bytes, u
 }
 
 // Cache successful key info for the lifetime of the AppleSMC connection,
-// avoiding an extra kernel round trip per known key on later samples.
-// Failed metadata reads remain retryable. Cleared when the connection is replaced.
+// avoiding an extra kernel round trip per known key on later samples. A key
+// the SMC reports as not existing (kSMCKeyNotFound) is remembered for the same
+// lifetime, because the key list is fixed by the hardware; every other failed
+// metadata read remains retryable. Cleared when the connection is replaced.
 typedef struct {
     uint32_t dataType;
     uint32_t dataSize;
     uint8_t dataAttributes;
     uint8_t valid;
+    uint8_t missing;
 } SMCKeyCacheEntry;
+
+enum { kSMCKeyNotFound = 0x84 };
 
 // Distinguish an unavailable key from a dead kernel connection. Missing keys
 // are normal across Mac models; transport failures require reconnecting.
 //  1 = temperature read, 0 = key unavailable/invalid, -1 = connection failed.
 static int smc_read_key(io_connect_t conn, const char *key,
                         SMCKeyCacheEntry *cache, double *temp) {
+    if (cache->missing) return 0;
     SMCParamStruct input;
     SMCParamStruct output;
     memset(&input, 0, sizeof(input));
@@ -205,6 +200,7 @@ static int smc_read_key(io_connect_t conn, const char *key,
         kern_return_t infoResult = IOConnectCallStructMethod(
             conn, 2, &input, sizeof(input), &output, &infoSize);
         if (infoResult != KERN_SUCCESS) return -1;
+        if (output.result == kSMCKeyNotFound) cache->missing = 1;
         if (output.result != 0) return 0;
         cache->dataType = output.keyInfo.dataType;
         cache->dataSize = output.keyInfo.dataSize;
@@ -222,9 +218,7 @@ static int smc_read_key(io_connect_t conn, const char *key,
     if (kr != KERN_SUCCESS) return -1;
     if (output.result != 0) return 0;
 
-    char type[5];
-    smc_fourcc_string(cache->dataType, type);
-    double t = smc_decode_temperature(type, output.bytes, cache->dataSize);
+    double t = smc_decode_temperature(cache->dataType, output.bytes, cache->dataSize);
     if (t > 1.0 && t < 150.0) {
         *temp = t;
         return 1;
@@ -245,18 +239,8 @@ static const char *const kCleanMyMacSMCTemperatureKeys[] = {
     "TCDX"
 };
 
-static SMCKeyCacheEntry g_smc_key_cache[
-    sizeof(kCleanMyMacSMCTemperatureKeys) / sizeof(kCleanMyMacSMCTemperatureKeys[0])
-];
-
-static size_t smc_temperature_key_count(void) {
-    return sizeof(kCleanMyMacSMCTemperatureKeys) / sizeof(kCleanMyMacSMCTemperatureKeys[0]);
-}
-
-static void smc_write_sensor_name(char *names, int nameStride, int index, const char *key) {
-    char *dst = names + (size_t)index * nameStride;
-    snprintf(dst, (size_t)nameStride, "SMC %s", key);
-}
+#define SMC_KEY_COUNT (sizeof(kCleanMyMacSMCTemperatureKeys) / sizeof(kCleanMyMacSMCTemperatureKeys[0]))
+static SMCKeyCacheEntry g_smc_key_cache[SMC_KEY_COUNT];
 
 // Kept open for the lifetime of the process: opening and closing an AppleSMC
 // user client every sample (this is polled every second) churns the kernel
@@ -286,11 +270,9 @@ static io_connect_t smc_connection(void) {
 }
 
 int smc_thermal_read(double *temps, char *names, int nameStride, int maxCount) {
-    io_connect_t conn = smc_connection();
-    if (conn == IO_OBJECT_NULL) return 0;
-
     int count = 0;
-    for (size_t i = 0; i < smc_temperature_key_count() && count < maxCount; i++) {
+    io_connect_t conn = smc_connection();
+    for (size_t i = 0; conn != IO_OBJECT_NULL && i < SMC_KEY_COUNT && count < maxCount; i++) {
         const char *key = kCleanMyMacSMCTemperatureKeys[i];
         double t = 0;
         int status = smc_read_key(conn, key, &g_smc_key_cache[i], &t);
@@ -298,14 +280,13 @@ int smc_thermal_read(double *temps, char *names, int nameStride, int maxCount) {
             // Sleep/wake and AppleSMC service restarts can invalidate an open
             // user client. The next sample will establish a fresh connection.
             smc_invalidate_connection();
-            return count;
+            break;
         }
         if (status > 0) {
             temps[count] = t;
-            smc_write_sensor_name(names, nameStride, count, key);
+            snprintf(names + (size_t)count * nameStride, (size_t)nameStride, "SMC %s", key);
             count++;
         }
     }
-
     return count;
 }

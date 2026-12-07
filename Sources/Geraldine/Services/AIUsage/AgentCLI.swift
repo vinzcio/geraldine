@@ -90,8 +90,9 @@ enum AgentCLI {
         let writer = input.fileHandleForWriting.fileDescriptor
         // A CLI that exits early must not take Geraldine down with SIGPIPE.
         _ = fcntl(writer, F_SETNOSIGPIPE, 1)
+        let exit = ProcessExitSignal(process)
         do { try process.run() } catch { return nil }
-        defer { finish(process, input: input) }
+        defer { finish(process, exit: exit, input: input) }
 
         let reader = output.fileHandleForReading.fileDescriptor
         let deadline = Date().addingTimeInterval(timeout)
@@ -160,21 +161,73 @@ enum AgentCLI {
     }
 
     /// Close stdin, give the CLI a moment to exit on EOF, then make sure it is gone.
-    static func finish(_ process: Process, input: Pipe) {
+    static func finish(_ process: Process, exit: ProcessExitSignal, input: Pipe) {
         try? input.fileHandleForWriting.close()
-        let grace = Date().addingTimeInterval(2)
-        while process.isRunning && Date() < grace {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
-            process.terminate()
-            let hardStop = Date().addingTimeInterval(1)
-            while process.isRunning && Date() < hardStop {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        if !exit.wait(until: Date().addingTimeInterval(2)) {
+            stop(process, exit: exit, grace: 1)
         }
         process.waitUntilExit()
+    }
+
+    /// SIGTERM, then SIGKILL once `grace` seconds pass without an exit.
+    static func stop(_ process: Process, exit: ProcessExitSignal, grace: TimeInterval) {
+        process.terminate()
+        if !exit.wait(until: Date().addingTimeInterval(grace)) {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        process.waitUntilExit()
+    }
+
+    /// Blocks until `descriptor` has input (or hangs up) or `timeout` passes.
+    static func waitReadable(_ descriptor: Int32, timeout: TimeInterval) {
+        var state = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        _ = poll(&state, 1, Int32(max(0, min(timeout, 3_600)) * 1000))
+    }
+
+    /// Blocks until each listed process has exited or the deadline passes,
+    /// woken by kqueue exit events instead of polling. A process that is
+    /// already gone cannot be registered and counts as exited. Unreaped
+    /// children of the caller must be checked with waitpid around this call.
+    @discardableResult
+    static func waitForExit(_ pids: [pid_t], until deadline: Date) -> Bool {
+        let queue = kqueue()
+        guard queue >= 0 else { return false }
+        defer { close(queue) }
+        var pending = 0
+        for pid in pids {
+            var change = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT),
+                                fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+            if kevent(queue, &change, 1, nil, 0, nil) == 0 { pending += 1 }
+        }
+        var event = kevent()
+        while pending > 0 {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return false }
+            var timeout = timespec(tv_sec: Int(remaining), tv_nsec: Int(remaining.truncatingRemainder(dividingBy: 1) * 1e9))
+            let count = kevent(queue, nil, 0, &event, 1, &timeout)
+            if count < 0 && errno == EINTR { continue }
+            guard count >= 0 else { return false }
+            pending -= Int(count)
+        }
+        return true
+    }
+}
+
+/// Signals a `Process` exit from its termination handler, so waits block on
+/// a semaphore instead of polling `isRunning`. Create it before `run()`.
+final class ProcessExitSignal: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+
+    init(_ process: Process) {
+        process.terminationHandler = { [semaphore] _ in semaphore.signal() }
+    }
+
+    /// True once the process has exited; false if the deadline came first.
+    func wait(until deadline: Date) -> Bool {
+        let timeout = DispatchTime.now() + max(0, deadline.timeIntervalSinceNow)
+        guard semaphore.wait(timeout: timeout) == .success else { return false }
+        semaphore.signal() // Stay signaled for later waits.
+        return true
     }
 }
 

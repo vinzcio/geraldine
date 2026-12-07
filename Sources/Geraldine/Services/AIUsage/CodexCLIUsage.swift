@@ -39,6 +39,7 @@ struct CodexCLIUsage: ProviderUsageReading {
         let writer = input.fileHandleForWriting.fileDescriptor
         // A CLI that exits early must not take Geraldine down with SIGPIPE.
         _ = fcntl(writer, F_SETNOSIGPIPE, 1)
+        let exit = ProcessExitSignal(process)
         do { try process.run() } catch {
             return .failed(.codex, message: "Could not run Codex CLI usage.")
         }
@@ -60,7 +61,7 @@ struct CodexCLIUsage: ProviderUsageReading {
                 return Self.hasReply(2, in: text) && Self.hasReply(3, in: text)
             }
             : Data()
-        AgentCLI.finish(process, input: input)
+        AgentCLI.finish(process, exit: exit, input: input)
         switch Self.parse(data, now: now) {
         case .success(let snapshot): return snapshot
         case .failure(let error): return .failed(.codex, message: error.message)

@@ -62,12 +62,16 @@ struct ScanDiagnostics: Hashable {
 }
 
 enum DiskScan {
+    private static let sizeKeys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
+    private static let walkKeys: Set<URLResourceKey> = sizeKeys.union([.isRegularFileKey, .isDirectoryKey, .isPackageKey])
+
     /// Allocated size of a single file (falls back through size keys).
     static func fileSize(_ url: URL) -> UInt64 {
-        let v = try? url.resourceValues(forKeys: [
-            .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey
-        ])
-        return UInt64(v?.totalFileAllocatedSize ?? v?.fileAllocatedSize ?? v?.fileSize ?? 0)
+        allocatedSize(try? url.resourceValues(forKeys: sizeKeys))
+    }
+
+    private static func allocatedSize(_ v: URLResourceValues?) -> UInt64 {
+        UInt64(v?.totalFileAllocatedSize ?? v?.fileAllocatedSize ?? v?.fileSize ?? 0)
     }
 
     /// Recursively sums sizes under a URL. Best-effort; skips unreadable items.
@@ -79,35 +83,85 @@ enum DiskScan {
         return size(of: url, includingPackageContents: includingPackageContents, diagnostics: &diagnostics)
     }
 
+    /// Top-level subfolders are walked concurrently (bounded by the CPU count);
+    /// their counts and skips merge back in listing order.
     static func size(of url: URL, includingPackageContents: Bool = false,
                      diagnostics: inout ScanDiagnostics) -> UInt64 {
-        let fm = FileManager.default
+        withCancellationProbe { isCancelled in
+            measure(url, includingPackageContents: includingPackageContents,
+                    diagnostics: &diagnostics, isCancelled: isCancelled)
+        }
+    }
+
+    private static func measure(_ url: URL, includingPackageContents: Bool,
+                                diagnostics: inout ScanDiagnostics, isCancelled: () -> Bool) -> UInt64 {
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
         guard isDir.boolValue else { return fileSize(url) }
 
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: Array(walkKeys), options: [])
+        } catch {
+            diagnostics.noteSkipped(url.path, message: (error as NSError).localizedDescription)
+            return 0
+        }
         var total: UInt64 = 0
-        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey]
-        var skippedIssues: [ScanIssue] = []
-        if let en = fm.enumerator(at: url, includingPropertiesForKeys: keys,
-                                  options: includingPackageContents ? [] : [.skipsPackageDescendants],
-                                  errorHandler: { skippedURL, error in
-                                      skippedIssues.append(ScanIssue(url: skippedURL, error: error))
-                                      return true
-                                  }) {
-            for case let child as URL in en {
-                if Task.isCancelled { break }
-                diagnostics.noteScanned()
-                let isReg = (try? child.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
-                if isReg { total += fileSize(child) }
-            }
-            for issue in skippedIssues {
-                diagnostics.noteSkipped(issue.path, message: issue.message)
-            }
-        } else {
-            diagnostics.noteSkipped(url.path, message: "Could not read this folder.")
+        var folders: [URL] = []
+        for entry in entries {
+            if isCancelled() { break }
+            diagnostics.noteScanned()
+            let values = try? entry.resourceValues(forKeys: walkKeys)
+            if values?.isRegularFile == true { total += allocatedSize(values) }
+            let descends = values?.isDirectory == true
+                && (includingPackageContents || values?.isPackage != true)
+            if descends { folders.append(entry) }
+        }
+        let walks = concurrentMap(folders) { folder in
+            walk(folder, includingPackageContents: includingPackageContents, isCancelled: isCancelled)
+        }
+        for result in walks {
+            total += result.bytes
+            result.merge(into: &diagnostics)
         }
         return total
+    }
+
+    /// One folder's contents, counted the way `ScanDiagnostics` expects.
+    private struct Walk: Sendable {
+        var bytes: UInt64 = 0
+        var scanned = 0
+        var issues: [ScanIssue] = []
+
+        func merge(into diagnostics: inout ScanDiagnostics) {
+            diagnostics.scannedItems += scanned
+            for issue in issues { diagnostics.noteSkipped(issue.path, message: issue.message) }
+        }
+    }
+
+    private static func walk(_ folder: URL, includingPackageContents: Bool,
+                             isCancelled: () -> Bool) -> Walk {
+        var result = Walk()
+        var issues: [ScanIssue] = []
+        guard let en = FileManager().enumerator(
+            at: folder, includingPropertiesForKeys: Array(walkKeys),
+            options: includingPackageContents ? [] : [.skipsPackageDescendants],
+            errorHandler: { skippedURL, error in
+                issues.append(ScanIssue(url: skippedURL, error: error))
+                return true
+            }) else {
+            result.issues = [ScanIssue(path: folder.path, message: "Could not read this folder.")]
+            return result
+        }
+        for case let child as URL in en {
+            if isCancelled() { break }
+            result.scanned += 1
+            let values = try? child.resourceValues(forKeys: walkKeys)
+            if values?.isRegularFile == true { result.bytes += allocatedSize(values) }
+        }
+        result.issues = issues
+        return result
     }
 
     /// Top-level children of a directory paired with their recursive sizes.
@@ -116,19 +170,50 @@ enum DiskScan {
         return children(of: dir, diagnostics: &diagnostics)
     }
 
+    /// Children are measured concurrently; results and diagnostics keep listing order.
     static func children(of dir: URL, diagnostics: inout ScanDiagnostics) -> [(url: URL, size: UInt64)] {
-        let fm = FileManager.default
+        let entries: [URL]
         do {
-            let entries = try fm.contentsOfDirectory(at: dir,
-                                                     includingPropertiesForKeys: [.isDirectoryKey],
-                                                     options: [])
-            return entries.map {
-                diagnostics.noteScanned()
-                return (url: $0, size: size(of: $0, diagnostics: &diagnostics))
-            }
+            entries = try FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [])
         } catch {
             diagnostics.noteSkipped(dir, error)
             return []
+        }
+        let sized = withCancellationProbe { isCancelled in
+            concurrentMap(entries) { entry -> (UInt64, ScanDiagnostics) in
+                var own = ScanDiagnostics()
+                let bytes = measure(entry, includingPackageContents: false, diagnostics: &own, isCancelled: isCancelled)
+                return (bytes, own)
+            }
+        }
+        return zip(entries, sized).map { entry, result in
+            diagnostics.noteScanned()
+            diagnostics.scannedItems += result.1.scannedItems
+            diagnostics.skippedTotal += result.1.skippedTotal - result.1.skipped.count
+            for issue in result.1.skipped { diagnostics.noteSkipped(issue.path, message: issue.message) }
+            return (url: entry, size: result.0)
+        }
+    }
+
+    /// Runs `transform` for every element on GCD's width-limited pool and returns
+    /// the results in input order.
+    private static func concurrentMap<T, R>(_ items: [T], _ transform: (T) -> R) -> [R] {
+        guard items.count > 1 else { return items.map(transform) }
+        var results = [R?](repeating: nil, count: items.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: items.count) { index in
+            let value = transform(items[index])
+            lock.withLock { results[index] = value }
+        }
+        return results.map { $0! }
+    }
+
+    /// `Task.isCancelled` reads the current task, which GCD worker threads do
+    /// not have; capture the caller's task so workers observe its cancellation.
+    private static func withCancellationProbe<R>(_ body: (() -> Bool) -> R) -> R {
+        withUnsafeCurrentTask { task in
+            body { task?.isCancelled ?? false }
         }
     }
 

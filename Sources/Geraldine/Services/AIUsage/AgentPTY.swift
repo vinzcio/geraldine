@@ -96,7 +96,8 @@ enum AgentPTY {
         }
 
         while Date().timeIntervalSince(started) < timeout {
-            if let chunk = readAvailable(master), !chunk.isEmpty {
+            let chunk = readAvailable(master)
+            if let chunk, !chunk.isEmpty {
                 collected.append(chunk)
                 raw = decode(collected)
                 plain = stripANSI(raw)
@@ -106,8 +107,12 @@ enum AgentPTY {
                     collected.append(rest)
                 }
                 break
+            } else if chunk == nil {
+                // Wakes as soon as output arrives; the cap keeps timed steps on schedule.
+                AgentCLI.waitReadable(master, timeout: 0.05)
             } else {
-                Thread.sleep(forTimeInterval: 0.05)
+                // The terminal hung up while the child is still exiting.
+                AgentCLI.waitForExit([pid], until: Date().addingTimeInterval(0.05))
             }
 
             if abortContaining.contains(where: { containsLoose(plain, $0) }) {
@@ -134,11 +139,12 @@ enum AgentPTY {
             } else if stopContaining.contains(where: { containsLoose(freshPlain, $0) }) {
                 let drainUntil = Date().addingTimeInterval(0.9)
                 while Date() < drainUntil {
-                    if let extra = readAvailable(master), !extra.isEmpty {
-                        collected.append(extra)
-                    } else {
-                        Thread.sleep(forTimeInterval: 0.05)
+                    guard let extra = readAvailable(master) else {
+                        AgentCLI.waitReadable(master, timeout: drainUntil.timeIntervalSinceNow)
+                        continue
                     }
+                    guard !extra.isEmpty else { break }
+                    collected.append(extra)
                 }
                 break
             }
@@ -236,15 +242,29 @@ enum AgentPTY {
         var reaped = reaped
         let grace = Date().addingTimeInterval(1)
         while Date() < grace {
-            _ = isRunning(pid, reaped: &reaped)
-            if reaped && killpg(pid, 0) != 0 { return }
-            Thread.sleep(forTimeInterval: 0.05)
+            if isRunning(pid, reaped: &reaped) {
+                // The leader is our child: re-check with waitpid after each wake,
+                // since an exit that raced the registration sends no event.
+                AgentCLI.waitForExit([pid], until: min(grace, Date().addingTimeInterval(0.25)))
+                continue
+            }
+            let members = groupMembers(pid)
+            if members.isEmpty || killpg(pid, 0) != 0 { return }
+            AgentCLI.waitForExit(members, until: grace)
         }
         killpg(pid, SIGKILL)
         if !reaped { kill(pid, SIGKILL) }
         guard !reaped else { return }
         var status: Int32 = 0
         while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+    }
+
+    /// Processes still in the capture's process group.
+    private static func groupMembers(_ group: pid_t) -> [pid_t] {
+        var members = [pid_t](repeating: 0, count: 256)
+        let bytes = proc_listpgrppids(group, &members, Int32(members.count * MemoryLayout<pid_t>.stride))
+        guard bytes > 0 else { return [] }
+        return Array(members.prefix(Int(bytes) / MemoryLayout<pid_t>.stride)).filter { $0 > 0 }
     }
 
     private static func setNonBlocking(_ fd: Int32) {

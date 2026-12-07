@@ -99,6 +99,10 @@ final class SystemMonitor: ObservableObject {
     var isSamplingScheduled: Bool { timer?.isValid == true }
     private var lastDiskSampleAt: TimeInterval = -.infinity
     private static let diskSampleInterval: TimeInterval = 15
+    /// Battery presence, health and cycle count move on the scale of charge
+    /// cycles; the registry entry holding them is copied at this cadence.
+    private static let batteryRegistrySampleInterval: TimeInterval = 60
+    private var batteryRegistry: (sampledAt: TimeInterval, value: BatteryRegistryReading)?
     private var prevCPU: host_cpu_load_info?
     private var prevNet: (rx: UInt64, tx: UInt64, time: TimeInterval)?
     private var gpuInFlight = false
@@ -266,29 +270,27 @@ final class SystemMonitor: ObservableObject {
                 await self?.applyGPU(usage, sampledAt: date)
             }
         }
+        // Unchanged readings are not reassigned, so a steady value never
+        // re-announces itself through `objectWillChange`.
         let sampledCPU = sampleCPU()
-        if let sampledCPU { cpuUsage = sampledCPU }
+        if let sampledCPU { update(\.cpuUsage, sampledCPU) }
         let mem = Self.sampleMemory()
-        memoryUsed = mem.used
-        if mem.total > 0 { memoryTotal = mem.total }
+        update(\.memoryUsed, mem.used)
+        if mem.total > 0 { update(\.memoryTotal, mem.total) }
         // The important-usage capacity key walks every APFS volume through
         // CacheDelete to price purgeable space — far too expensive to pay per
         // second for a number that moves on the scale of minutes.
         if timestamp - lastDiskSampleAt >= Self.diskSampleInterval {
             lastDiskSampleAt = timestamp
             let disk = Self.sampleDisk()
-            if diskUsed != disk.used { diskUsed = disk.used }
-            if diskTotal != disk.total { diskTotal = disk.total }
+            update(\.diskUsed, disk.used)
+            update(\.diskTotal, disk.total)
         }
-        let bat = Self.sampleBattery()
-        hasBattery = bat.hasBattery
-        batteryLevel = bat.level; batteryCharging = bat.charging
-        batteryHealth = bat.health; batteryCycles = bat.cycles
-        batteryMinutesToEmpty = bat.toEmpty; batteryMinutesToFull = bat.toFull
-        batteryOnAC = bat.onAC; batteryDraining = bat.draining; batteryFull = bat.full
+        applyBattery(Self.sampleBattery(registry: currentBatteryRegistry(at: timestamp)))
         let networkSample = sampleNetwork()
         if let networkSample {
-            netDown = networkSample.down; netUp = networkSample.up
+            update(\.netDown, networkSample.down)
+            update(\.netUp, networkSample.up)
         }
 
         historyDirty = pruneHistories(now: timestamp) || historyDirty
@@ -333,6 +335,34 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    private func update<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<SystemMonitor, Value>, _ value: Value) {
+        if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+    }
+
+    private func applyBattery(_ bat: BatterySample) {
+        update(\.hasBattery, bat.hasBattery)
+        update(\.batteryLevel, bat.level)
+        update(\.batteryCharging, bat.charging)
+        update(\.batteryHealth, bat.health)
+        update(\.batteryCycles, bat.cycles)
+        update(\.batteryMinutesToEmpty, bat.toEmpty)
+        update(\.batteryMinutesToFull, bat.toFull)
+        update(\.batteryOnAC, bat.onAC)
+        update(\.batteryDraining, bat.draining)
+        update(\.batteryFull, bat.full)
+    }
+
+    private func currentBatteryRegistry(at timestamp: TimeInterval) -> BatteryRegistryReading {
+        if let cached = batteryRegistry,
+           timestamp >= cached.sampledAt,
+           timestamp - cached.sampledAt < Self.batteryRegistrySampleInterval {
+            return cached.value
+        }
+        let reading = Self.batteryFromRegistry()
+        batteryRegistry = (timestamp, reading)
+        return reading
+    }
+
     func selectGPUDevice(_ id: UInt64) {
         gpuHistory.selectDevice(id)
     }
@@ -372,9 +402,8 @@ final class SystemMonitor: ObservableObject {
         sessionID: UUID
     ) -> Bool {
         guard let value, value.isFinite, timestamp.isFinite else { return false }
-        let cutoff = timestamp - window
         let originalCount = history.count
-        history.removeAll { $0.timestamp < cutoff }
+        prune(&history, cutoff: timestamp - window)
         if minimumInterval > 0,
            let last = history.last,
            last.sessionID == sessionID,
@@ -476,15 +505,32 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: - Battery
 
-    private static func sampleBattery() -> (hasBattery: Bool, level: Double?, charging: Bool, health: Double?, cycles: Int?,
-                                            toEmpty: Int?, toFull: Int?, onAC: Bool, draining: Bool, full: Bool) {
-        let reg = batteryFromRegistry()
+    struct BatteryRegistryReading {
+        var hasBattery = false
+        var health: Double?
+        var cycles: Int?
+    }
+
+    private struct BatterySample {
+        var hasBattery = false
+        var level: Double?
+        var charging = false
+        var health: Double?
+        var cycles: Int?
+        var toEmpty: Int?
+        var toFull: Int?
+        var onAC = true
+        var draining = false
+        var full = false
+    }
+
+    private static func sampleBattery(registry reg: BatteryRegistryReading) -> BatterySample {
         guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef],
               !list.isEmpty
         else {
             // No power source (e.g. a desktop): always on wall power.
-            return (reg.hasBattery, nil, false, reg.health, reg.cycles, nil, nil, true, false, false)
+            return BatterySample(hasBattery: reg.hasBattery, health: reg.health, cycles: reg.cycles)
         }
 
         let descriptions = list.compactMap {
@@ -494,7 +540,7 @@ final class SystemMonitor: ObservableObject {
             ($0[kIOPSTypeKey as String] as? String) == (kIOPSInternalBatteryType as String)
         }
         guard let desc = internalBattery ?? (reg.hasBattery ? descriptions.first : nil) else {
-            return (false, nil, false, nil, nil, nil, nil, true, false, false)
+            return BatterySample()
         }
 
         var level: Double? = nil
@@ -502,51 +548,35 @@ final class SystemMonitor: ObservableObject {
            let max = desc[kIOPSMaxCapacityKey as String] as? Int, max > 0 {
             level = Double(cur) / Double(max)
         }
-        let hasBattery = reg.hasBattery || level != nil
-        guard hasBattery else {
-            return (false, nil, false, nil, nil, nil, nil, true, false, false)
-        }
-        let charging = (desc[kIOPSIsChargingKey as String] as? Bool) ?? false
+        guard reg.hasBattery || level != nil else { return BatterySample() }
         // Both estimates report -1 while macOS is still calculating; treat as nil.
         func positive(_ key: String) -> Int? {
             guard let value = desc[key] as? Int, value > 0 else { return nil }
             return value
         }
-        let toEmpty = positive(kIOPSTimeToEmptyKey as String)
-        let toFull = positive(kIOPSTimeToFullChargeKey as String)
 
         // Power-source state reports "AC Power" whenever the adapter is connected —
         // including while charging or holding at a limit. The signed current then tells
         // us the true direction: < 0 means the battery is net-draining despite AC.
         let onAC = (desc[kIOPSPowerSourceStateKey as String] as? String) == (kIOPSACPowerValue as String)
-        let full = (desc[kIOPSIsChargedKey as String] as? Bool) ?? false
         let current = desc[kIOPSCurrentKey as String] as? Int
-        let draining = onAC && (current ?? 0) < 0
-        return (true, level, charging, reg.health, reg.cycles, toEmpty, toFull, onAC, draining, full)
+        return BatterySample(
+            hasBattery: true,
+            level: level,
+            charging: (desc[kIOPSIsChargingKey as String] as? Bool) ?? false,
+            health: reg.health,
+            cycles: reg.cycles,
+            toEmpty: positive(kIOPSTimeToEmptyKey as String),
+            toFull: positive(kIOPSTimeToFullChargeKey as String),
+            onAC: onAC,
+            draining: onAC && (current ?? 0) < 0,
+            full: (desc[kIOPSIsChargedKey as String] as? Bool) ?? false
+        )
     }
 
-    private static func batteryFromRegistry() -> (hasBattery: Bool, health: Double?, cycles: Int?) {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != 0 else { return (false, nil, nil) }
-        defer { IOObjectRelease(service) }
-        func intProp(_ key: String) -> Int? {
-            guard let cf = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() else { return nil }
-            return (cf as? NSNumber)?.intValue
-        }
-        func boolProp(_ key: String) -> Bool {
-            guard let cf = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() else { return false }
-            return (cf as? NSNumber)?.boolValue ?? false
-        }
-        let maxCap = intProp("AppleRawMaxCapacity") ?? intProp("MaxCapacity")
-        let designCap = intProp("DesignCapacity")
-        let currentCap = intProp("CurrentCapacity")
-        let hasBattery = boolProp("BatteryInstalled") || [maxCap, designCap, currentCap].contains { ($0 ?? 0) > 0 }
-        let cycles = hasBattery ? intProp("CycleCount") : nil
-        var health: Double? = nil
-        if let m = maxCap, let d = designCap, d > 0 { health = min(1, Double(m) / Double(d)) }
-        return (hasBattery, hasBattery ? health : nil, cycles)
+    private static func batteryFromRegistry() -> BatteryRegistryReading {
+        guard let battery = SmartBatteryRegistry(), battery.hasBattery else { return BatteryRegistryReading() }
+        return BatteryRegistryReading(hasBattery: true, health: battery.health, cycles: battery.int("CycleCount"))
     }
 
     // MARK: - Network
@@ -600,10 +630,14 @@ final class SystemMonitor: ObservableObject {
         return changed
     }
 
-    private static func prune<S: TimelineSample>(_ history: inout [S], cutoff: TimeInterval) -> Bool {
-        let originalCount = history.count
-        history.removeAll { $0.timestamp < cutoff }
-        return history.count != originalCount
+    /// Histories are chronological (appended in time order, restored sorted), so
+    /// expired samples form a prefix: scan only that prefix and drop it in one move.
+    @discardableResult
+    nonisolated private static func prune<S: TimelineSample>(_ history: inout [S], cutoff: TimeInterval) -> Bool {
+        let expired = history.prefix { $0.timestamp < cutoff }.count
+        guard expired > 0 else { return false }
+        history.removeFirst(expired)
+        return true
     }
 
     func checkpointIfNeeded(now timestamp: TimeInterval) {
