@@ -213,12 +213,8 @@ struct WidgetGrid: View {
                 Image(systemName: "square.grid.2x2")
                 Text("No Widgets Selected")
                 Spacer()
-                Button("Reset") {
-                    withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-                        layout.reset()
-                    }
-                }
-                .buttonStyle(.quiet(Theme.accent))
+                Button("Reset", action: resetLayout)
+                    .buttonStyle(.quiet(Theme.accent))
             }
             .font(.caption2.weight(.medium))
             .foregroundStyle(.secondary)
@@ -247,6 +243,12 @@ struct WidgetGrid: View {
         }
     }
 
+    private func resetLayout() {
+        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
+            layout.reset()
+        }
+    }
+
     @ViewBuilder private var floatingTile: some View {
         if let active = drag.active,
            let item = visibleItems.first(where: { $0.kind == active.kind }) {
@@ -270,11 +272,7 @@ struct WidgetGrid: View {
             Spacer(minLength: 8)
 
             if customizing {
-                Button {
-                    withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-                        layout.reset()
-                    }
-                } label: {
+                Button(action: resetLayout) {
                     Label("Reset", systemImage: "arrow.counterclockwise")
                         .font(.caption2.weight(.semibold))
                 }
@@ -405,8 +403,8 @@ private struct WidgetTileChrome: ViewModifier {
             .onMoveCommand { direction in
                 guard customizing else { return }
                 switch direction {
-                case .left, .up: moveEarlier()
-                case .right, .down: moveLater()
+                case .left, .up: move(by: -1)
+                case .right, .down: move(by: 1)
                 @unknown default: break
                 }
             }
@@ -417,8 +415,8 @@ private struct WidgetTileChrome: ViewModifier {
             .accessibilityHint(customizing ? "Use actions to move or resize." : "")
             .accessibilityActions {
                 if customizing {
-                    Button("Move Earlier") { moveEarlier() }
-                    Button("Move Later") { moveLater() }
+                    Button("Move Earlier") { move(by: -1) }
+                    Button("Move Later") { move(by: 1) }
                     if item.kind.canResize {
                         Button("Resize to \(item.size.next.label)") { cycleSize() }
                     }
@@ -439,14 +437,14 @@ private struct WidgetTileChrome: ViewModifier {
             .pickerStyle(.inline)
         }
         Divider()
-        Button("Move Earlier") { moveEarlier() }
+        Button("Move Earlier") { move(by: -1) }
             .disabled(visibleIndex == 0)
-        Button("Move Later") { moveLater() }
+        Button("Move Later") { move(by: 1) }
             .disabled(visibleIndex == visibleItems.count - 1)
         if item.kind.metric != nil, visibleIndex != 0 {
             // The first metric drives the live status item; surfacing the existing
             // move-to-top behavior makes that discoverable.
-            Button("Show in Menu Bar") { moveToFront() }
+            Button("Show in Menu Bar") { animate { layout.moveToFront(item.kind) } }
         }
         Divider()
         Button("Hide Widget") { hideWidget() }
@@ -460,11 +458,7 @@ private struct WidgetTileChrome: ViewModifier {
     private var sizeSelection: Binding<WidgetSize> {
         Binding(
             get: { item.size },
-            set: { size in
-                withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-                    layout.setSize(item.kind, size)
-                }
-            }
+            set: { size in animate { layout.setSize(item.kind, size) } }
         )
     }
 
@@ -472,16 +466,13 @@ private struct WidgetTileChrome: ViewModifier {
         visibleItems.firstIndex { $0.kind == item.kind }
     }
 
-    private func moveToFront() {
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.moveToFront(item.kind)
-        }
+    /// Every layout mutation from a tile reflows the grid with the same spring.
+    private func animate(_ change: () -> Void) {
+        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion), change)
     }
 
     private func hideWidget() {
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.setShown(item.kind, false)
-        }
+        animate { layout.setShown(item.kind, false) }
     }
 
     private var holePlaceholder: some View {
@@ -512,9 +503,7 @@ private struct WidgetTileChrome: ViewModifier {
     }
 
     private func cycleSize() {
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.cycleSize(item.kind)
-        }
+        animate { layout.cycleSize(item.kind) }
     }
 
     // MARK: Reorder drag
@@ -538,20 +527,18 @@ private struct WidgetTileChrome: ViewModifier {
                             calendarInPopover: calendar.appearsInPopover)
     }
 
-    private func moveEarlier() {
+    /// Swap with the visible neighbor one step earlier (-1) or later (+1).
+    private func move(by offset: Int) {
         let order = visibleItems.map(\.kind)
-        guard let index = order.firstIndex(of: item.kind), index > 0 else { return }
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.move(item.kind, before: order[index - 1])
-        }
-        announcePosition()
-    }
-
-    private func moveLater() {
-        let order = visibleItems.map(\.kind)
-        guard let index = order.firstIndex(of: item.kind), index + 1 < order.count else { return }
-        withAnimation(GeraldineMotion.animation(.gentleSpring, reduceMotion: reduceMotion)) {
-            layout.move(order[index + 1], before: item.kind)
+        guard let index = order.firstIndex(of: item.kind),
+              order.indices.contains(index + offset) else { return }
+        let neighbor = order[index + offset]
+        animate {
+            if offset < 0 {
+                layout.move(item.kind, before: neighbor)
+            } else {
+                layout.move(neighbor, before: item.kind)
+            }
         }
         announcePosition()
     }
@@ -786,17 +773,16 @@ struct MetricWidget: View {
 
     @ViewBuilder private func caption(_ text: String, animationValue: Double? = nil,
                                       tint: Color = .secondary) -> some View {
-        if let animationValue {
-            AnimatedNumberText(text, value: animationValue)
-                .font(.caption2)
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        } else {
-            Text(text)
-                .font(.caption2)
-                .foregroundStyle(tint)
-                .lineLimit(1)
+        Group {
+            if let animationValue {
+                AnimatedNumberText(text, value: animationValue)
+            } else {
+                Text(text)
+            }
         }
+        .font(.caption2)
+        .foregroundStyle(tint)
+        .lineLimit(1)
     }
 
     // MARK: Standard metrics (temperature / cpu / gpu / memory / storage / battery)
@@ -821,8 +807,8 @@ struct MetricWidget: View {
         animatedValueText(size: 16, weight: .semibold)
             .foregroundStyle(chartTint)
         if kind == .battery {
-            normalizedHistoryChart(window: MetricChartStyle.smallWindow,
-                                   maximumPointCount: MetricChartStyle.smallMaxPoints)
+            batteryHistoryChart(window: MetricChartStyle.smallWindow,
+                                maximumPointCount: MetricChartStyle.smallMaxPoints)
                 .frame(height: 28)
         } else if kind == .storage {
             StatBar(fraction: fraction, tint: chartTint, height: 6)
@@ -971,8 +957,8 @@ struct MetricWidget: View {
                              domain: MetricChartStyle.normalizedDomain,
                              sampleColor: MetricPresentationPolicy.usageChartColor)
         case .battery:
-            normalizedHistoryChart(window: MetricChartStyle.expandedWindow,
-                                   maximumPointCount: MetricChartStyle.expandedMaxPoints)
+            batteryHistoryChart(window: MetricChartStyle.expandedWindow,
+                                maximumPointCount: MetricChartStyle.expandedMaxPoints)
         case .storage:
             EmptyView()
         case .gpu:
@@ -1003,24 +989,19 @@ struct MetricWidget: View {
                            maximumPointCount: 300)
     }
 
-    private func normalizedHistoryChart(window: TimeInterval, maximumPointCount: Int) -> some View {
+    private func batteryHistoryChart(window: TimeInterval, maximumPointCount: Int) -> some View {
         let now = Date()
-        let samples = kind == .battery
-            ? monitor.batteryHistoryIncludingCurrent(at: now)
-            : []
-        return TimelineSparkGraph(samples: samples,
-                           window: window,
-                           now: now,
-                           tint: MetricChartStyle.chartColor(for: kind),
-                           gradient: MetricChartStyle.gradient(for: kind),
-                           domain: MetricChartStyle.normalizedDomain,
-                           sampleColor: kind == .battery
-                               ? { MetricPresentationPolicy.batteryChartColor(level: $0) }
-                               : nil,
-                           showsLatestEndpoint: kind != .battery || monitor.batteryLevel != nil,
-                           gapThreshold: MetricChartStyle.gapThreshold(window: window,
-                                                                       maximumPointCount: maximumPointCount),
-                           maximumPointCount: maximumPointCount)
+        return TimelineSparkGraph(samples: monitor.batteryHistoryIncludingCurrent(at: now),
+                                  window: window,
+                                  now: now,
+                                  tint: MetricChartStyle.chartColor(for: .battery),
+                                  gradient: MetricChartStyle.gradient(for: .battery),
+                                  domain: MetricChartStyle.normalizedDomain,
+                                  sampleColor: { MetricPresentationPolicy.batteryChartColor(level: $0) },
+                                  showsLatestEndpoint: monitor.batteryLevel != nil,
+                                  gapThreshold: MetricChartStyle.gapThreshold(window: window,
+                                                                              maximumPointCount: maximumPointCount),
+                                  maximumPointCount: maximumPointCount)
     }
 
     @ViewBuilder private var largeFooter: some View {
@@ -1183,9 +1164,7 @@ struct MetricWidget: View {
             networkRateUnit == .bitsPerSecond
         } set: { isBitsPerSecond in
             withAnimation(GeraldineMotion.animation(.quick, reduceMotion: reduceMotion)) {
-                networkRateUnitRawValue = isBitsPerSecond
-                    ? NetworkRateUnit.bitsPerSecond.rawValue
-                    : NetworkRateUnit.bytesPerSecond.rawValue
+                networkRateUnitRawValue = (isBitsPerSecond ? NetworkRateUnit.bitsPerSecond : .bytesPerSecond).rawValue
             }
         }
     }
@@ -1288,8 +1267,14 @@ struct MetricWidget: View {
         .help(Fmt.rate(value, unit: networkRateUnit))
     }
 
-    private var speedTestDisclosureText: String {
-        NetworkSpeedTestDisclosure.current.text
+    /// Starting, re-running, and retrying the test share one quiet button that
+    /// discloses what the test sends.
+    private func speedTestButton(@ViewBuilder label: () -> some View) -> some View {
+        let disclosure = NetworkSpeedTestDisclosure.current.text
+        return Button { network.runSpeedTest() } label: { label() }
+            .buttonStyle(.quiet(Theme.accent, compact: true))
+            .help(disclosure)
+            .accessibilityHint(disclosure)
     }
 
     @ViewBuilder private var speedControl: some View {
@@ -1301,12 +1286,9 @@ struct MetricWidget: View {
                 } else {
                     switch network.speedTest {
                     case .idle:
-                        Button { network.runSpeedTest() } label: {
+                        speedTestButton {
                             Label("Test Speed", systemImage: "gauge.with.dots.needle.67percent")
                         }
-                        .buttonStyle(.quiet(Theme.accent, compact: true))
-                        .help(speedTestDisclosureText)
-                        .accessibilityHint(speedTestDisclosureText)
                     case .running(let phase):
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
@@ -1321,7 +1303,7 @@ struct MetricWidget: View {
                                 .foregroundStyle(.secondary)
                         }
                     case .done(let down, let up):
-                        Button { network.runSpeedTest() } label: {
+                        speedTestButton {
                             HStack(spacing: 5) {
                                 AnimatedNumberText("↓\(speedString(down))", value: down)
                                     .foregroundStyle(Theme.Chart.blue)
@@ -1330,16 +1312,10 @@ struct MetricWidget: View {
                                 Text("Mbps").foregroundStyle(.secondary)
                             }
                         }
-                        .buttonStyle(.quiet(Theme.accent, compact: true))
-                        .help(speedTestDisclosureText)
-                        .accessibilityHint(speedTestDisclosureText)
                     case .failed:
-                        Button { network.runSpeedTest() } label: {
+                        speedTestButton {
                             Label("Retry Test", systemImage: "exclamationmark.arrow.circlepath")
                         }
-                        .buttonStyle(.quiet(Theme.accent, compact: true))
-                        .help(speedTestDisclosureText)
-                        .accessibilityHint(speedTestDisclosureText)
                     }
                 }
             }
@@ -1422,15 +1398,15 @@ struct MetricWidget: View {
     }
 
     @ViewBuilder private func animatedValueText(size: CGFloat, weight: Font.Weight) -> some View {
-        if let animationValue = valueAnimationValue {
-            AnimatedNumberText(valueText, value: animationValue)
-                .font(.rounded(size, weight))
-                .monospacedDigit()
-        } else {
-            Text(valueText)
-                .font(.rounded(size, weight))
-                .monospacedDigit()
+        Group {
+            if let animationValue = valueAnimationValue {
+                AnimatedNumberText(valueText, value: animationValue)
+            } else {
+                Text(valueText)
+            }
         }
+        .font(.rounded(size, weight))
+        .monospacedDigit()
     }
 
     private var valueAnimationValue: Double? {
