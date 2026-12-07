@@ -29,10 +29,7 @@ public enum JSONValue: Codable, Equatable, Sendable {
         } else if let value = try? container.decode([String: JSONValue].self) {
             self = .object(value)
         } else {
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Unsupported JSON value"
-            )
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
         }
     }
 
@@ -49,44 +46,26 @@ public enum JSONValue: Codable, Equatable, Sendable {
         }
     }
 
-    public var stringValue: String? {
-        if case .string(let value) = self { return value }
-        return nil
-    }
+    public var stringValue: String? { if case .string(let value) = self { value } else { nil } }
+    public var boolValue: Bool? { if case .bool(let value) = self { value } else { nil } }
+    public var arrayValue: [JSONValue]? { if case .array(let value) = self { value } else { nil } }
+    public var objectValue: [String: JSONValue]? { if case .object(let value) = self { value } else { nil } }
+    public subscript(key: String) -> JSONValue? { objectValue?[key] }
 
     public var intValue: Int? {
         switch self {
-        case .int(let value): return value
-        case .double(let value): return Int(exactly: value)
-        default: return nil
+        case .int(let value): value
+        case .double(let value): Int(exactly: value)
+        default: nil
         }
     }
 
     public var doubleValue: Double? {
         switch self {
-        case .int(let value): return Double(value)
-        case .double(let value): return value
-        default: return nil
+        case .int(let value): Double(value)
+        case .double(let value): value
+        default: nil
         }
-    }
-
-    public var boolValue: Bool? {
-        if case .bool(let value) = self { return value }
-        return nil
-    }
-
-    public var arrayValue: [JSONValue]? {
-        if case .array(let value) = self { return value }
-        return nil
-    }
-
-    public var objectValue: [String: JSONValue]? {
-        if case .object(let value) = self { return value }
-        return nil
-    }
-
-    public subscript(key: String) -> JSONValue? {
-        objectValue?[key]
     }
 
     /// Convert Foundation JSON objects into `JSONValue`. Used only for reading
@@ -123,20 +102,33 @@ public enum JSONValue: Codable, Equatable, Sendable {
     /// tabular output. Strings are unquoted; structured values are compact JSON.
     public var displayString: String {
         switch self {
-        case .null: return "null"
-        case .bool(let value): return value ? "true" : "false"
-        case .int(let value): return String(value)
-        case .double(let value): return String(value)
-        case .string(let value): return value
-        case .array, .object:
-            return JSONValue.encodeLine(self) ?? "null"
+        case .null: "null"
+        case .bool(let value): value ? "true" : "false"
+        case .int(let value): String(value)
+        case .double(let value): String(value)
+        case .string(let value): value
+        case .array, .object: JSONValue.encodeLine(self) ?? "null"
         }
     }
 
     public static func encodeLine(_ value: JSONValue) -> String? {
+        (try? ControlCoding.compact.encode(value)).map { String(decoding: $0, as: UTF8.self) }
+    }
+}
+
+/// Shared, configured-once coders. `JSONEncoder`/`JSONDecoder` are safe to use
+/// concurrently once configured, and building one per request showed up on
+/// every hot path (socket framing, CLI output, catalog rendering).
+public enum ControlCoding {
+    public static let compact = encoder(pretty: false)
+    public static let pretty = encoder(pretty: true)
+    public static let decoder = JSONDecoder()
+
+    private static func encoder(pretty: Bool) -> JSONEncoder {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(value) else { return nil }
-        return String(data: data, encoding: .utf8)
+        encoder.outputFormatting = pretty
+            ? [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+            : [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
     }
 }

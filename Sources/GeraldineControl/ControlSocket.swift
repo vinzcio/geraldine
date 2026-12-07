@@ -23,6 +23,11 @@ public enum ControlEndpoint {
     }
 }
 
+/// Socket reads use one reusable 64 KiB chunk: large scan replies take a
+/// sixteenth of the syscalls a 4 KiB buffer needed, and nothing is reallocated
+/// per readiness event.
+let controlReadChunk = 64 * 1024
+
 enum ControlSocketAddress {
     static func withAddress<T>(path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T? {
         var address = sockaddr_un()
@@ -63,9 +68,7 @@ enum ControlSocketAddress {
         let deadline = timeout.map { Date().addingTimeInterval($0) }
         let descriptor = makeDescriptor()
         guard descriptor >= 0 else { return -1 }
-        let result = ControlSocketAddress.withAddress(path: path) { address, length in
-            Darwin.connect(descriptor, address, length)
-        }
+        let result = withAddress(path: path) { Darwin.connect(descriptor, $0, $1) }
         if result != 0 {
             let code = errno
             guard result != nil, code == EINPROGRESS,
@@ -208,9 +211,7 @@ public final class ControlServer {
 
         do {
             try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
+                at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )
         } catch {
             throw ControlServerError.couldNotCreateDirectory(directory.path)
@@ -238,10 +239,7 @@ public final class ControlServer {
                   SocketIdentity(current) == SocketIdentity(directoryInfo) else {
                 throw ControlServerError.unsafePath(directory.path)
             }
-            guard fchmod(parent, 0o700) == 0 else {
-                throw ControlServerError.fileOperationFailed(directory.path, errno)
-            }
-            guard fstat(parent, &directoryInfo) == 0 else {
+            guard fchmod(parent, 0o700) == 0, fstat(parent, &directoryInfo) == 0 else {
                 throw ControlServerError.fileOperationFailed(directory.path, errno)
             }
         }
@@ -287,9 +285,7 @@ public final class ControlServer {
             throw ControlServerError.socketFailed(errno)
         }
 
-        let bound = ControlSocketAddress.withAddress(path: path) { address, length in
-            Darwin.bind(descriptor, address, length)
-        }
+        let bound = ControlSocketAddress.withAddress(path: path) { Darwin.bind(descriptor, $0, $1) }
         guard bound == 0 else {
             let code = errno
             if code == ENAMETOOLONG { throw ControlServerError.pathTooLong }
@@ -308,12 +304,9 @@ public final class ControlServer {
         guard fchmodat(parent, name, 0o600, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw ControlServerError.fileOperationFailed(path, errno)
         }
-
         guard Darwin.listen(descriptor, SOMAXCONN) == 0 else {
-            let code = errno
-            throw ControlServerError.listenFailed(code)
+            throw ControlServerError.listenFailed(errno)
         }
-
         guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else {
             throw ControlServerError.socketFailed(errno)
         }
@@ -377,9 +370,8 @@ public final class ControlServer {
             if client < 0 {
                 let code = errno
                 stateLock.unlock()
-                if code == EAGAIN || code == EWOULDBLOCK { return }
                 if code == EINTR { continue }
-                return
+                return // EAGAIN/EWOULDBLOCK: drained; anything else waits for the next event.
             }
 
             var one: Int32 = 1
@@ -404,9 +396,13 @@ public final class ControlServer {
     }
 }
 
-/// A single request owns its task and descriptor. All I/O/lifecycle transitions
-/// run on one serial queue; only the read source's cancel handler closes the FD.
-/// EOF remains observed while the async app handler is suspended.
+/// One accepted connection. It answers requests strictly one at a time, in
+/// arrival order, and owns each request's handler task. A request without
+/// `keepAlive` keeps the legacy contract: reply, then close, draining further
+/// input only to observe EOF. With `keepAlive`, later lines are buffered and
+/// answered on the same descriptor. All I/O and lifecycle transitions run on
+/// one serial queue, and only the read source's cancel handler closes the FD.
+/// EOF is observed even while the async app handler is suspended.
 private final class ControlConnection: @unchecked Sendable {
     private let descriptor: Int32
     private let queue: DispatchQueue
@@ -415,11 +411,18 @@ private final class ControlConnection: @unchecked Sendable {
     private var reader: DispatchSourceRead?
     private var writer: DispatchSourceWrite?
     private var handlerTask: Task<Void, Never>?
-    private var receivedRequest = false
     private var finished = false
+    /// A request is being handled or its reply written; later lines wait.
+    private var busy = false
+    /// The current request did not ask for keep-alive: drain, reply, close.
+    private var closing = false
     private var input = Data()
+    /// Leading bytes of `input` already known to contain no newline, so each
+    /// chunk is searched once rather than rescanning a growing frame.
+    private var searched = 0
     private var output = Data()
     private var written = 0
+    private var chunk = [UInt8](repeating: 0, count: controlReadChunk)
 
     init(descriptor: Int32, queue: DispatchQueue, handler: @escaping ControlServer.Handler, onClose: @escaping () -> Void) {
         self.descriptor = descriptor
@@ -455,67 +458,66 @@ private final class ControlConnection: @unchecked Sendable {
     }
 
     private func readAvailable() {
-        guard !finished else { return }
-        var buffer = [UInt8](repeating: 0, count: 4096)
         while !finished {
-            let count = buffer.withUnsafeMutableBytes { raw in
-                Darwin.recv(descriptor, raw.baseAddress, raw.count, 0)
-            }
+            let count = chunk.withUnsafeMutableBytes { Darwin.recv(descriptor, $0.baseAddress, $0.count, 0) }
             if count < 0 {
                 if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK { return }
-                finish()
+                if errno != EAGAIN && errno != EWOULDBLOCK { finish() }
                 return
             }
+            // Peer EOF cancels any suspended handler: nobody can read its reply.
             if count == 0 { finish(); return }
-            if receivedRequest { continue } // Drain extra input while observing EOF.
-            // Search each new chunk once, never the entire growing request.
-            if let newline = buffer[..<count].firstIndex(of: 0x0A) {
-                input.append(contentsOf: buffer[..<newline])
-                receivedRequest = true
-                dispatchRequest()
-                input = Data()
-            } else {
-                input.append(contentsOf: buffer[..<count])
-            }
+            guard !closing else { continue } // Drain extra input while observing EOF.
+            input.append(contentsOf: chunk[..<count])
+            dispatchNextRequest()
         }
     }
 
-    private func dispatchRequest() {
-        guard let request = try? JSONDecoder().decode(ControlRequest.self, from: input) else {
-            let failed = ControlResponse.localFailure(
-                command: "",
-                code: .usage,
-                message: "The control request was not valid JSON.",
-                hint: "Send one newline-delimited JSON object that matches the control protocol."
-            )
-            send(failed)
+    private func dispatchNextRequest() {
+        guard !finished, !busy, !closing else { return }
+        guard let newline = input[(input.startIndex + searched)...].firstIndex(of: 0x0A) else {
+            searched = input.count
             return
         }
+        let request = try? ControlCoding.decoder.decode(ControlRequest.self, from: input[input.startIndex..<newline])
+        input.removeSubrange(input.startIndex...newline)
+        searched = 0
+        busy = true
 
+        guard let request else {
+            closing = true
+            return send(ControlResponse.localFailure(
+                command: "", code: .usage, message: "The control request was not valid JSON.",
+                hint: "Send one newline-delimited JSON object that matches the control protocol."
+            ), keepAlive: false)
+        }
+        let keepAlive = request.keepAlive == true
+        if !keepAlive {
+            closing = true
+            input = Data()
+        }
         guard request.protocolVersion == ControlProtocol.version else {
-            let failed = ControlResponse.localFailure(
-                id: request.id,
-                command: request.command,
-                code: .unsupported,
+            return send(ControlResponse.localFailure(
+                id: request.id, command: request.command, code: .unsupported,
                 message: "Control protocol \(request.protocolVersion) is not supported by this build.",
                 hint: "Update the CLI and Geraldine so both use protocol \(ControlProtocol.version)."
-            )
-            send(failed)
-            return
+            ), keepAlive: keepAlive)
         }
-
         handlerTask = Task { [weak self, handler] in
             guard !Task.isCancelled else { return }
             let response = await handler(request)
             guard !Task.isCancelled else { return }
-            self?.queue.async { [weak self] in self?.send(response) }
+            self?.queue.async { [weak self] in self?.send(response, keepAlive: keepAlive) }
         }
     }
 
-    private func send(_ response: ControlResponse) {
+    private func send(_ response: ControlResponse, keepAlive: Bool) {
         guard !finished else { return }
-        output = Data((response.encodedLine() + "\n").utf8)
+        var response = response
+        if keepAlive { response.keepAlive = true }
+        output = response.encodedOutput().data
+        output.append(0x0A)
+        written = 0
         writeAvailable()
     }
 
@@ -538,7 +540,14 @@ private final class ControlConnection: @unchecked Sendable {
             if sent <= 0 { finish(); return }
             written += sent
         }
-        finish()
+        if closing { return finish() }
+        // Reply delivered on a keep-alive connection: answer the next line.
+        writer?.cancel()
+        writer = nil
+        handlerTask = nil
+        output = Data()
+        busy = false
+        dispatchNextRequest()
     }
 }
 
@@ -574,9 +583,10 @@ public enum ControlClientError: Error, LocalizedError, Equatable {
     }
 }
 
+/// One request per connection: the legacy, universally supported exchange.
 public struct ControlClient {
     public let socketURL: URL
-    private let now: () -> Date
+    let now: () -> Date
 
     public init(socketURL: URL = ControlEndpoint.socketURL(), now: @escaping () -> Date = Date.init) {
         self.socketURL = socketURL
@@ -584,27 +594,111 @@ public struct ControlClient {
     }
 
     public func send(_ request: ControlRequest, timeout: TimeInterval? = nil) throws -> ControlResponse {
-        if let timeout, !timeout.isFinite || timeout <= 0 { throw ControlClientError.invalidTimeout }
-        let deadline = timeout.map { now().addingTimeInterval($0) }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        var line = try encoder.encode(request)
+        let deadline = try deadline(for: timeout)
+        let line = try ControlChannel.frame(request)
+        let channel = try ControlChannel(client: self, deadline: deadline)
+        defer { channel.close() }
+        return try channel.exchange(line, for: request, deadline: deadline)
+    }
+
+    func deadline(for timeout: TimeInterval?) throws -> Date? {
+        guard let timeout else { return nil }
+        guard timeout.isFinite, timeout > 0 else { throw ControlClientError.invalidTimeout }
+        return now().addingTimeInterval(timeout)
+    }
+}
+
+/// Many requests over one keep-alive connection, answered strictly in order —
+/// the transport behind `geraldine batch`. Each exchange keeps the one-shot
+/// client's peer, correlation, protocol, schema, and deadline checks. A
+/// connection is reopened only *before* a request is written (the server
+/// closed it while idle, or is a legacy server that does not keep connections
+/// alive), never after, so no request is ever silently retried.
+public final class ControlSession {
+    public let client: ControlClient
+    private var channel: ControlChannel?
+
+    public init(client: ControlClient) {
+        self.client = client
+    }
+
+    deinit { close() }
+
+    public func send(_ request: ControlRequest, timeout: TimeInterval? = nil) throws -> ControlResponse {
+        let deadline = try client.deadline(for: timeout)
+        var request = request
+        request.keepAlive = true
+        let line = try ControlChannel.frame(request)
+        if let open = channel, !open.isIdleAndOpen { close() }
+        let channel = try self.channel ?? ControlChannel(client: client, deadline: deadline)
+        self.channel = channel
+        do {
+            var response = try channel.exchange(line, for: request, deadline: deadline)
+            if response.keepAlive != true { close() }
+            response.keepAlive = nil
+            return response
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    public func close() {
+        channel?.close()
+        channel = nil
+    }
+}
+
+/// A connected, peer-verified descriptor plus its read framing state.
+final class ControlChannel {
+    private let descriptor: Int32
+    private let now: () -> Date
+    private var isOpen = true
+    private var pending = Data()
+    private var chunk = [UInt8](repeating: 0, count: controlReadChunk)
+
+    static func frame(_ request: ControlRequest) throws -> Data {
+        var line = try ControlCoding.compact.encode(request)
         line.append(0x0A)
-        let descriptor = ControlSocketAddress.connect(path: socketURL.path, timeout: try remaining(until: deadline))
+        return line
+    }
+
+    init(client: ControlClient, deadline: Date?) throws {
+        let clock = client.now
+        now = clock
+        let descriptor = ControlSocketAddress.connect(path: client.socketURL.path, timeout: try Self.remaining(until: deadline, now: clock))
         guard descriptor >= 0 else {
             if errno == ETIMEDOUT { throw ControlClientError.timedOut }
             throw ControlClientError.unavailable(errno)
         }
-        defer { Darwin.close(descriptor) }
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
         guard getpeereid(descriptor, &peerUID, &peerGID) == 0, peerUID == geteuid() else {
+            Darwin.close(descriptor)
             throw ControlClientError.untrustedPeer
         }
+        self.descriptor = descriptor
+    }
 
+    deinit { close() }
+
+    func close() {
+        guard isOpen else { return }
+        isOpen = false
+        Darwin.close(descriptor)
+    }
+
+    /// Between requests nothing may be readable: EOF/hangup means the server
+    /// closed an idle connection, and unsolicited bytes would break framing.
+    var isIdleAndOpen: Bool {
+        var event = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        return isOpen && pending.isEmpty && Darwin.poll(&event, 1, 0) == 0
+    }
+
+    func exchange(_ line: Data, for request: ControlRequest, deadline: Date?) throws -> ControlResponse {
         var written = 0
         while written < line.count {
-            _ = try remaining(until: deadline)
+            _ = try Self.remaining(until: deadline, now: now)
             let sent = line.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return Darwin.send(descriptor, base.advanced(by: written), line.count - written, 0)
@@ -612,7 +706,7 @@ public struct ControlClient {
             if sent < 0 {
                 if errno == EINTR { continue }
                 if errno == EAGAIN || errno == EWOULDBLOCK {
-                    try wait(descriptor, events: Int16(POLLOUT), deadline: deadline)
+                    try wait(events: Int16(POLLOUT), deadline: deadline)
                     continue
                 }
                 throw ControlClientError.transportFailed(errno)
@@ -621,34 +715,28 @@ public struct ControlClient {
             written += sent
         }
 
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        var newline: Data.Index?
+        var searched = 0
+        var newline = pending.firstIndex(of: 0x0A)
         while newline == nil {
-            _ = try remaining(until: deadline)
-            let count = buffer.withUnsafeMutableBytes { raw in
-                Darwin.recv(descriptor, raw.baseAddress, raw.count, 0)
-            }
+            _ = try Self.remaining(until: deadline, now: now)
+            let count = chunk.withUnsafeMutableBytes { Darwin.recv(descriptor, $0.baseAddress, $0.count, 0) }
             if count == 0 { break }
             if count < 0 {
                 if errno == EAGAIN || errno == EWOULDBLOCK {
-                    try wait(descriptor, events: Int16(POLLIN), deadline: deadline)
+                    try wait(events: Int16(POLLIN), deadline: deadline)
                     continue
                 }
                 if errno == EINTR { continue }
                 throw ControlClientError.transportFailed(errno)
             }
-            if let offset = buffer[..<count].firstIndex(of: 0x0A) {
-                newline = data.endIndex + offset
-            }
-            data.append(contentsOf: buffer[..<count])
+            searched = pending.count
+            pending.append(contentsOf: chunk[..<count])
+            newline = pending[(pending.startIndex + searched)...].firstIndex(of: 0x0A)
         }
-        guard let newline else {
-            throw ControlClientError.malformedResponse
-        }
-        guard let response = try? JSONDecoder().decode(ControlResponse.self, from: Data(data[..<newline])) else {
-            throw ControlClientError.malformedResponse
-        }
+        guard let newline else { throw ControlClientError.malformedResponse }
+        let response = try? ControlCoding.decoder.decode(ControlResponse.self, from: pending[pending.startIndex..<newline])
+        pending.removeSubrange(pending.startIndex...newline)
+        guard let response else { throw ControlClientError.malformedResponse }
         guard response.protocolVersion == ControlProtocol.version else {
             throw ControlClientError.unsupportedProtocol(response.protocolVersion)
         }
@@ -657,18 +745,18 @@ public struct ControlClient {
         }
         guard response.id == request.id, response.command == request.command,
               response.ok == (response.error == nil) else { throw ControlClientError.malformedResponse }
-        _ = try remaining(until: deadline)
+        _ = try Self.remaining(until: deadline, now: now)
         return response
     }
 
-    private func remaining(until deadline: Date?) throws -> TimeInterval? {
+    private static func remaining(until deadline: Date?, now: () -> Date) throws -> TimeInterval? {
         guard let deadline else { return nil }
         let remaining = deadline.timeIntervalSince(now())
         guard remaining > 0 else { throw ControlClientError.timedOut }
         return remaining
     }
 
-    private func wait(_ descriptor: Int32, events: Int16, deadline: Date?) throws {
+    private func wait(events: Int16, deadline: Date?) throws {
         guard ControlSocketAddress.waitUntilReady(descriptor, events: events, deadline: deadline, now: now) else {
             if errno == ETIMEDOUT { throw ControlClientError.timedOut }
             throw ControlClientError.transportFailed(errno)

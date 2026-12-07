@@ -1,21 +1,26 @@
 import AppKit
 import Foundation
 import GeraldineControl
-import IOKit.pwr_mgt
 
 /// The app-side endpoint for `geraldine`. It owns one Unix-domain socket, answers
 /// newline-JSON requests on the main actor, and touches only existing controllers.
 /// Starting the server is best-effort: a failed bind must never stop the app.
+///
+/// Mutations and controller reads stay on the main actor. Slow read-only work
+/// (IOPM assertion queries, the launch-at-login XPC, scans, process sampling)
+/// runs on detached tasks, so one agent request never stalls the UI.
 @MainActor
 final class ControlHost {
     static let shared = ControlHost()
 
     private var server: ControlServer?
+    private var activationObserver: NSObjectProtocol?
     private(set) var startupError: String?
     private let keepAwakeProvider: @MainActor () -> KeepAwakeController
     private let monitorProvider: @MainActor () -> SystemMonitor
     private let usageProvider: @MainActor () -> AIUsageMonitor
-    private let assertionSnapshot: () -> PowerAssertionSnapshot
+    /// Injected snapshots run on the main actor; nil queries IOPM off it.
+    private let assertionOverride: (() -> PowerAssertionSnapshot)?
     private let sampleProcesses: (Int) async -> [ProcUsage]
     private let defaults: UserDefaults
     private let controlSettings: ControlSettings
@@ -27,7 +32,7 @@ final class ControlHost {
         keepAwake: @escaping @MainActor () -> KeepAwakeController = { AppState.shared.keepAwake },
         monitor: @escaping @MainActor () -> SystemMonitor = { AppState.shared.monitor },
         usage: @escaping @MainActor () -> AIUsageMonitor = { AppState.shared.aiUsage },
-        assertions: @escaping () -> PowerAssertionSnapshot = { .current() },
+        assertions: (() -> PowerAssertionSnapshot)? = nil,
         sampleProcesses: @escaping (Int) async -> [ProcUsage] = { limit in
             await Task.detached(priority: .userInitiated) { ProcessSampler.sample(limit: limit) }.value
         }
@@ -36,7 +41,7 @@ final class ControlHost {
         keepAwakeProvider = keepAwake
         monitorProvider = monitor
         usageProvider = usage
-        assertionSnapshot = assertions
+        assertionOverride = assertions
         self.sampleProcesses = sampleProcesses
         controlSettings = ControlSettings(defaults: defaults, keepAwake: keepAwake)
     }
@@ -74,66 +79,53 @@ final class ControlHost {
             startupError = error.localizedDescription
             NSLog("Geraldine control socket unavailable: %@", error.localizedDescription)
         }
+        // The launch-at-login cache has no change notification from macOS, so
+        // coming to the front (often after System Settings) drops it.
+        LaunchAtLogin.invalidate()
+        activationObserver = activationObserver ?? NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
+        ) { _ in LaunchAtLogin.invalidate() }
     }
 
     func stop() {
         server?.stop()
         server = nil
+        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
+        activationObserver = nil
     }
 
     // MARK: - Dispatch
 
+    /// Every request is checked against the shared command grammar before any
+    /// controller, provider, or sampler is touched.
     func handle(_ request: ControlRequest) async -> ControlResponse {
         if let error = ControlRequestValidation.error(for: request) {
-            return usageFailure(request, hint: error)
+            return usageFailure(request, error)
         }
         switch request.command {
-        case "status":
-            return status(request)
-        case "awake":
-            return awake(request)
-        case "stay-active":
-            return stayActive(request)
-        case "settings":
-            return settings(request)
-        case "widgets":
-            return widgets(request)
-        case "stats":
-            return stats(request)
-        case "processes":
-            return await processes(request)
-        case "usage":
-            return await usage(request)
-        case "devices":
-            return devices(request)
-        case "permissions":
-            return permissions(request)
-        case "open":
-            return open(request)
-        case "doctor":
-            return doctor(request)
-        case "cleanup":
-            return await cleanup(request)
-        case "large-files":
-            return await largeFiles(request)
-        case "storage":
-            return await storage(request)
-        case "smart-care":
-            return await smartCare(request)
-        case "privacy":
-            return await privacy(request)
-        case "uninstaller":
-            return await uninstaller(request)
-        case "login-items":
-            return await loginItems(request)
-        default:
-            return ControlResponse.failure(
-                for: request,
-                code: .usage,
-                message: "Unknown control command \"\(request.command)\".",
-                hint: "Run `geraldine commands --json` for the catalog."
-            )
+        case "status": return await status(request)
+        case "awake": return await awake(request)
+        case "stay-active": return stayActive(request)
+        case "settings": return await settings(request)
+        case "widgets": return widgets(request)
+        case "stats": return stats(request)
+        case "processes": return await processes(request)
+        case "usage": return usage(request)
+        case "devices": return devices(request)
+        case "permissions": return permissions(request)
+        case "open": return open(request)
+        case "doctor": return await doctor(request)
+        default: return await scan(request)
         }
+    }
+
+    private func usageFailure(_ request: ControlRequest, _ message: String) -> ControlResponse {
+        ControlResponse.usageFailure(id: request.id, command: request.command, message: message)
+    }
+
+    private func currentAssertions() async -> PowerAssertionSnapshot {
+        if let assertionOverride { return assertionOverride() }
+        return await Task.detached(priority: .userInitiated) { PowerAssertionSnapshot.current() }.value
     }
 
     // MARK: - Status
@@ -152,41 +144,35 @@ final class ControlHost {
         ]
     }
 
-    private func status(_ request: ControlRequest) -> ControlResponse {
+    /// `launchAtLogin` is the revalidated cache described on `LaunchAtLogin`;
+    /// `launchAtLoginCheckedAt` says when macOS last answered, and `--fresh`
+    /// asks again now.
+    private func status(_ request: ControlRequest) async -> ControlResponse {
+        let assertions = await currentAssertions()
+        let launchAtLogin = await LaunchAtLogin.value(fresh: request.options["fresh"] == "true")
         let state = AppState.shared
         let keepAwake = keepAwakeProvider()
-        let assertions = assertionSnapshot()
         let build = BuildInfo.current
 
-        var keepAwakeJSON: [String: JSONValue] = [
-            "active": .bool(keepAwake.isActive),
-            "paused": .bool(keepAwake.isPaused),
-            "statusLine": .string(keepAwake.statusLine),
-            "endTimeLine": .string(keepAwake.endTimeLine),
-            "defaultDuration": .string(keepAwake.defaultDuration.rawValue),
-            "allowDisplaySleep": .bool(keepAwake.allowDisplaySleep),
-            "deactivateOnBattery": .bool(keepAwake.deactivateOnBattery),
-            "pauseWhenScreenLocked": .bool(keepAwake.pauseWhenScreenLocked),
-            "idleActivityStatusLine": .string(keepAwake.idleActivityStatusLine),
-            "remainingSeconds": ControlJSON.optionalNumber(keepAwake.remaining),
-            "activeUntil": ControlJSON.date(keepAwake.activeUntil),
-            "progressFraction": ControlJSON.optionalNumber(keepAwake.progressFraction)
-        ]
-        keepAwakeJSON["pauseReason"] = keepAwake.pauseReason.map { .string($0) } ?? .null
-        keepAwakeJSON["lastError"] = keepAwake.lastError.map { .string($0) } ?? .null
-        keepAwakeJSON["assertions"] = assertions.json
+        var keepAwakeObject = keepAwakeJSON(keepAwake, assertions: assertions)
+        keepAwakeObject["allowDisplaySleep"] = .bool(keepAwake.allowDisplaySleep)
+        keepAwakeObject["deactivateOnBattery"] = .bool(keepAwake.deactivateOnBattery)
+        keepAwakeObject["pauseWhenScreenLocked"] = .bool(keepAwake.pauseWhenScreenLocked)
+        keepAwakeObject["idleActivityStatusLine"] = .string(keepAwake.idleActivityStatusLine)
+        keepAwakeObject["progressFraction"] = ControlJSON.optionalNumber(keepAwake.progressFraction)
 
         var app = Self.appIdentityJSON(build: build)
         app["pid"] = .int(Int(getpid()))
         app["appShape"] = .string(state.appShape.rawValue)
-        app["launchAtLogin"] = .bool(LaunchAtLogin.isEnabled)
+        app["launchAtLogin"] = .bool(launchAtLogin)
+        app["launchAtLoginCheckedAt"] = ControlJSON.date(LaunchAtLogin.checkedAt)
         app["socket"] = .string(socketPath)
         app["fullDiskAccess"] = .bool(state.hasFullDiskAccess)
         app["accessibility"] = .bool(state.hasAccessibility)
         let result = JSONValue.object([
             "app": .object(app),
-            "keepAwake": .object(keepAwakeJSON),
-            "stayActive": stayActiveJSON(),
+            "keepAwake": .object(keepAwakeObject),
+            "stayActive": stayActiveJSON(keepAwake),
             "vitals": vitalsJSON(includeAll: true)
         ])
 
@@ -203,64 +189,59 @@ final class ControlHost {
         return ControlResponse.success(for: request, text: text, result: result, warnings: vitalsWarnings())
     }
 
-    private func stayActiveJSON() -> JSONValue {
-        let keepAwake = keepAwakeProvider()
-        var object: [String: JSONValue] = [
+    private func stayActiveJSON(_ keepAwake: KeepAwakeController) -> JSONValue {
+        .object([
             "enabled": .bool(keepAwake.simulateIdleActivity),
             "delayMinutes": .int(keepAwake.idleActivityDelayMinutes),
-            "phase": .string(phaseName(keepAwake.idleActivityPhase)),
+            "phase": .string(String(describing: keepAwake.idleActivityPhase)),
             "needsAccessibility": .bool(keepAwake.idleActivityNeedsAccessibility),
             "statusLine": .string(keepAwake.idleActivityStatusLine),
             "lastPulse": ControlJSON.date(keepAwake.idleActivityLastPulse),
-            "lastUserInput": ControlJSON.date(keepAwake.idleActivityLastUserInput)
-        ]
-        object["error"] = keepAwake.idleActivityError.map { .string($0) } ?? .null
-        return .object(object)
+            "lastUserInput": ControlJSON.date(keepAwake.idleActivityLastUserInput),
+            "error": ControlJSON.string(keepAwake.idleActivityError)
+        ])
     }
 
-    private func phaseName(_ phase: IdleActivitySimulationPhase) -> String {
-        switch phase {
-        case .off: return "off"
-        case .waiting: return "waiting"
-        case .pulsing: return "pulsing"
-        case .needsAccessibility: return "needsAccessibility"
-        case .failed: return "failed"
-        }
+    /// The Keep Awake fields `awake` returns; `status` adds its policy fields.
+    private func keepAwakeJSON(_ keepAwake: KeepAwakeController, assertions: PowerAssertionSnapshot) -> [String: JSONValue] {
+        [
+            "active": .bool(keepAwake.isActive),
+            "paused": .bool(keepAwake.isPaused),
+            "statusLine": .string(keepAwake.statusLine),
+            "endTimeLine": .string(keepAwake.endTimeLine),
+            "remainingSeconds": ControlJSON.optionalNumber(keepAwake.remaining),
+            "activeUntil": ControlJSON.date(keepAwake.activeUntil),
+            "defaultDuration": .string(keepAwake.defaultDuration.rawValue),
+            "assertions": assertions.json,
+            "pauseReason": ControlJSON.string(keepAwake.pauseReason),
+            "lastError": ControlJSON.string(keepAwake.lastError)
+        ]
     }
 
     // MARK: - Keep Awake
 
-    private func awake(_ request: ControlRequest) -> ControlResponse {
+    private func awake(_ request: ControlRequest) async -> ControlResponse {
         let keepAwake = keepAwakeProvider()
-        guard let subcommand = request.arguments.first,
-              ["on", "off", "toggle"].contains(subcommand) else {
-            return usageFailure(request, hint: "Use `geraldine awake on|off|toggle`.")
-        }
-
         let requestedDuration: TimeInterval?
-        if let raw = request.options["duration"] {
-            if raw == "indefinitely" {
-                requestedDuration = nil
-            } else if let seconds = ControlRequestValidation.durationSeconds(raw) {
-                requestedDuration = seconds
-            } else {
-                return usageFailure(request, hint: "The duration must be seconds or \"indefinitely\".")
-            }
-        } else {
+        switch request.options["duration"] {
+        case nil:
             requestedDuration = keepAwake.defaultDuration.seconds
+        case "indefinitely":
+            requestedDuration = nil
+        case let raw?:
+            guard let seconds = ControlRequestValidation.durationSeconds(raw) else {
+                return usageFailure(request, "The duration must be seconds or \"indefinitely\".")
+            }
+            requestedDuration = seconds
         }
 
-        switch subcommand {
-        case "on":
-            keepAwake.activate(duration: requestedDuration)
+        switch request.arguments.first {
         case "off":
             keepAwake.deactivate()
+        case "toggle" where keepAwake.isActive:
+            keepAwake.deactivate()
         default:
-            if keepAwake.isActive {
-                keepAwake.deactivate()
-            } else {
-                keepAwake.activate(duration: requestedDuration)
-            }
+            keepAwake.activate(duration: requestedDuration)
         }
 
         if let error = keepAwake.lastError, !keepAwake.isActive {
@@ -273,58 +254,31 @@ final class ControlHost {
             )
         }
 
-        let assertions = assertionSnapshot()
-        let result = keepAwakeJSON(assertions: assertions)
+        let assertions = await currentAssertions()
         var text = ["Keep Awake: \(keepAwake.statusLine)"]
         if keepAwake.isActive { text.append(keepAwake.endTimeLine) }
         text.append(assertions.humanLine)
-        return ControlResponse.success(for: request, text: text, result: result)
-    }
-
-    private func keepAwakeJSON(assertions: PowerAssertionSnapshot) -> JSONValue {
-        let keepAwake = keepAwakeProvider()
-        var object: [String: JSONValue] = [
-            "active": .bool(keepAwake.isActive),
-            "paused": .bool(keepAwake.isPaused),
-            "statusLine": .string(keepAwake.statusLine),
-            "endTimeLine": .string(keepAwake.endTimeLine),
-            "remainingSeconds": ControlJSON.optionalNumber(keepAwake.remaining),
-            "activeUntil": ControlJSON.date(keepAwake.activeUntil),
-            "defaultDuration": .string(keepAwake.defaultDuration.rawValue),
-            "assertions": assertions.json
-        ]
-        object["pauseReason"] = keepAwake.pauseReason.map { .string($0) } ?? .null
-        object["lastError"] = keepAwake.lastError.map { .string($0) } ?? .null
-        return .object(object)
+        return ControlResponse.success(for: request, text: text, result: .object(keepAwakeJSON(keepAwake, assertions: assertions)))
     }
 
     private func stayActive(_ request: ControlRequest) -> ControlResponse {
         let keepAwake = keepAwakeProvider()
-        guard let subcommand = request.arguments.first else {
-            return usageFailure(request, hint: "Use `geraldine stay-active on|off` or `stay-active delay 2`.")
-        }
-
+        let subcommand = request.arguments[0]
         switch subcommand {
         case "on":
             keepAwake.simulateIdleActivity = true
+            keepAwake.refreshIdleActivityAccess(prompt: false)
         case "off":
             keepAwake.simulateIdleActivity = false
-        case "delay":
-            guard request.arguments.count == 2,
-                  let minutes = Int(request.arguments[1]),
+        default:
+            guard let minutes = Int(request.arguments[1]),
                   KeepAwakeController.idleActivityDelayOptions.contains(minutes) else {
-                return usageFailure(request, hint: "stay-active delay needs 1, 2, or 5 minutes.")
+                return usageFailure(request, "stay-active delay needs 1, 2, or 5 minutes.")
             }
             keepAwake.idleActivityDelayMinutes = minutes
-        default:
-            return usageFailure(request, hint: "Use `geraldine stay-active on|off` or `stay-active delay 2`.")
         }
 
-        if subcommand == "on" {
-            keepAwake.refreshIdleActivityAccess(prompt: false)
-        }
-
-        let result = stayActiveJSON()
+        let result = stayActiveJSON(keepAwake)
         if subcommand == "on", keepAwake.idleActivityNeedsAccessibility {
             return ControlResponse(
                 id: request.id,
@@ -345,65 +299,56 @@ final class ControlHost {
 
         var text = ["Stay Active: \(keepAwake.idleActivityStatusLine)"]
         if keepAwake.simulateIdleActivity {
-            text.append("Delay: \(keepAwake.idleActivityDelayMinutes) minute\(keepAwake.idleActivityDelayMinutes == 1 ? "" : "s") of idle time.")
+            let minutes = keepAwake.idleActivityDelayMinutes
+            text.append("Delay: \(minutes) minute\(minutes == 1 ? "" : "s") of idle time.")
         }
         return ControlResponse.success(for: request, text: text, result: result)
     }
 
     // MARK: - Settings and widgets
 
-    private func settings(_ request: ControlRequest) -> ControlResponse {
-        guard let subcommand = request.arguments.first else {
-            return usageFailure(request, hint: "Use `geraldine settings list|get|set`.")
+    private func settings(_ request: ControlRequest) async -> ControlResponse {
+        let arguments = request.arguments
+        // launchAtLogin is the one setting backed by a slow XPC query: list
+        // warms the cache and get/set refresh it, both off the main actor.
+        if arguments.count > 1, arguments[1] == "launchAtLogin" {
+            _ = await LaunchAtLogin.value(fresh: true)
+        } else if arguments[0] == "list" {
+            _ = await LaunchAtLogin.value(fresh: false)
         }
 
-        switch subcommand {
+        switch arguments[0] {
         case "list":
             let values = controlSettings.snapshot()
-            let constantKeys = ["keepAwake.defaultDuration", "keepAwake.allowDisplaySleep",
-                                "appShape", "launchAtLogin"]
             let result = JSONValue.object([
                 "appRunning": .bool(true),
                 "settings": .object(values),
                 "definitions": controlSettings.definitionsValue()
             ])
-            var text = ["Live settings from the running app."]
-            for definition in SettingsCatalog.definitions {
-                if constantKeys.contains(definition.key) || definition.readOnly {
-                    // keep the list in catalog order without another lookup
-                }
-                text.append("\(definition.key) = \(values[definition.key]?.displayString ?? "null")")
+            let text = ["Live settings from the running app."] + SettingsCatalog.definitions.map { definition in
+                "\(definition.key) = \(values[definition.key]?.displayString ?? "null")"
             }
             return ControlResponse.success(for: request, text: text, result: result)
 
         case "get":
-            guard request.arguments.count == 2,
-                  let definition = SettingsCatalog.definition(for: request.arguments[1]) else {
-                return usageFailure(request, hint: "settings get needs a known key; run `geraldine settings list`.")
+            guard let definition = SettingsCatalog.definition(for: arguments[1]) else {
+                return usageFailure(request, "settings get needs a known key; run `geraldine settings list`.")
             }
             let value = controlSettings.value(for: definition)
             let result = JSONValue.object([
                 "key": .string(definition.key),
                 "value": value,
                 "kind": .string(definition.kind.rawValue),
-                "options": .array(definition.options.map { .string($0) }),
+                "options": .array(definition.options.map(JSONValue.string)),
                 "requiresRunningApp": .bool(definition.requiresRunningApp),
                 "readOnly": .bool(definition.readOnly)
             ])
-            return ControlResponse.success(
-                for: request,
-                text: ["\(definition.key) = \(value.displayString)"],
-                result: result
-            )
+            return ControlResponse.success(for: request, text: ["\(definition.key) = \(value.displayString)"], result: result)
 
-        case "set":
-            guard request.arguments.count == 3 else {
-                return usageFailure(request, hint: "settings set needs a known key and a value.")
-            }
-            let key = request.arguments[1]
-            let raw = request.arguments[2]
+        default:
+            let key = arguments[1]
             do {
-                let change = try controlSettings.set(key: key, rawValue: raw)
+                let change = try controlSettings.set(key: key, rawValue: arguments[2])
                 let result = JSONValue.object([
                     "key": .string(key),
                     "previousValue": change.previous,
@@ -412,64 +357,35 @@ final class ControlHost {
                 ])
                 return ControlResponse.success(
                     for: request,
-                    text: [
-                        "\(key): \(change.previous.displayString) → \(change.current.displayString)",
-                        "Applied live and saved."
-                    ],
+                    text: ["\(key): \(change.previous.displayString) → \(change.current.displayString)", "Applied live and saved."],
                     result: result
                 )
-            } catch let error as ControlSettingsError {
-                switch error {
-                case .readOnly:
-                    return ControlResponse.failure(
-                        for: request, code: .usage,
-                        message: error.localizedDescription,
-                        hint: "Read-only settings cannot be changed."
-                    )
-                case .unknownKey:
-                    return usageFailure(request, hint: error.localizedDescription)
-                case .invalidValue(_, let message):
-                    return ControlResponse.failure(
-                        for: request, code: .usage,
-                        message: message,
-                        hint: "Run `geraldine settings list` for allowed values."
-                    )
-                case .failed(let message):
-                    return ControlResponse.failure(
-                        for: request, code: .failed,
-                        message: message, hint: nil
-                    )
-                }
+            } catch ControlSettingsError.readOnly(let key) {
+                return ControlResponse.failure(for: request, code: .usage, message: ControlSettingsError.readOnly(key).localizedDescription,
+                                               hint: "Read-only settings cannot be changed.")
+            } catch ControlSettingsError.unknownKey(let key) {
+                return usageFailure(request, ControlSettingsError.unknownKey(key).localizedDescription)
+            } catch ControlSettingsError.invalidValue(_, let message) {
+                return ControlResponse.failure(for: request, code: .usage, message: message,
+                                               hint: "Run `geraldine settings list` for allowed values.")
             } catch {
-                return ControlResponse.failure(
-                    for: request, code: .failed,
-                    message: error.localizedDescription, hint: nil
-                )
+                return ControlResponse.failure(for: request, code: .failed, message: error.localizedDescription)
             }
-
-        default:
-            return usageFailure(request, hint: "Unknown settings subcommand \"\(subcommand)\".")
         }
     }
 
     private func widgets(_ request: ControlRequest) -> ControlResponse {
-        guard let subcommand = request.arguments.first else {
-            return usageFailure(request, hint: "Use `geraldine widgets list|show|hide|size|move|reset`.")
-        }
         do {
             let outcome = try controlSettings.widgetsAction(
-                subcommand: subcommand,
+                subcommand: request.arguments[0],
                 arguments: request.arguments,
                 options: request.options
             )
             return ControlResponse.success(for: request, text: outcome.text, result: outcome.result)
         } catch let error as ControlWidgetError {
-            return usageFailure(request, hint: error.localizedDescription)
+            return usageFailure(request, error.localizedDescription)
         } catch {
-            return ControlResponse.failure(
-                for: request, code: .failed,
-                message: error.localizedDescription, hint: nil
-            )
+            return ControlResponse.failure(for: request, code: .failed, message: error.localizedDescription)
         }
     }
 
@@ -477,61 +393,39 @@ final class ControlHost {
 
     private func stats(_ request: ControlRequest) -> ControlResponse {
         let metric = request.arguments.first ?? "all"
-        let allowed = ["cpu", "memory", "gpu", "network", "battery", "thermal", "storage", "all"]
-        guard allowed.contains(metric) else {
-            return usageFailure(
-                request,
-                hint: "Unknown metric \"\(metric)\". Use \(allowed.joined(separator: ", "))."
-            )
+        guard metric != "all" else {
+            return ControlResponse.success(for: request, text: vitalsText(includeAll: true),
+                                           result: vitalsJSON(includeAll: true), warnings: vitalsWarnings())
         }
-
-        let result: JSONValue
-        var text: [String]
-        if metric == "all" {
-            result = vitalsJSON(includeAll: true)
-            text = vitalsText(includeAll: true)
-        } else {
-            result = .object([metric: vitalsJSON(includeAll: false)[metric] ?? .null])
-            text = vitalsText(includeAll: false).filter { line in
-                line.lowercased().hasPrefix(metricTextPrefix(metric))
-            }
-            if text.isEmpty { text = [vitalsText(includeAll: false).joined(separator: " · ")] }
-        }
-        return ControlResponse.success(for: request, text: text, result: result, warnings: vitalsWarnings(metric: metric))
-    }
-
-    private func metricTextPrefix(_ metric: String) -> String {
-        switch metric {
-        case "cpu": return "cpu"
-        case "memory": return "memory"
-        case "gpu": return "gpu"
-        case "network": return "network"
-        case "battery": return "battery"
-        case "thermal": return "temperature"
-        case "storage": return "storage"
-        default: return metric
-        }
+        // The human line for "thermal" is the Temperature line.
+        let prefix = metric == "thermal" ? "temperature" : metric
+        let lines = vitalsText(includeAll: false)
+        let matching = lines.filter { $0.lowercased().hasPrefix(prefix) }
+        return ControlResponse.success(
+            for: request,
+            text: matching.isEmpty ? [lines.joined(separator: " · ")] : matching,
+            result: .object([metric: vitalsJSON(includeAll: false)[metric] ?? .null]),
+            warnings: vitalsWarnings(metric: metric)
+        )
     }
 
     /// Every live metric in one object. `includeAll` is kept explicit so both
     /// `status` and `stats` use exactly the same shapes.
     private func vitalsJSON(includeAll: Bool) -> JSONValue {
         let monitor = monitorProvider()
-        var object: [String: JSONValue] = [:]
-
-        object["sampledAt"] = ControlJSON.date(monitor.lastRefreshAt)
-        object["samplingPaused"] = .bool(!monitor.isRunning || monitor.displaysAsleep)
-
-        object["cpu"] = .object([
-            "percent": ControlJSON.number(monitor.cpuUsage * 100),
-            "loadAverage1m": ControlJSON.number(monitor.loadAverage)
-        ])
-
-        object["memory"] = .object([
-            "usedBytes": ControlJSON.bytes(ControlJSON.uint64(monitor.memoryUsed)),
-            "totalBytes": ControlJSON.bytes(ControlJSON.uint64(monitor.memoryTotal)),
-            "usedPercent": ControlJSON.number(monitor.memoryFraction * 100)
-        ])
+        var object: [String: JSONValue] = [
+            "sampledAt": ControlJSON.date(monitor.lastRefreshAt),
+            "samplingPaused": .bool(!monitor.isRunning || monitor.displaysAsleep),
+            "cpu": .object([
+                "percent": ControlJSON.number(monitor.cpuUsage * 100),
+                "loadAverage1m": ControlJSON.number(monitor.loadAverage)
+            ]),
+            "memory": .object([
+                "usedBytes": ControlJSON.bytes(ControlJSON.uint64(monitor.memoryUsed)),
+                "totalBytes": ControlJSON.bytes(ControlJSON.uint64(monitor.memoryTotal)),
+                "usedPercent": ControlJSON.number(monitor.memoryFraction * 100)
+            ])
+        ]
 
         let gpuDevices = monitor.gpuHistory.devices.map { device in
             JSONValue.object([
@@ -541,17 +435,15 @@ final class ControlHost {
                 "activityPercent": ControlJSON.optionalNumber(device.activity.map { $0 * 100 })
             ])
         }
-        var gpuObject: [String: JSONValue] = [
+        var gpu: [String: JSONValue] = [
             "devices": .array(gpuDevices),
-            "available": .bool(!gpuDevices.isEmpty)
+            "available": .bool(!gpuDevices.isEmpty),
+            "selectedID": ControlJSON.string(monitor.gpuHistory.selectedDeviceID.map { String($0) })
         ]
-        gpuObject["selectedID"] = monitor.gpuHistory.selectedDeviceID.map { .string(String($0)) } ?? .null
-        addSampleState(to: &gpuObject, sampledAt: monitor.lastGPUSampleAt,
-                       isDisplayed: monitor.demand.showsGPU, monitor: monitor)
-        object["gpu"] = .object(gpuObject)
+        addSampleState(to: &gpu, sampledAt: monitor.lastGPUSampleAt, isDisplayed: monitor.demand.showsGPU, monitor: monitor)
+        object["gpu"] = .object(gpu)
 
-        let unit = NetworkRateUnit(rawValue: defaults.string(forKey: "networkRateUnit") ?? "")
-            ?? .bytesPerSecond
+        let unit = networkRateUnit
         object["network"] = .object([
             "downBytesPerSecond": ControlJSON.number(monitor.netDown),
             "upBytesPerSecond": ControlJSON.number(monitor.netUp),
@@ -560,47 +452,39 @@ final class ControlHost {
             "up": .string(Fmt.rate(monitor.netUp, unit: unit))
         ])
 
-        var batteryObject: [String: JSONValue] = [
+        object["battery"] = .object([
             "hasBattery": .bool(monitor.hasBattery),
             "charging": .bool(monitor.batteryCharging),
             "onAC": .bool(monitor.batteryOnAC),
             "draining": .bool(monitor.batteryDraining),
-            "full": .bool(monitor.batteryFull)
-        ]
-        batteryObject["levelPercent"] = ControlJSON.optionalNumber(monitor.batteryLevel.map { $0 * 100 })
-        batteryObject["healthPercent"] = ControlJSON.optionalNumber(monitor.batteryHealth.map { $0 * 100 })
-        batteryObject["cycles"] = monitor.batteryCycles.map { .int($0) } ?? .null
-        batteryObject["minutesToEmpty"] = monitor.batteryMinutesToEmpty.map { .int($0) } ?? .null
-        batteryObject["minutesToFull"] = monitor.batteryMinutesToFull.map { .int($0) } ?? .null
-        object["battery"] = .object(batteryObject)
+            "full": .bool(monitor.batteryFull),
+            "levelPercent": ControlJSON.optionalNumber(monitor.batteryLevel.map { $0 * 100 }),
+            "healthPercent": ControlJSON.optionalNumber(monitor.batteryHealth.map { $0 * 100 }),
+            "cycles": monitor.batteryCycles.map(JSONValue.int) ?? .null,
+            "minutesToEmpty": monitor.batteryMinutesToEmpty.map(JSONValue.int) ?? .null,
+            "minutesToFull": monitor.batteryMinutesToFull.map(JSONValue.int) ?? .null
+        ])
 
         let thermal = monitor.thermal
         var thermalObject: [String: JSONValue] = [
             "available": .bool(thermal.available),
-            "sensorCount": .int(thermal.sensors.count)
+            "sensorCount": .int(thermal.sensors.count),
+            // CPU readings are meaningless until a sensor answered.
+            "cpuCelsius": thermal.available ? ControlJSON.number(thermal.cpu) : .null,
+            "peakCelsius": thermal.available ? ControlJSON.number(thermal.peak) : .null,
+            "cpuSource": thermal.available ? .string(thermal.cpuSource) : .null,
+            "batteryCelsius": ControlJSON.optionalNumber(thermal.battery),
+            "storageCelsius": ControlJSON.optionalNumber(thermal.storage)
         ]
-        if thermal.available {
-            thermalObject["cpuCelsius"] = ControlJSON.number(thermal.cpu)
-            thermalObject["peakCelsius"] = ControlJSON.number(thermal.peak)
-            thermalObject["cpuSource"] = .string(thermal.cpuSource)
-        } else {
-            thermalObject["cpuCelsius"] = .null
-            thermalObject["peakCelsius"] = .null
-            thermalObject["cpuSource"] = .null
-        }
-        thermalObject["batteryCelsius"] = ControlJSON.optionalNumber(thermal.battery)
-        thermalObject["storageCelsius"] = ControlJSON.optionalNumber(thermal.storage)
-        addSampleState(to: &thermalObject, sampledAt: monitor.lastThermalSampleAt,
-                       isDisplayed: monitor.demand.showsThermal, monitor: monitor)
+        addSampleState(to: &thermalObject, sampledAt: monitor.lastThermalSampleAt, isDisplayed: monitor.demand.showsThermal, monitor: monitor)
         object["thermal"] = .object(thermalObject)
 
         let diskTotal = monitor.diskTotal
         let diskUsed = monitor.diskUsed
-        let diskFree = max(0, diskTotal - diskUsed)
         object["storage"] = .object([
             "totalBytes": ControlJSON.bytes(ControlJSON.uint64(diskTotal)),
             "usedBytes": ControlJSON.bytes(ControlJSON.uint64(diskUsed)),
-            "freeBytes": ControlJSON.bytes(ControlJSON.uint64(diskFree)),
+            "freeBytes": ControlJSON.bytes(ControlJSON.uint64(max(0, diskTotal - diskUsed))),
             "usedPercent": ControlJSON.number(monitor.diskFraction * 100)
         ])
 
@@ -610,32 +494,36 @@ final class ControlHost {
         return .object(object)
     }
 
+    private var networkRateUnit: NetworkRateUnit {
+        defaults.string(forKey: "networkRateUnit").flatMap(NetworkRateUnit.init(rawValue:)) ?? .bytesPerSecond
+    }
+
     private func vitalsText(includeAll: Bool) -> [String] {
         let monitor = monitorProvider()
-        var lines: [String] = []
-        lines.append("CPU: \(ControlFormat.percent(monitor.cpuUsage))")
-        lines.append("Memory: \(ControlFormat.percent(monitor.memoryFraction)) used · \(Fmt.size(monitor.memoryUsed)) of \(Fmt.size(monitor.memoryTotal))")
+        var lines = [
+            "CPU: \(Fmt.percent(monitor.cpuUsage))",
+            "Memory: \(Fmt.percent(monitor.memoryFraction)) used · \(Fmt.size(monitor.memoryUsed)) of \(Fmt.size(monitor.memoryTotal))"
+        ]
 
         if monitor.lastGPUSampleAt == nil {
             lines.append("GPU: not sampled")
         } else if let device = monitor.gpuHistory.selectedDevice {
-            if let activity = device.activity {
-                lines.append("GPU: \(ControlFormat.percent(activity)) · \(device.displayName)")
-            } else {
-                lines.append("GPU: \(device.displayName) · \(device.state.rawValue)")
-            }
+            lines.append(device.activity.map { "GPU: \(Fmt.percent($0)) · \(device.displayName)" }
+                         ?? "GPU: \(device.displayName) · \(device.state.rawValue)")
         } else {
             lines.append("GPU: no accelerated device reported")
         }
 
-        let unit = NetworkRateUnit(rawValue: defaults.string(forKey: "networkRateUnit") ?? "")
-            ?? .bytesPerSecond
+        let unit = networkRateUnit
         lines.append("Network: ↓ \(Fmt.rate(monitor.netDown, unit: unit)) · ↑ \(Fmt.rate(monitor.netUp, unit: unit))")
 
         if monitor.hasBattery, let level = monitor.batteryLevel {
-            var battery = "Battery: \(ControlFormat.percent(level))"
-            if monitor.batteryCharging { battery += " · charging" }
-            else if monitor.batteryOnAC { battery += " · on AC" }
+            var battery = "Battery: \(Fmt.percent(level))"
+            if monitor.batteryCharging {
+                battery += " · charging"
+            } else if monitor.batteryOnAC {
+                battery += " · on AC"
+            }
             if let minutes = monitor.batteryMinutesToEmpty, !monitor.batteryCharging {
                 battery += " · \(minutes)m remaining"
             }
@@ -656,9 +544,8 @@ final class ControlHost {
         }
 
         let diskTotal = monitor.diskTotal
-        let diskUsed = monitor.diskUsed
-        let diskFree = max(0, diskTotal - diskUsed)
-        lines.append("Storage: \(Fmt.size(diskFree)) free of \(Fmt.size(diskTotal)) · \(ControlFormat.percent(monitor.diskFraction)) used")
+        let diskFree = max(0, diskTotal - monitor.diskUsed)
+        lines.append("Storage: \(Fmt.size(diskFree)) free of \(Fmt.size(diskTotal)) · \(Fmt.percent(monitor.diskFraction)) used")
 
         if includeAll {
             lines.append("Uptime: \(SystemMonitor.uptimeString(monitor.uptime))")
@@ -681,7 +568,7 @@ final class ControlHost {
         object["sampledAt"] = ControlJSON.date(sampledAt)
         object["samplingState"] = .string(sampledAt == nil ? "neverSampled" : (pause == nil ? "observed" : "paused"))
         object["samplingPaused"] = .bool(pause != nil)
-        object["pauseReason"] = pause.map(JSONValue.string) ?? .null
+        object["pauseReason"] = ControlJSON.string(pause)
     }
 
     private func vitalsWarnings(metric: String = "all") -> [String] {
@@ -711,20 +598,18 @@ final class ControlHost {
     private func processes(_ request: ControlRequest) async -> ControlResponse {
         let top = request.options["top"].flatMap(Int.init) ?? 10
         guard let sampleLimit = ControlRequestValidation.processSampleLimit(top: top) else {
-            return usageFailure(request, hint: "top needs a positive integer with a representable sampling count.")
+            return usageFailure(request, "top needs a positive integer with a representable sampling count.")
         }
-        let sort = request.options["sort"] ?? "cpu"
+        let byMemory = request.options["sort"] == "memory"
         let sampled = await sampleProcesses(sampleLimit)
-
-        let sorted = sampled.sorted { lhs, rhs in
-            let left = sort == "memory" ? lhs.mem : lhs.cpu
-            let right = sort == "memory" ? rhs.mem : rhs.cpu
+        let rows = sampled.sorted { lhs, rhs in
+            let left = byMemory ? lhs.mem : lhs.cpu
+            let right = byMemory ? rhs.mem : rhs.cpu
             return left == right ? lhs.id < rhs.id : left > right
-        }
-        let rows = Array(sorted.prefix(top))
+        }.prefix(top)
 
         let result = JSONValue.object([
-            "sort": .string(sort),
+            "sort": .string(byMemory ? "memory" : "cpu"),
             "top": .int(top),
             "processes": .array(rows.map { process in
                 .object([
@@ -732,27 +617,23 @@ final class ControlHost {
                     "name": .string(process.name),
                     "cpuPercent": ControlJSON.number(process.cpu),
                     "memoryPercent": ControlJSON.number(process.mem),
-                    "path": process.executablePath.map { .string($0) } ?? .null
+                    "path": ControlJSON.string(process.executablePath)
                 ])
             })
         ])
-
-        var lines = ["Top \(rows.count) processes by \(sort == "memory" ? "memory" : "CPU"):"]
-        for process in rows {
-            lines.append(String(
-                format: "  %-6d %5.1f%% CPU  %5.1f%% MEM  %@",
-                process.id, process.cpu, process.mem, process.name
-            ))
+        let lines = ["Top \(rows.count) processes by \(byMemory ? "memory" : "CPU"):"] + rows.map { process in
+            String(format: "  %-6d %5.1f%% CPU  %5.1f%% MEM  %@", process.id, process.cpu, process.mem, process.name)
         }
         return ControlResponse.success(for: request, text: lines, result: result)
     }
 
     // MARK: - Coding usage
 
-    private func usage(_ request: ControlRequest) async -> ControlResponse {
+    /// Always answers from the cache; `--refresh` starts each enabled provider's
+    /// refresh in the background instead of waiting on the network.
+    private func usage(_ request: ControlRequest) -> ControlResponse {
         let usage = usageProvider()
         var warnings: [String] = []
-
         if request.options["refresh"] == "true" {
             usage.refreshConnected()
             warnings.append("Refreshing enabled accounts in the background; showing the last known values.")
@@ -761,26 +642,38 @@ final class ControlHost {
             }
         }
 
-        var identities = Set(usage.accounts.map(\.identity))
-        identities.formUnion(usage.snapshots.keys)
-        let ordered = identities.sorted { $0.id < $1.id }
-
-        let accounts = ordered.map { identity -> JSONValue in
+        let identities = Set(usage.accounts.map(\.identity)).union(usage.snapshots.keys).sorted { $0.id < $1.id }
+        var accounts: [JSONValue] = []
+        var lines: [String] = identities.isEmpty ? ["No coding-assistant logins were discovered on this Mac."] : []
+        for identity in identities {
             let snapshot = usage.snapshot(for: identity)
+            let name = usage.displayName(for: identity)
+            let windows = snapshot.displayWindows.map { "\($0.title) \(Int($0.remainingPercent.rounded()))% left" }
             let status: String
             var error: String?
             switch snapshot.status {
-            case .disconnected: status = "disconnected"
-            case .needsSignIn: status = "needsSignIn"
-            case .loading: status = "loading"
-            case .ready: status = "ready"
-            case .error(let message): status = "error"; error = message
+            case .disconnected:
+                status = "disconnected"
+                lines.append("\(name): not connected")
+            case .needsSignIn:
+                status = "needsSignIn"
+                lines.append("\(name): sign in with its own CLI to read usage")
+            case .loading:
+                status = "loading"
+                lines.append("\(name): reading…")
+            case .ready:
+                status = "ready"
+                lines.append("\(name): " + (windows.isEmpty ? "no quota windows reported" : windows.joined(separator: " · ")))
+            case .error(let message):
+                status = "error"
+                error = message
+                lines.append("\(name): " + windows.joined(separator: " · ") + " · Couldn't refresh: \(message)")
             }
-            var object: [String: JSONValue] = [
+            accounts.append(.object([
                 "id": .string(identity.id),
                 "provider": .string(identity.provider.rawValue),
                 "account": .string(identity.accountKey),
-                "displayName": .string(usage.displayName(for: identity)),
+                "displayName": .string(name),
                 "status": .string(status),
                 "windows": .array(snapshot.displayWindows.map { window in
                     .object([
@@ -791,51 +684,22 @@ final class ControlHost {
                         "resetsAt": ControlJSON.date(window.resetsAt),
                         "durationSeconds": ControlJSON.optionalNumber(window.durationSeconds)
                     ])
-                })
-            ]
-            object["plan"] = snapshot.plan.map { .string($0) } ?? .null
-            object["fetchedAt"] = ControlJSON.date(snapshot.fetchedAt)
-            object["sourceLabel"] = snapshot.sourceLabel.map { .string($0) } ?? .null
-            object["accountEmail"] = snapshot.accountEmail.map { .string($0) } ?? .null
-            object["error"] = error.map { .string($0) } ?? .null
-            return .object(object)
+                }),
+                "plan": ControlJSON.string(snapshot.plan),
+                "fetchedAt": ControlJSON.date(snapshot.fetchedAt),
+                "sourceLabel": ControlJSON.string(snapshot.sourceLabel),
+                "accountEmail": ControlJSON.string(snapshot.accountEmail),
+                "error": ControlJSON.string(error)
+            ]))
         }
-
-        let result = JSONValue.object([
-            "accounts": .array(accounts),
-            "refreshed": .bool(false)
-        ])
-
-        var lines: [String] = []
-        if accounts.isEmpty {
-            lines.append("No coding-assistant logins were discovered on this Mac.")
-        }
-        for identity in ordered {
-            let snapshot = usage.snapshot(for: identity)
-            let name = usage.displayName(for: identity)
-            switch snapshot.status {
-            case .disconnected:
-                lines.append("\(name): not connected")
-            case .needsSignIn:
-                lines.append("\(name): sign in with its own CLI to read usage")
-            case .loading:
-                lines.append("\(name): reading…")
-            case .error(let message):
-                let values = snapshot.displayWindows.map { "\($0.title) \(Int($0.remainingPercent.rounded()))% left" }
-                lines.append("\(name): " + values.joined(separator: " · ") + " · Couldn't refresh: \(message)")
-            case .ready:
-                let windows = snapshot.displayWindows.map { window in
-                    "\(window.title) \(Int(window.remainingPercent.rounded()))% left"
-                }
-                lines.append("\(name): " + (windows.isEmpty ? "no quota windows reported" : windows.joined(separator: " · ")))
-            }
-        }
-        for identity in ordered where usage.snapshot(for: identity).fetchedAt != nil {
-            lines.append("\(usage.displayName(for: identity)): \(UsageAge.text(usage.snapshot(for: identity).fetchedAt, now: Date()))")
+        for identity in identities {
+            guard let fetchedAt = usage.snapshot(for: identity).fetchedAt else { continue }
+            lines.append("\(usage.displayName(for: identity)): \(UsageAge.text(fetchedAt, now: Date()))")
         }
         if let last = usage.lastRefresh {
             lines.append("Last refreshed \(last.formatted(date: .omitted, time: .shortened)).")
         }
+        let result = JSONValue.object(["accounts": .array(accounts), "refreshed": .bool(false)])
         return ControlResponse.success(for: request, text: lines, result: result, warnings: warnings)
     }
 
@@ -848,41 +712,27 @@ final class ControlHost {
                 .object([
                     "id": .string(device.id),
                     "name": .string(device.name),
-                    "kind": .string(kindName(device.kind)),
+                    "kind": .string(String(describing: device.kind)),
                     "batteryPercent": ControlJSON.optionalNumber(device.battery.map { $0 * 100 }),
                     "detail": .string(device.detail),
                     "ejectable": .bool(device.ejectable),
-                    "path": device.volumeURL.map { .string($0.path) } ?? .null
+                    "path": ControlJSON.string(device.volumeURL?.path)
                 ])
             }),
             "scanning": .bool(monitor.scanning)
         ])
 
-        var lines: [String] = []
+        var lines = monitor.devices.map { device in
+            var detail = "  \(device.name) — \(String(describing: device.kind))"
+            if let battery = device.battery { detail += " · \(Fmt.percent(battery))" }
+            if !device.detail.isEmpty { detail += " · \(device.detail)" }
+            return detail
+        }
         if monitor.devices.isEmpty {
             lines.append(monitor.scanning ? "Scanning for connected devices…" : "No external drives, iOS devices, or Bluetooth peripherals.")
-        } else {
-            for device in monitor.devices {
-                var detail = "\(device.name) — \(kindName(device.kind))"
-                if let battery = device.battery {
-                    detail += " · \(ControlFormat.percent(battery))"
-                }
-                if !device.detail.isEmpty {
-                    detail += " · \(device.detail)"
-                }
-                lines.append("  \(detail)")
-            }
         }
         if monitor.scanning { lines.append("A device scan is still running.") }
         return ControlResponse.success(for: request, text: lines, result: result)
-    }
-
-    private func kindName(_ kind: ConnectedDevice.Kind) -> String {
-        switch kind {
-        case .drive: return "drive"
-        case .iosDevice: return "iosDevice"
-        case .bluetooth: return "bluetooth"
-        }
     }
 
     private func permissions(_ request: ControlRequest) -> ControlResponse {
@@ -891,7 +741,7 @@ final class ControlHost {
         let fullDisk = state.hasFullDiskAccess
         let accessibility = state.hasAccessibility
         let screenRecording = Permissions.hasScreenRecordingAccess()
-        let location = locationStatus(state.network.nameAccess)
+        let location = String(describing: state.network.nameAccess)
 
         let result = JSONValue.object([
             "fullDiskAccess": .bool(fullDisk),
@@ -913,59 +763,46 @@ final class ControlHost {
         return ControlResponse.success(for: request, text: lines, result: result)
     }
 
-    private func locationStatus(_ access: NetworkMonitor.NameAccess) -> String {
-        switch access {
-        case .authorized: return "authorized"
-        case .undetermined: return "undetermined"
-        case .denied: return "denied"
-        }
-    }
-
     // MARK: - Navigation and doctor
 
     private func open(_ request: ControlRequest) -> ControlResponse {
         let raw = request.arguments.first ?? Module.dashboard.rawValue
         guard let module = Module(rawValue: raw) else {
-            return usageFailure(request, hint: "Unknown page \"\(raw)\".")
+            return usageFailure(request, "Unknown page \"\(raw)\".")
         }
         AppState.shared.open(module)
         return ControlResponse.success(
             for: request,
             text: ["Opened \(module.title) in the main window."],
-            result: .object([
-                "page": .string(module.rawValue),
-                "title": .string(module.title),
-                "window": .string("shown")
-            ])
+            result: .object(["page": .string(module.rawValue), "title": .string(module.title), "window": .string("shown")])
         )
     }
 
-    private func doctor(_ request: ControlRequest) -> ControlResponse {
+    /// Doctor is the authoritative check, so it always asks macOS for
+    /// launch-at-login and assertions, off the main actor.
+    private func doctor(_ request: ControlRequest) async -> ControlResponse {
+        let launchAtLogin = await LaunchAtLogin.value(fresh: true)
+        let assertions = await Task.detached(priority: .userInitiated) { PowerAssertionSnapshot.current() }.value
         let state = AppState.shared
         state.refreshPermissions()
-        var checks: [DoctorCheck] = []
         let build = BuildInfo.current
+        let path = socketPath
+        let helper = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/geraldine")
+        let helperInstalled = FileManager.default.isExecutableFile(atPath: helper.path)
 
-        checks.append(DoctorCheck(
+        var checks = [DoctorCheck(
             name: "Geraldine",
             status: "ok",
             detail: "Version \(build.version) (\(build.bundleVersion)), revision \(build.revisionLabel), \(build.configuration), built \(build.builtAt), pid \(getpid()), answering on the control socket."
-        ))
-
-        let path = socketPath
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: path) {
-            let mode = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
-            let owner = (attributes[.ownerAccountID] as? NSNumber)?.intValue
-            let type = attributes[.type] as? FileAttributeType
-            if type == .typeSocket, owner == Int(geteuid()), mode == 0o600 {
-                checks.append(DoctorCheck(name: "Control socket", status: "ok", detail: "Mode 600, owned by the current user at \(path)."))
-            } else {
-                checks.append(DoctorCheck(name: "Control socket", status: "fail", detail: "Unexpected socket attributes (mode \(String(mode, radix: 8))) at \(path)."))
-            }
-        } else {
+        )]
+        switch DoctorCheck.socketFile(at: path) {
+        case let socket? where socket.owned:
+            checks.append(DoctorCheck(name: "Control socket", status: "ok", detail: "Mode 600, owned by the current user at \(path)."))
+        case let socket?:
+            checks.append(DoctorCheck(name: "Control socket", status: "fail", detail: "Unexpected socket attributes (mode \(String(socket.mode, radix: 8))) at \(path)."))
+        case nil:
             checks.append(DoctorCheck(name: "Control socket", status: "fail", detail: "The server is answering but \(path) is missing."))
         }
-
         checks.append(DoctorCheck(
             name: "Full Disk Access",
             status: state.hasFullDiskAccess ? "ok" : "warn",
@@ -976,78 +813,23 @@ final class ControlHost {
             status: state.hasAccessibility ? "ok" : "warn",
             detail: state.hasAccessibility ? "Granted." : "Missing; Stay Active and Power Tools are limited."
         ))
-        checks.append(DoctorCheck(
-            name: "Launch at login",
-            status: "ok",
-            detail: LaunchAtLogin.isEnabled ? "Enabled." : "Disabled."
-        ))
-
-        let assertions = PowerAssertionSnapshot.current()
-        let keepAwake = state.keepAwake
-        if assertions.available {
-            if keepAwake.isActive && !keepAwake.isPaused {
-                var problems: [String] = []
-                if !assertions.idleSleep { problems.append("system-sleep assertion is missing") }
-                if !keepAwake.allowDisplaySleep && !assertions.displaySleep {
-                    problems.append("display-sleep assertion is missing")
-                }
-                checks.append(DoctorCheck(
-                    name: "Keep Awake invariants",
-                    status: problems.isEmpty ? "ok" : "fail",
-                    detail: problems.isEmpty
-                        ? "The active session holds the expected assertions."
-                        : problems.joined(separator: "; ") + "."
-                ))
-            } else {
-                checks.append(DoctorCheck(
-                    name: "Keep Awake invariants",
-                    status: assertions.count == 0 ? "ok" : "fail",
-                    detail: assertions.count == 0
-                        ? "No session is active and no assertions are held."
-                        : "\(assertions.count) assertion(s) are held while Keep Awake is off or paused."
-                ))
-            }
-        } else {
-            checks.append(DoctorCheck(
-                name: "Keep Awake invariants",
-                status: "warn",
-                detail: "macOS did not return this process's power assertions."
-            ))
-        }
-
-        let helper = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/bin/geraldine")
+        checks.append(DoctorCheck(name: "Launch at login", status: "ok", detail: launchAtLogin ? "Enabled." : "Disabled."))
+        checks.append(keepAwakeInvariants(state.keepAwake, assertions: assertions))
         checks.append(DoctorCheck(
             name: "CLI on PATH",
-            status: FileManager.default.isExecutableFile(atPath: helper.path) ? "ok" : "warn",
-            detail: FileManager.default.isExecutableFile(atPath: helper.path)
-                ? "Found \(helper.path)."
-                : "Not installed. Run `geraldine install-cli`."
+            status: helperInstalled ? "ok" : "warn",
+            detail: helperInstalled ? "Found \(helper.path)." : "Not installed. Run `geraldine install-cli`."
         ))
 
         let failed = checks.contains { $0.status == "fail" }
         var app = Self.appIdentityJSON(build: build)
         app["pid"] = .int(Int(getpid()))
-        let result = JSONValue.object([
-            "app": .object(app),
-            "checks": .array(checks.map { check in
-                .object([
-                    "name": .string(check.name),
-                    "status": .string(check.status),
-                    "detail": .string(check.detail)
-                ])
-            }),
-            "socket": .string(path)
-        ])
-        let text = checks.map { check in
-            "[\(check.status.uppercased())] \(check.name): \(check.detail)"
-        }
         return ControlResponse(
             id: request.id,
             command: request.command,
             ok: !failed,
-            text: text,
-            result: result,
+            text: checks.map(\.line),
+            result: .object(["app": .object(app), "checks": .array(checks.map(\.json)), "socket": .string(path)]),
             error: failed
                 ? ControlErrorPayload(
                     code: .failed,
@@ -1058,115 +840,38 @@ final class ControlHost {
         )
     }
 
+    /// An active, unpaused session must hold its assertions; otherwise none may
+    /// be held.
+    private func keepAwakeInvariants(_ keepAwake: KeepAwakeController, assertions: PowerAssertionSnapshot) -> DoctorCheck {
+        let name = "Keep Awake invariants"
+        guard assertions.available else {
+            return DoctorCheck(name: name, status: "warn", detail: "macOS did not return this process's power assertions.")
+        }
+        guard keepAwake.isActive && !keepAwake.isPaused else {
+            return assertions.count == 0
+                ? DoctorCheck(name: name, status: "ok", detail: "No session is active and no assertions are held.")
+                : DoctorCheck(name: name, status: "fail", detail: "\(assertions.count) assertion(s) are held while Keep Awake is off or paused.")
+        }
+        var problems: [String] = []
+        if !assertions.idleSleep { problems.append("system-sleep assertion is missing") }
+        if !keepAwake.allowDisplaySleep && !assertions.displaySleep { problems.append("display-sleep assertion is missing") }
+        return problems.isEmpty
+            ? DoctorCheck(name: name, status: "ok", detail: "The active session holds the expected assertions.")
+            : DoctorCheck(name: name, status: "fail", detail: problems.joined(separator: "; ") + ".")
+    }
+
     // MARK: - Read-only scans
 
-    private func cleanup(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["scan"] else {
-            return usageFailure(request, hint: "Use `geraldine cleanup scan`.")
-        }
-        let report = await ControlScans.cleanup()
-        return ControlResponse.success(
-            for: request,
-            text: report.humanLines(title: "Cleanup scan"),
-            result: report.json
-        )
-    }
-
-    private func privacy(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["scan"] else {
-            return usageFailure(request, hint: "Use `geraldine privacy scan`.")
-        }
-        let report = await ControlScans.privacy()
-        return ControlResponse.success(
-            for: request,
-            text: report.humanLines(title: "Privacy scan"),
-            result: report.json
-        )
-    }
-
-    private func largeFiles(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["scan"] else {
-            return usageFailure(request, hint: "Use `geraldine large-files scan`.")
-        }
-        let minSize = request.options["minSizeMB"].flatMap(Int.init)
+    private func scan(_ request: ControlRequest) async -> ControlResponse {
         do {
-            let report = try await ControlScans.largeFiles(
-                path: request.options["path"],
-                minSizeMB: minSize
-            )
-            return ControlResponse.success(
-                for: request,
-                text: report.humanLines(title: "Large and old files"),
-                result: report.json
-            )
+            let output = try await ControlScans.run(request)
+            return ControlResponse.success(for: request, text: output.text, result: output.result)
         } catch {
-            return ControlResponse.failure(
-                for: request, code: .usage,
-                message: error.localizedDescription,
-                hint: "Pass a readable folder with --path."
-            )
+            // A storage failure is the volume itself; the others are a bad --path.
+            return request.command == "storage"
+                ? ControlResponse.failure(for: request, code: .failed, message: error.localizedDescription)
+                : ControlResponse.failure(for: request, code: .usage, message: error.localizedDescription,
+                                          hint: "Pass a readable folder with --path.")
         }
-    }
-
-    private func storage(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["scan"] else {
-            return usageFailure(request, hint: "Use `geraldine storage scan`.")
-        }
-        do {
-            let report = try await ControlScans.storage()
-            return ControlResponse.success(
-                for: request,
-                text: report.humanLines,
-                result: report.json
-            )
-        } catch {
-            return ControlResponse.failure(
-                for: request, code: .failed,
-                message: error.localizedDescription, hint: nil
-            )
-        }
-    }
-
-    private func smartCare(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["scan"] else {
-            return usageFailure(request, hint: "Use `geraldine smart-care scan`.")
-        }
-        let report = await ControlScans.smartCare()
-        return ControlResponse.success(
-            for: request,
-            text: report.humanLines,
-            result: report.json
-        )
-    }
-
-    private func uninstaller(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["list"] else {
-            return usageFailure(request, hint: "Use `geraldine uninstaller list`.")
-        }
-        let list = await ControlScans.uninstaller()
-        let outcome = ControlScans.appListJSON(list)
-        return ControlResponse.success(for: request, text: outcome.text, result: outcome.result)
-    }
-
-    private func loginItems(_ request: ControlRequest) async -> ControlResponse {
-        guard request.arguments == ["list"] else {
-            return usageFailure(request, hint: "Use `geraldine login-items list`.")
-        }
-        let outcome = await ControlScans.loginItems()
-        let json = ControlScans.loginItemsJSON(outcome.items, diagnostics: outcome.diagnostics)
-        return ControlResponse.success(for: request, text: json.text, result: json.result)
-    }
-
-    // MARK: - Helpers
-
-    private func usageFailure(_ request: ControlRequest, hint: String) -> ControlResponse {
-        let usage = CommandCatalog.command(named: request.command).map { "usage: \($0.usage)" }
-        return ControlResponse(
-            id: request.id,
-            command: request.command,
-            ok: false,
-            text: usage.map { [$0] },
-            error: ControlErrorPayload(code: .usage, message: hint, hint: usage)
-        )
     }
 }
