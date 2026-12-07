@@ -1,49 +1,29 @@
 import Foundation
 import ServiceManagement
 
-/// Launch-at-login state. `SMAppService.mainApp.status` is a synchronous XPC
-/// round trip (about 90 ms in the live profile, nearly all of `status`), and
-/// macOS offers no supported notification for changes made elsewhere, so the
-/// control surface reads a cached answer with these freshness rules:
-///
-/// - `isEnabled` and `set(_:)` always ask macOS and replace the cache, so the
-///   UI and every change made through Geraldine are authoritative.
-/// - `invalidate()` (app activation, control-server start) drops the cache; the
-///   next read asks macOS instead of serving the old value.
-/// - A cached read older than `maxAge` still returns at once but revalidates in
-///   the background, so a System Settings change made while Geraldine stays
-///   inactive shows up on a later read.
-/// - `value(fresh: true)` (`geraldine status --fresh`) asks macOS now.
-///
-/// The control surface never runs the XPC query on the caller's actor.
+/// Launch-at-login state backed by a single-flight, ticket-ordered cache so the
+/// ~90 ms synchronous `SMAppService.mainApp.status` XPC call never blocks the
+/// caller's actor or fans out on cold-start bursts.
 enum LaunchAtLogin {
     static let maxAge: TimeInterval = 30
-    private static let cache = StatusCache()
+    private static let cache = LaunchAtLoginStatusCache()
 
     /// Authoritative: asks macOS now (blocking) and refreshes the cache.
     static var isEnabled: Bool { cache.query() }
-
     /// When the cached answer was obtained, if there is one.
     static var checkedAt: Date? { cache.snapshot()?.at }
-
-    /// The cached answer, querying synchronously only when there is none yet.
+    /// The cached answer, querying synchronously only when cold.
     static var cachedIsEnabled: Bool { cache.cachedValue() ?? cache.query() }
 
-    /// The cached answer when warm and `fresh` is false; otherwise asks macOS on
-    /// a background thread. Never blocks the caller's actor on XPC.
-    static func value(fresh: Bool) async -> Bool {
-        if !fresh, let cached = cache.cachedValue() { return cached }
-        return await Task.detached(priority: .userInitiated) { cache.query() }.value
-    }
+    /// Warm answer immediately when `fresh` is false; cold bursts coalesce onto
+    /// the active ticket. `fresh: true` forces a new background query.
+    static func value(fresh: Bool) async -> Bool { await cache.value(fresh: fresh) }
 
-    static func invalidate() {
-        cache.invalidate()
-    }
+    static func invalidate() { cache.invalidate() }
 
     @discardableResult
     static func set(_ enabled: Bool) -> Bool {
-        // Re-read even on failure: registration may land in requiresApproval.
-        defer { _ = cache.query() }
+        defer { _ = cache.query() } // Re-read even on failure (e.g. requiresApproval).
         do {
             if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             return true
@@ -53,58 +33,119 @@ enum LaunchAtLogin {
     }
 }
 
-private final class StatusCache: @unchecked Sendable {
+final class LaunchAtLoginStatusCache: @unchecked Sendable {
     private let lock = NSLock()
+    private let readStatus: @Sendable () -> Bool
+    private let now: @Sendable () -> Date
     private var stored: (enabled: Bool, at: Date)?
-    /// Each query takes a ticket when it starts; only an answer that started
-    /// after the stored one (and after the last invalidation) may replace it,
-    /// so a slow background query can never overwrite a newer answer.
     private var issued = 0
     private var storedTicket = 0
-    private var revalidating = false
+    private var activeTicket: Int?
+    private var waitersByTicket: [Int: [CheckedContinuation<Bool, Never>]] = [:]
 
-    func snapshot() -> (enabled: Bool, at: Date)? {
-        lock.withLock { stored }
+    init(
+        readStatus: @escaping @Sendable () -> Bool = { SMAppService.mainApp.status == .enabled },
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.readStatus = readStatus
+        self.now = now
     }
 
+    func snapshot() -> (enabled: Bool, at: Date)? { lock.withLock { stored } }
+
     func query() -> Bool {
-        let ticket = lock.withLock {
-            issued += 1
-            return issued
-        }
-        let enabled = SMAppService.mainApp.status == .enabled
-        lock.withLock {
-            if ticket > storedTicket {
-                stored = (enabled, Date())
-                storedTicket = ticket
-            }
-        }
+        let ticket = lock.withLock { issued += 1; return issued }
+        let enabled = readStatus()
+        complete(ticket: ticket, enabled: enabled)
         return enabled
     }
 
     func cachedValue() -> Bool? {
-        guard let stored = snapshot() else { return nil }
-        if Date().timeIntervalSince(stored.at) > LaunchAtLogin.maxAge { revalidate() }
-        return stored.enabled
+        let (result, reval): (Bool?, Int?) = lock.withLock {
+            guard let current = stored else { return (nil, nil) }
+            let stale = now().timeIntervalSince(current.at) > LaunchAtLogin.maxAge
+            return (current.enabled, stale ? startRevalidationLocked() : nil)
+        }
+        if let reval { dispatch(ticket: reval, qos: .utility) }
+        return result
     }
 
+    func value(fresh: Bool) async -> Bool {
+        if !fresh, let cached = cachedValue() { return cached }
+        return await withCheckedContinuation { continuation in
+            enum Action { case immediate(Bool, Int?), launched(Int), coalesced }
+            let action: Action = lock.withLock {
+                if !fresh, let current = stored {
+                    let stale = now().timeIntervalSince(current.at) > LaunchAtLogin.maxAge
+                    return .immediate(current.enabled, stale ? startRevalidationLocked() : nil)
+                }
+                if !fresh, let active = activeTicket, active > storedTicket {
+                    waitersByTicket[active, default: []].append(continuation)
+                    return .coalesced
+                }
+                let ticket = issueActiveTicketLocked()
+                waitersByTicket[ticket] = [continuation]
+                return .launched(ticket)
+            }
+            switch action {
+            case .immediate(let enabled, let reval):
+                if let reval { dispatch(ticket: reval, qos: .utility) }
+                continuation.resume(returning: enabled)
+            case .launched(let ticket):
+                dispatch(ticket: ticket, qos: .userInitiated)
+            case .coalesced:
+                break
+            }
+        }
+    }
+
+    /// Drops the cache, supersedes any in-flight query, moves waiting continuations
+    /// to a fresh `.utility` ticket so none can leak, and launches that ticket.
     func invalidate() {
-        lock.withLock {
+        let ticket: Int = lock.withLock {
             stored = nil
             storedTicket = issued
+            let next = issueActiveTicketLocked()
+            var moved: [CheckedContinuation<Bool, Never>] = []
+            for key in waitersByTicket.keys where key < next {
+                if let list = waitersByTicket.removeValue(forKey: key) { moved += list }
+            }
+            if !moved.isEmpty { waitersByTicket[next] = moved }
+            return next
         }
-        revalidate()
+        dispatch(ticket: ticket, qos: .utility)
     }
 
-    private func revalidate() {
-        let start = lock.withLock {
-            defer { revalidating = true }
-            return !revalidating
+    private func issueActiveTicketLocked() -> Int {
+        issued += 1
+        activeTicket = issued
+        return issued
+    }
+
+    private func startRevalidationLocked() -> Int? {
+        if let active = activeTicket, active > storedTicket { return nil }
+        return issueActiveTicketLocked()
+    }
+
+    private func dispatch(ticket: Int, qos: DispatchQoS.QoSClass) {
+        DispatchQueue.global(qos: qos).async { [self] in
+            complete(ticket: ticket, enabled: readStatus())
         }
-        guard start else { return }
-        DispatchQueue.global(qos: .utility).async { [self] in
-            _ = query()
-            lock.withLock { revalidating = false }
+    }
+
+    private func complete(ticket: Int, enabled: Bool) {
+        let waiters: [CheckedContinuation<Bool, Never>] = lock.withLock {
+            if ticket > storedTicket {
+                stored = (enabled, now())
+                storedTicket = ticket
+            }
+            if let active = activeTicket, active <= ticket { activeTicket = nil }
+            var ready: [CheckedContinuation<Bool, Never>] = []
+            for key in waitersByTicket.keys where key <= ticket {
+                if let list = waitersByTicket.removeValue(forKey: key) { ready += list }
+            }
+            return ready
         }
+        for waiter in waiters { waiter.resume(returning: enabled) }
     }
 }

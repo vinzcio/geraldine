@@ -126,7 +126,7 @@ Every user-facing capability is classified as one of:
 | Network speed test | Network panel | C | Performs an explicit network transfer; the CLI adds no network traffic of its own |
 | Onboarding, notifications, design QA | App shell | C | Presentation-only |
 | Module navigation | Sidebar, Command Search | A | `open <page>` |
-| Many commands over one connection | Agent transport | A | `batch` (NDJSON in, one envelope per line out) |
+| Many commands over kept-alive connections | Agent transport | A | `batch [--parallel]` (NDJSON in, one envelope per line out) |
 | `geraldine:` URL commands | URL handler | A (compatibility) | Existing `activate`, `deactivate`, and `toggle` URLs keep working; the CLI uses the control socket instead |
 
 ## Discovery for people and agents
@@ -608,18 +608,37 @@ attributes alone never prove a successful handshake.
 ### Read-only scans
 
 ```text
-geraldine cleanup scan [--json]
-geraldine large-files scan [--path DIR] [--min-size MB] [--json]
-geraldine storage scan [--json]
-geraldine smart-care scan [--json]
-geraldine privacy scan [--json]
-geraldine uninstaller list [--json]
-geraldine login-items list [--json]
+geraldine cleanup scan [--cached] [--max-age SECONDS] [--json]
+geraldine large-files scan [--path DIR] [--min-size MB] [--cached] [--max-age SECONDS] [--json]
+geraldine storage scan [--cached] [--max-age SECONDS] [--json]
+geraldine smart-care scan [--cached] [--max-age SECONDS] [--json]
+geraldine privacy scan [--cached] [--max-age SECONDS] [--json]
+geraldine uninstaller list [--cached] [--max-age SECONDS] [--json]
+geraldine login-items list [--cached] [--max-age SECONDS] [--json]
 ```
 
 None of these deletes, moves, uninstalls, ejects, or changes launchd state.
 Human output shows a preview; JSON carries the full arrays returned by the
 existing scanners, without additional CLI adapter truncation.
+
+- `--cached` (opt-in) returns the app's most recent completed scan result for
+  the same scan key instead of rescanning.
+- `--max-age SECONDS` accepts any finite positive number of seconds (with no
+  artificial upper ceiling), rejects `0`, negatives, `nan`, `inf`, overflow, and
+  subnormal underflow (`1e-324`), and implies `--cached` (either flag order is
+  accepted).
+- Every scan response adds `"cached": true|false` and `"cachedAt": "<ISO-8601 UTC>"`
+  to its top-level `result` object. Cache hits also append
+  `Cached result from <timestamp>.` to human `text` output.
+- Concurrent identical scans coalesce via single-flight deduplication: cancelling
+  one waiter cancels only its own continuation, and the underlying detached scan
+  is cancelled only when all waiters leave. Cancelled scans and scans whose
+  `diagnostics.failure` is non-null are never cached. Up to 32 entries are kept,
+  evicting the oldest `cachedAt` first.
+- `large-files scan` validates `--min-size`, folder existence, and directory
+  status *before* checking the cache, so a deleted or replaced folder still
+  returns an error even with `--cached`. Cache keys normalize the folder via
+  `standardizedFileURL.path` while preserving the requested `root` path in JSON.
 
 `cleanup`, `large-files`, and `privacy` share this shape:
 
@@ -673,7 +692,7 @@ would need an action are reported, never queued.
 ### `batch`
 
 ```text
-geraldine batch [--json] < requests.ndjson
+geraldine batch [--parallel] [--json] < requests.ndjson
 ```
 
 `batch` lets an agent issue many commands without starting a new process and a
@@ -684,19 +703,38 @@ lines are skipped.
 
 ```bash
 printf '%s\n' '["status"]' '["stats","cpu"]' '["usage"]' | geraldine batch
+printf '%s\n' '["stats","cpu"]' '["stats","gpu"]' '["cleanup","scan","--cached"]' | geraldine batch --parallel
 ```
 
 - Each line goes through the same parser, validation, offline fallbacks, and
   error envelope as the standalone command. Output is always JSON, and a failing
   line prints its error envelope on stdout so the stream stays one per line.
-- App lines share one kept-alive, peer-verified socket connection. If the server
-  closed it while idle, or is an older build that does not keep connections
-  alive, the CLI reconnects *before* writing the next request. It never retries
-  a request it already sent.
+- By default (`batch` without `--parallel`), execution is strictly serial over
+  one kept-alive, peer-verified socket connection. If the server closed it while
+  idle, or is an older build that does not keep connections alive, the CLI
+  reconnects *before* writing the next request. It never retries a request it
+  already sent.
+- `--parallel` runs read-only lines concurrently (bounded to 8 pooled kept-alive
+  connections) while buffering out-of-order completions to stream envelopes in
+  exact input order:
+  - Parallel-safe: `--version`, `--help`, `help`, `commands`, `status`, `stats`,
+    `processes`, `devices`, `permissions`, `doctor`, `cleanup`, `large-files`,
+    `storage`, `smart-care`, `privacy`, `uninstaller`, `login-items`, `usage`
+    (only without `--refresh`), `settings list|get`, and `widgets list`.
+  - Serial barriers (wait for prior in-flight lines to finish, run alone on the
+    reader thread, then release subsequent lines): any line with `--launch`,
+    `awake`, `stay-active`, `settings set`, `widgets show|hide|size|move|reset`,
+    `usage --refresh`, `open`, `install-cli`, and unknown commands.
+  - Malformed or disallowed lines (`--socket`, nested `batch`, `stats --watch`)
+    complete immediately at their input index without waiting on a barrier or
+    consuming a worker slot.
+  - All other positional arguments or flags to `batch` (e.g. `--parallel=yes`,
+    duplicate `--parallel`) fail with exit code `2`.
 - `--socket` belongs on `batch` itself. `--timeout` on `batch` is the default
   deadline for every line, and a line may set its own. `--socket` inside a line,
   nested `batch`, and `stats --watch` are usage errors for that line only.
-- The exit code is the first failing line's code, or `0` when every line
+- The exit code is the lowest-index failing line's code (even in `--parallel`
+  mode when a later line fails earlier in wall time), or `0` when every line
   succeeded.
 - Local commands (`commands`, `help`, `--version`, offline `settings`) still
   run locally inside a batch.
@@ -955,11 +993,22 @@ The deployment preserves fresh authoritative launch-at-login status and reports
 this OS-bound latency. No latency code or freshness-policy change was made.
 
 Superseded on 2026-12-07: plain `status` now serves launch-at-login from the
-revalidated cache described under [`status`](#status). Fresh answers moved to
-`status --fresh`, `doctor`, and `settings get|set launchAtLogin`, and no XPC
-query runs on the main actor. `batch` and socket keep-alive avoid per-call
-process and connection setup. Live latency for the new path against an
-installed build has not been measured yet.
+revalidated, single-flight ticket cache described under [`status`](#status)
+(cold-start bursts coalesce onto one XPC query, and `invalidate()` during an
+in-flight revalidation launches a new `.utility` ticket without losing updates
+or leaking continuations). Fresh answers moved to `status --fresh`, `doctor`,
+and `settings get|set launchAtLogin`, and no XPC query runs on the main actor.
+`status` (when cold or `--fresh`) and `doctor` run `LaunchAtLogin` and IOPM
+assertion queries concurrently. `stats <metric>` builds only the requested
+metric instead of all seven, `SettingsCatalog.definitionsJSON` is cached once,
+`ControlFormat.iso(_:)` uses thread-safe `Date.ISO8601Format()`, and
+`ControlSocket` uses a cursor-based `LineFrameBuffer` (avoiding O(N²) prefix
+shifts on pipelined bursts and releasing buffers larger than 256 KiB on drain).
+`batch [--parallel]`, socket keep-alive, and opt-in scan caching (`--cached` /
+`--max-age`) with single-flight coalescing further reduce multi-call latency.
+Live latency against an installed build has not been re-measured; isolated
+fixture benchmarks live in `Track1AgentControlPerfTests` and
+`Neon4AgentControlPerfTests`.
 
 The server itself adds no idle work: it waits on a dispatch read source, not a
 timer, and request handling runs off the accept path. It retains the listener
