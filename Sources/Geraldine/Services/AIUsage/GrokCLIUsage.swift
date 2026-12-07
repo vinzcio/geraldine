@@ -1,10 +1,6 @@
 import Foundation
 
-/// Grok owns authentication. Usage comes from `grok agent stdio`, the CLI's
-/// Agent Client Protocol mode: after `initialize`, the `x.ai/billing`
-/// extension returns the allowance the TUI `/usage` modal draws. Unlike the
-/// TUI, this starts no session, no MCP servers and no session hooks, and the
-/// agent exits when its stdin closes.
+/// Usage comes from `grok agent --no-leader stdio` via `_x.ai/billing`.
 struct GrokCLIUsage: ProviderUsageReading {
     static let sourceLabel = "Grok CLI"
     static let arguments = ["agent", "--no-leader", "stdio"]
@@ -18,20 +14,14 @@ struct GrokCLIUsage: ProviderUsageReading {
     }
 
     private func read(homeDirectory: URL, now: Date) -> AIUsageSnapshot {
-        guard let executable = AgentCLI.executable(
-            named: "grok",
-            homeDirectory: homeDirectory,
-            extraHomePaths: [".grok/bin/grok"]
-        ) else {
+        guard let executable = AgentCLI.executable(named: "grok", homeDirectory: homeDirectory,
+                                                   extraHomePaths: [".grok/bin/grok"]) else {
             return .failed(.grok, message: "Grok CLI was not found.")
         }
         guard let reply = AgentCLI.exchange(
-            executable: executable,
-            arguments: Self.arguments,
-            homeDirectory: homeDirectory,
+            executable: executable, arguments: Self.arguments, homeDirectory: homeDirectory,
             workingDirectory: AgentCLI.usageWorkspace(homeDirectory: homeDirectory),
-            requests: Self.requests,
-            timeout: 20
+            requests: Self.requests, timeout: 20
         ) else {
             return .failed(.grok, message: "Grok CLI did not answer its usage request.")
         }
@@ -41,11 +31,9 @@ struct GrokCLIUsage: ProviderUsageReading {
         }
     }
 
-    /// The JSON-RPC reply to `_x.ai/billing`.
     static func parse(_ data: Data, now: Date) -> Result<AIUsageSnapshot, AIUsageParseError> {
-        guard let json = AIUsageJSON.object(from: data) else {
-            return .failure(.init(message: AICodingProvider.grok.usageUnavailableHint))
-        }
+        let hint = AICodingProvider.grok.usageUnavailableHint
+        guard let json = AIUsageJSON.object(from: data) else { return .failure(.init(message: hint)) }
         if let error = AIUsageJSON.dictionary(json["error"]) {
             let message = AIUsageJSON.string(error["message"]) ?? ""
             if AIUsageJSON.number(error["code"]) == -32601 {
@@ -54,18 +42,16 @@ struct GrokCLIUsage: ProviderUsageReading {
             if ["auth", "login", "sign in", "unauthorized"].contains(where: { message.localizedCaseInsensitiveContains($0) }) {
                 return .failure(.init(message: "Grok CLI is signed out. Sign in to the Grok CLI, then refresh."))
             }
-            return .failure(.init(message: AICodingProvider.grok.usageUnavailableHint))
+            return .failure(.init(message: hint))
         }
         guard let result = AIUsageJSON.dictionary(json["result"]),
               let billing = try? JSONSerialization.data(withJSONObject: result) else {
-            return .failure(.init(message: AICodingProvider.grok.usageUnavailableHint))
+            return .failure(.init(message: hint))
         }
-        switch AIUsageParser.grok(from: billing, now: now) {
-        case .success(var snapshot):
-            snapshot.sourceLabel = sourceLabel
-            return .success(snapshot)
-        case .failure(let error):
-            return .failure(error)
+        return AIUsageParser.grok(from: billing, now: now).map { snapshot in
+            var copy = snapshot
+            copy.sourceLabel = sourceLabel
+            return copy
         }
     }
 }

@@ -1,9 +1,9 @@
-import Foundation
-import Combine
-import Network
-import CoreWLAN
-import CoreLocation
 import AppKit
+import Combine
+import CoreLocation
+import CoreWLAN
+import Foundation
+import Network
 
 struct NetworkSpeedTestDisclosure: Equatable, Sendable {
     let destination: String
@@ -17,21 +17,12 @@ struct NetworkSpeedTestDisclosure: Equatable, Sendable {
     )
 
     var text: String {
-        let downloadMegabytes = downloadByteCount / 1_000_000
-        let uploadMegabytes = uploadByteCount / 1_000_000
-        return "Runs a speed test with \(destination); each test transfers up to \(downloadMegabytes) MB down and \(uploadMegabytes) MB up."
+        "Runs a speed test with \(destination); each test transfers up to \(downloadByteCount / 1_000_000) MB down and \(uploadByteCount / 1_000_000) MB up."
     }
 }
 
-/// Live view of the Mac's own network connection — connection type, Wi-Fi name,
-/// security, signal, link speed — plus an on-demand throughput test.
-///
-/// This mirrors CleanMyMac's "Network" menu module: it describes *your* connection,
-/// not other devices on the LAN. Live up/down byte rates come from `SystemMonitor`;
-/// this type owns the Wi-Fi metadata and the speed test.
-///
-/// Note: macOS gates the Wi-Fi name (SSID) behind Location Services since Sonoma, so
-/// the network name only appears once the user grants location access.
+/// Live view of the Mac's own network connection and on-demand throughput test.
+/// Live up/down byte rates live in `SystemMonitor`; SSID requires Location access on macOS 14+.
 @MainActor
 final class NetworkMonitor: NSObject, ObservableObject {
     enum Connection: Equatable {
@@ -62,12 +53,8 @@ final class NetworkMonitor: NSObject, ObservableObject {
         static let unknown = Security(label: "—", strong: true)
     }
 
-    /// Whether macOS will hand us the Wi-Fi name yet. `undetermined` means we can still
-    /// prompt; `denied` means the only way back is System Settings.
     enum NameAccess: Equatable { case authorized, undetermined, denied }
-
     enum SpeedPhase: Equatable { case download, upload }
-
     enum SpeedTest: Equatable {
         case idle
         case running(SpeedPhase)
@@ -119,13 +106,9 @@ final class NetworkMonitor: NSObject, ObservableObject {
     func stop() { timer?.invalidate(); timer = nil }
 
     /// 0…1 signal strength derived from RSSI (-100 dBm → 0, -50 dBm → 1).
-    var signalFraction: Double? {
-        guard let rssi else { return nil }
-        return max(0, min(1, Double(rssi + 100) / 50))
-    }
-
-    /// The headline name to show: the Wi-Fi SSID when available, else the connection kind.
+    var signalFraction: Double? { rssi.map { max(0, min(1, Double($0 + 100) / 50)) } }
     var displayName: String { ssid ?? connection.label }
+    var canShowName: Bool { locationAuthorized }
 
     private func apply(connection: Connection, online: Bool) {
         self.connection = connection
@@ -138,21 +121,18 @@ final class NetworkMonitor: NSObject, ObservableObject {
             setIfChanged(nil, nil, nil, .unknown)
             return
         }
-        // SSID only resolves with Location authorization on macOS 14+.
-        let newSSID = (connection == .wifi && locationAuthorized) ? iface.ssid() : nil
+        let isWiFi = connection == .wifi
         let r = iface.rssiValue()
-        let newRSSI = (connection == .wifi && r != 0) ? r : nil
         let rate = iface.transmitRate()
-        let newRate = (connection == .wifi && rate > 0) ? rate : nil
-        let newSecurity = connection == .wifi ? Self.security(from: iface.security()) : .unknown
-        setIfChanged(newSSID, newRSSI, newRate, newSecurity)
+        setIfChanged(
+            (isWiFi && locationAuthorized) ? iface.ssid() : nil,
+            (isWiFi && r != 0) ? r : nil,
+            (isWiFi && rate > 0) ? rate : nil,
+            isWiFi ? Self.security(from: iface.security()) : .unknown
+        )
     }
 
-    /// Assigning an unchanged value to an @Published property still fires
-    /// objectWillChange, which re-renders every observing view and redraws the
-    /// status item. Wi-Fi facts rarely change, so publish only real changes.
-    private func setIfChanged(_ newSSID: String?, _ newRSSI: Int?,
-                              _ newRate: Double?, _ newSecurity: Security) {
+    private func setIfChanged(_ newSSID: String?, _ newRSSI: Int?, _ newRate: Double?, _ newSecurity: Security) {
         if ssid != newSSID { ssid = newSSID }
         if rssi != newRSSI { rssi = newRSSI }
         if linkRateMbps != newRate { linkRateMbps = newRate }
@@ -161,17 +141,13 @@ final class NetworkMonitor: NSObject, ObservableObject {
 
     // MARK: - Wi-Fi name access (Location)
 
-    /// True once the OS will tell us the network name. When false, offer `requestNameAccess()`.
-    var canShowName: Bool { locationAuthorized }
-
     func refreshNameAccess() {
         let status = locationManager.authorizationStatus
-        locationAuthorized = Self.isAuthorized(status)
         nameAccess = Self.nameAccess(for: status)
+        locationAuthorized = Self.isAuthorized(status)
         refreshWiFi()
     }
 
-    /// Ask macOS to register Geraldine for Location access so System Settings can show it.
     func requestNameAccess() {
         refreshNameAccess()
         switch nameAccess {
@@ -196,23 +172,18 @@ final class NetworkMonitor: NSObject, ObservableObject {
     }
 
     static func openLocationSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
-            NSWorkspace.shared.open(url)
-        }
+        Permissions.openPrivacyPane("Privacy_LocationServices")
     }
 
     private static func isAuthorized(_ status: CLAuthorizationStatus) -> Bool {
-        switch status {
-        case .authorizedAlways, .authorizedWhenInUse: return true
-        default: return false
-        }
+        nameAccess(for: status) == .authorized
     }
 
     private static func nameAccess(for status: CLAuthorizationStatus) -> NameAccess {
         switch status {
         case .authorizedAlways, .authorizedWhenInUse: return .authorized
         case .notDetermined:                          return .undetermined
-        default:                                      return .denied   // .denied, .restricted
+        default:                                      return .denied
         }
     }
 
@@ -227,20 +198,13 @@ final class NetworkMonitor: NSObject, ObservableObject {
 
     private static func security(from security: CWSecurity) -> Security {
         switch security {
-        case .none:
-            return Security(label: "Open", strong: false)
-        case .WEP, .dynamicWEP:
-            return Security(label: "WEP", strong: false)
-        case .wpaPersonal, .wpaPersonalMixed, .wpaEnterprise, .wpaEnterpriseMixed:
-            return Security(label: "WPA", strong: false)
-        case .wpa2Personal, .wpa2Enterprise, .personal, .enterprise:
-            return Security(label: "WPA2", strong: true)
-        case .wpa3Personal, .wpa3Enterprise, .wpa3Transition:
-            return Security(label: "WPA3", strong: true)
-        case .OWE, .oweTransition:
-            return Security(label: "Enhanced Open", strong: true)
-        default:
-            return .unknown
+        case .none: return Security(label: "Open", strong: false)
+        case .WEP, .dynamicWEP: return Security(label: "WEP", strong: false)
+        case .wpaPersonal, .wpaPersonalMixed, .wpaEnterprise, .wpaEnterpriseMixed: return Security(label: "WPA", strong: false)
+        case .wpa2Personal, .wpa2Enterprise, .personal, .enterprise: return Security(label: "WPA2", strong: true)
+        case .wpa3Personal, .wpa3Enterprise, .wpa3Transition: return Security(label: "WPA3", strong: true)
+        case .OWE, .oweTransition: return Security(label: "Enhanced Open", strong: true)
+        default: return .unknown
         }
     }
 
@@ -263,58 +227,63 @@ final class NetworkMonitor: NSObject, ObservableObject {
 
     func resetSpeedTest() { speedTest = .idle }
 
-    /// Download throughput in Mbps, measured against Cloudflare's public endpoint.
-    nonisolated private static func measureDownload() async throws -> Double {
-        let bytes = NetworkSpeedTestDisclosure.current.downloadByteCount
-        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=\(bytes)") else {
-            throw URLError(.badURL)
-        }
+    nonisolated private static func measureThroughput(
+        urlString: String,
+        configure: (inout URLRequest) -> Void,
+        transfer: (URLRequest) async throws -> Int
+    ) async throws -> Double {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = 30
+        configure(&request)
         let start = Date()
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let byteCount = try await transfer(request)
         let seconds = max(Date().timeIntervalSince(start), 0.001)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else {
-            throw URLError(.badServerResponse)
-        }
-        return Double(data.count) * 8 / seconds / 1_000_000
+        return Double(byteCount) * 8 / seconds / 1_000_000
     }
 
-    /// Upload throughput in Mbps, measured against Cloudflare's public endpoint.
+    nonisolated private static func measureDownload() async throws -> Double {
+        let bytes = NetworkSpeedTestDisclosure.current.downloadByteCount
+        return try await measureThroughput(
+            urlString: "https://speed.cloudflare.com/__down?bytes=\(bytes)",
+            configure: { $0.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData },
+            transfer: { request in
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty else {
+                    throw URLError(.badServerResponse)
+                }
+                return data.count
+            }
+        )
+    }
+
     nonisolated private static func measureUpload() async throws -> Double {
-        guard let url = URL(string: "https://speed.cloudflare.com/__up") else { throw URLError(.badURL) }
         let payload = Data(count: NetworkSpeedTestDisclosure.current.uploadByteCount)
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 30
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let start = Date()
-        let (_, response) = try await URLSession.shared.upload(for: request, from: payload)
-        let seconds = max(Date().timeIntervalSince(start), 0.001)
-        guard ((response as? HTTPURLResponse)?.statusCode ?? 500) < 400 else {
-            throw URLError(.badServerResponse)
-        }
-        return Double(payload.count) * 8 / seconds / 1_000_000
+        return try await measureThroughput(
+            urlString: "https://speed.cloudflare.com/__up",
+            configure: {
+                $0.httpMethod = "POST"
+                $0.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            },
+            transfer: { request in
+                let (_, response) = try await URLSession.shared.upload(for: request, from: payload)
+                guard ((response as? HTTPURLResponse)?.statusCode ?? 500) < 400 else {
+                    throw URLError(.badServerResponse)
+                }
+                return payload.count
+            }
+        )
     }
 }
 
 extension NetworkMonitor: CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        Task { @MainActor in
-            self.refreshNameAccess()
-        }
+        Task { @MainActor in self.refreshNameAccess() }
     }
-
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        Task { @MainActor in
-            self.refreshNameAccess()
-        }
+        Task { @MainActor in self.refreshNameAccess() }
     }
-
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        Task { @MainActor in
-            self.refreshNameAccess()
-        }
+        Task { @MainActor in self.refreshNameAccess() }
     }
 }

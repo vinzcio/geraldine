@@ -4,27 +4,20 @@ import IOKit.ps
 import IOKit.pwr_mgt
 
 enum KeepAwakeDuration: String, CaseIterable, Identifiable {
-    case tenMinutes
-    case thirtyMinutes
-    case oneHour
-    case twoHours
-    case fourHours
-    case eightHours
-    case twelveHours
-    case indefinitely
+    case tenMinutes, thirtyMinutes, oneHour, twoHours, fourHours, eightHours, twelveHours, indefinitely
 
     var id: String { rawValue }
 
     private var spec: (seconds: TimeInterval?, label: String, shortLabel: String) {
         switch self {
-        case .tenMinutes: return (10 * 60, "10 Minutes", "10m")
+        case .tenMinutes:    return (10 * 60, "10 Minutes", "10m")
         case .thirtyMinutes: return (30 * 60, "30 Minutes", "30m")
-        case .oneHour: return (60 * 60, "1 Hour", "1h")
-        case .twoHours: return (2 * 60 * 60, "2 Hours", "2h")
-        case .fourHours: return (4 * 60 * 60, "4 Hours", "4h")
-        case .eightHours: return (8 * 60 * 60, "8 Hours", "8h")
-        case .twelveHours: return (12 * 60 * 60, "12 Hours", "12h")
-        case .indefinitely: return (nil, "Indefinitely", "∞")
+        case .oneHour:       return (60 * 60, "1 Hour", "1h")
+        case .twoHours:      return (2 * 60 * 60, "2 Hours", "2h")
+        case .fourHours:     return (4 * 60 * 60, "4 Hours", "4h")
+        case .eightHours:    return (8 * 60 * 60, "8 Hours", "8h")
+        case .twelveHours:   return (12 * 60 * 60, "12 Hours", "12h")
+        case .indefinitely:  return (nil, "Indefinitely", "∞")
         }
     }
 
@@ -34,22 +27,15 @@ enum KeepAwakeDuration: String, CaseIterable, Identifiable {
 
     static func matching(seconds: TimeInterval?) -> KeepAwakeDuration? {
         guard let seconds else { return .indefinitely }
-        return allCases.first { option in
-            guard let optionSeconds = option.seconds else { return false }
-            return abs(optionSeconds - seconds) < 0.5
-        }
+        return allCases.first { option in option.seconds.map { abs($0 - seconds) < 0.5 } ?? false }
     }
 }
 
-/// A running Keep Awake session carried across an update relaunch. Stay Active
-/// itself is a saved preference; only its place in the current idle stretch
-/// needs carrying.
+/// A running Keep Awake session carried across an update relaunch.
 struct KeepAwakeSessionHandoff: Codable, Equatable {
     var activeSince: Date
-    /// Nil for an indefinite session.
     var activeUntil: Date?
     var wasPaused: Bool
-    /// System uptime of Stay Active's latest pulse, only while it was pulsing.
     var stayActivePulseUptime: TimeInterval?
     var stayActiveLastUserInput: Date?
 }
@@ -79,23 +65,15 @@ final class KeepAwakeController: ObservableObject {
     @Published var defaultDuration: KeepAwakeDuration {
         didSet { defaults.set(defaultDuration.rawValue, forKey: DefaultsKey.defaultDuration) }
     }
-
     @Published var allowDisplaySleep: Bool {
-        didSet {
-            defaults.set(allowDisplaySleep, forKey: DefaultsKey.allowDisplaySleep)
-            refreshAssertions()
-        }
+        didSet { defaults.set(allowDisplaySleep, forKey: DefaultsKey.allowDisplaySleep); refreshAssertions() }
     }
-
     @Published var deactivateOnBattery: Bool {
         didSet {
             defaults.set(deactivateOnBattery, forKey: DefaultsKey.deactivateOnBattery)
-            if deactivateOnBattery {
-                handlePowerSourceChange()
-            }
+            if deactivateOnBattery { handlePowerSourceChange() }
         }
     }
-
     @Published var pauseWhenScreenLocked: Bool {
         didSet {
             defaults.set(pauseWhenScreenLocked, forKey: DefaultsKey.pauseWhenScreenLocked)
@@ -104,29 +82,22 @@ final class KeepAwakeController: ObservableObject {
             }
         }
     }
-
     @Published var simulateIdleActivity: Bool {
-        didSet {
-            defaults.set(simulateIdleActivity, forKey: DefaultsKey.simulateIdleActivity)
-            applyIdleActivitySimulation()
-        }
+        didSet { defaults.set(simulateIdleActivity, forKey: DefaultsKey.simulateIdleActivity); applyIdleActivitySimulation() }
     }
-
     @Published var idleActivityDelayMinutes: Int {
         didSet {
             let clamped = Self.clampedIdleActivityDelayMinutes(idleActivityDelayMinutes)
-            if idleActivityDelayMinutes != clamped {
-                idleActivityDelayMinutes = clamped
-                return
-            }
+            if idleActivityDelayMinutes != clamped { idleActivityDelayMinutes = clamped; return }
             defaults.set(idleActivityDelayMinutes, forKey: DefaultsKey.idleActivityDelayMinutes)
             applyIdleActivitySimulation()
         }
     }
 
     private static let screenLockPauseReason = "Screen Locked"
-    static let batteryPolicyRefusalMessage =
-        "Keep Awake is off while Deactivate On Battery is enabled."
+    static let batteryPolicyRefusalMessage = "Keep Awake is off while Deactivate On Battery is enabled."
+    static let idleActivityDelayOptions = [1, 2, 5]
+
     private let defaults: UserDefaults
     private let currentPowerSourceIsBattery: () -> Bool
     private let idleActivitySimulator: IdleActivitySimulationService
@@ -136,8 +107,7 @@ final class KeepAwakeController: ObservableObject {
     private var idleAssertion: IOPMAssertionID = 0
     private var displayAssertion: IOPMAssertionID = 0
     private var expirationTimer: Timer?
-    /// Regenerated whenever expiration ownership changes. A callback that has
-    /// already started delivery cannot use an invalidated timer to end a newer session.
+    /// Regenerated whenever expiration ownership changes so a stale timer callback is inert.
     private(set) var expirationSessionToken = UUID()
     private var ticker: Timer?
     private var powerSourceRunLoopSource: CFRunLoopSource?
@@ -180,45 +150,26 @@ final class KeepAwakeController: ObservableObject {
     }
 
     var endTimeLine: String {
-        if let activeUntil {
-            return "Until \(activeUntil.formatted(date: .omitted, time: .shortened))"
-        }
-        return "No Scheduled End"
+        activeUntil.map { "Until \($0.formatted(date: .omitted, time: .shortened))" } ?? "No Scheduled End"
     }
 
     var idleActivityStatusLine: String {
         guard simulateIdleActivity else { return "Off" }
         guard isActive else { return "Starts With Keep Awake" }
         if isPaused { return "Paused · \(pauseReason ?? "Keep Awake Paused")" }
-
         switch idleActivityPhase {
-        case .off:
-            return "Starting"
-        case .waiting:
-            return "On · Waiting \(idleActivityDelayLabel)"
-        case .pulsing:
-            return "On · Simulating Activity"
-        case .needsAccessibility:
-            return "Needs Accessibility"
-        case .failed:
-            return idleActivityError ?? "Unavailable"
+        case .off:                return "Starting"
+        case .waiting:            return "On · Waiting \(idleActivityDelayLabel)"
+        case .pulsing:            return "On · Simulating Activity"
+        case .needsAccessibility: return "Needs Accessibility"
+        case .failed:             return idleActivityError ?? "Unavailable"
         }
     }
 
-    var idleActivityDelay: TimeInterval {
-        TimeInterval(idleActivityDelayMinutes * 60)
-    }
+    var idleActivityDelay: TimeInterval { TimeInterval(idleActivityDelayMinutes * 60) }
+    var idleActivityDelayLabel: String { "\(idleActivityDelayMinutes)m" }
+    var idleActivityNeedsAccessibility: Bool { simulateIdleActivity && idleActivityPhase == .needsAccessibility }
 
-    var idleActivityDelayLabel: String {
-        idleActivityDelayMinutes == 1 ? "1m" : "\(idleActivityDelayMinutes)m"
-    }
-
-    var idleActivityNeedsAccessibility: Bool {
-        simulateIdleActivity && idleActivityPhase == .needsAccessibility
-    }
-
-    /// Fraction of the current timed session that has elapsed, 0…1. `nil` for an indefinite
-    /// session (nothing to measure against) or when inactive.
     var progressFraction: Double? {
         guard isActive, let activeSince, let activeUntil, let remaining else { return nil }
         let total = activeUntil.timeIntervalSince(activeSince)
@@ -226,63 +177,34 @@ final class KeepAwakeController: ObservableObject {
         return min(1, max(0, 1 - remaining / total))
     }
 
-    /// The timed span owned by the running session. This deliberately does not read
-    /// `defaultDuration`: changing the honeycomb while active configures the next session.
     var activeDuration: TimeInterval? {
         guard isActive, let activeSince, let activeUntil else { return nil }
         return max(0, activeUntil.timeIntervalSince(activeSince))
     }
 
-    /// The honeycomb option represented by the running session. URL automation may
-    /// start an arbitrary duration; in that case no preset should appear selected.
     var activeDurationOption: KeepAwakeDuration? {
-        guard isActive else { return nil }
-        return KeepAwakeDuration.matching(seconds: activeDuration)
+        isActive ? KeepAwakeDuration.matching(seconds: activeDuration) : nil
     }
 
-    func activateDefault() {
-        activate(duration: defaultDuration.seconds)
-    }
+    func activateDefault() { activate(duration: defaultDuration.seconds) }
+    func activate(option: KeepAwakeDuration) { activate(duration: option.seconds) }
 
-    func activate(option: KeepAwakeDuration) {
-        activate(duration: option.seconds)
-    }
-
-    /// Applies a duration choice consistently across every surface. While a session is
-    /// running, the choice becomes the new current session instead of silently changing
-    /// only the next launch.
     func selectDuration(_ option: KeepAwakeDuration) {
         defaultDuration = option
-        if isActive {
-            activate(option: option)
-        }
+        if isActive { activate(option: option) }
     }
 
     func activate(duration: TimeInterval?) {
         if deactivateOnBattery, currentPowerSourceIsBattery() {
-            if isActive {
-                endSession()
-            }
+            if isActive { endSession() }
             lastError = Self.batteryPolicyRefusalMessage
             return
         }
-
-        lastError = nil
-        isActive = true
-        isPaused = false
-        pauseReason = nil
         let now = Date()
-        activeSince = now
-        activeUntil = duration.map { now.addingTimeInterval(max(1, $0)) }
-        updateRemaining()
-        scheduleExpirationTimer()
-        startTicker()
-        refreshAssertions()
+        startSession(since: now, until: duration.map { now.addingTimeInterval(max(1, $0)) }, paused: false)
         applyIdleActivitySimulation()
     }
 
-    /// Adds time to a running, finite session without resetting elapsed progress. No-op when
-    /// inactive or indefinite; leaves the power assertions untouched.
     func extend(by seconds: TimeInterval) {
         guard isActive, seconds > 0, let current = activeUntil else { return }
         activeUntil = current.addingTimeInterval(seconds)
@@ -295,7 +217,6 @@ final class KeepAwakeController: ObservableObject {
         lastError = nil
     }
 
-    /// The running session, for an update relaunch to continue. Nil when off.
     func relaunchHandoff() -> KeepAwakeSessionHandoff? {
         guard isActive, let activeSince else { return nil }
         return KeepAwakeSessionHandoff(
@@ -307,11 +228,7 @@ final class KeepAwakeController: ObservableObject {
         )
     }
 
-    /// Continues a session that an update relaunch interrupted, with its
-    /// original start and end. A session that ended during the relaunch stays
-    /// off, and the battery policy applies exactly as it does to a new session.
-    /// A paused session resumes paused only while its session is still away
-    /// from the console; otherwise the unlock it was waiting for already came.
+    /// Continues a session interrupted by an update relaunch with its original start/end.
     @discardableResult
     func resume(_ handoff: KeepAwakeSessionHandoff,
                 now: Date = Date(),
@@ -322,18 +239,8 @@ final class KeepAwakeController: ObservableObject {
             lastError = Self.batteryPolicyRefusalMessage
             return false
         }
-
-        lastError = nil
-        isActive = true
-        activeSince = min(handoff.activeSince, now)
-        activeUntil = handoff.activeUntil
         let staysPaused = handoff.wasPaused && pauseWhenScreenLocked && !sessionIsOnConsole
-        isPaused = staysPaused
-        pauseReason = staysPaused ? Self.screenLockPauseReason : nil
-        updateRemaining()
-        scheduleExpirationTimer()
-        startTicker()
-        refreshAssertions()
+        startSession(since: min(handoff.activeSince, now), until: handoff.activeUntil, paused: staysPaused)
         guard isActive else { return false }
         if idleActivityShouldRun, !handoff.wasPaused {
             idleActivitySimulator.start(idleDelay: idleActivityDelay,
@@ -345,13 +252,24 @@ final class KeepAwakeController: ObservableObject {
         return true
     }
 
+    private func startSession(since: Date, until: Date?, paused: Bool) {
+        lastError = nil
+        isActive = true
+        isPaused = paused
+        pauseReason = paused ? Self.screenLockPauseReason : nil
+        activeSince = since
+        activeUntil = until
+        updateRemaining()
+        scheduleExpirationTimer()
+        startTicker()
+        refreshAssertions()
+    }
+
     nonisolated static func currentSessionIsOnConsole() -> Bool {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
         return session[kCGSessionOnConsoleKey as String] as? Bool ?? true
     }
 
-    /// Stops the session: clears the published state, both timers, and the assertions.
-    /// Callers decide what happens to `lastError`.
     private func endSession() {
         isActive = false
         isPaused = false
@@ -366,13 +284,7 @@ final class KeepAwakeController: ObservableObject {
         applyIdleActivitySimulation()
     }
 
-    func toggle() {
-        if isActive {
-            deactivate()
-        } else {
-            activateDefault()
-        }
-    }
+    func toggle() { isActive ? deactivate() : activateDefault() }
 
     func shutdown() {
         deactivate()
@@ -389,32 +301,21 @@ final class KeepAwakeController: ObservableObject {
     @discardableResult
     func handle(url: URL) -> Bool {
         guard url.scheme?.lowercased() == "geraldine",
-              let command = Self.command(from: url) else { return false }
-
-        let parsedDuration = Self.durationOverride(from: url)
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let command = Self.command(from: components) else { return false }
+        let parsedDuration = Self.durationOverride(from: components)
         let duration = parsedDuration.wasSpecified ? parsedDuration.seconds : defaultDuration.seconds
-
         switch command {
-        case "activate":
-            activate(duration: duration)
-        case "deactivate":
-            deactivate()
-        case "toggle":
-            if isActive {
-                deactivate()
-            } else {
-                activate(duration: duration)
-            }
-        default:
-            return false
+        case "activate":   activate(duration: duration)
+        case "deactivate": deactivate()
+        case "toggle":     isActive ? deactivate() : activate(duration: duration)
+        default:           return false
         }
         return true
     }
 
     func refreshIdleActivityAccess(prompt: Bool = false) {
-        if prompt {
-            Permissions.requestAccessibilityAccess()
-        }
+        if prompt { Permissions.requestAccessibilityAccess() }
         applyIdleActivitySimulation()
     }
 
@@ -429,12 +330,7 @@ final class KeepAwakeController: ObservableObject {
         }
     }
 
-    /// Idle activity only runs while a Keep Awake session is active and not paused:
-    /// synthetic input must never fire when the user believes Keep Awake is off,
-    /// or into a locked screen.
-    private var idleActivityShouldRun: Bool {
-        simulateIdleActivity && isActive && !isPaused
-    }
+    private var idleActivityShouldRun: Bool { simulateIdleActivity && isActive && !isPaused }
 
     private func applyIdleActivitySimulation() {
         if idleActivityShouldRun {
@@ -445,29 +341,22 @@ final class KeepAwakeController: ObservableObject {
     }
 
     private static func clampedIdleActivityDelayMinutes(_ minutes: Int) -> Int {
-        // Only 1m, 2m, and 5m remain valid. Thresholds avoid subtracting an untrusted
-        // persisted Int, which could overflow while repairing Int.min or Int.max.
+        // Thresholds avoid subtracting Int.min/Int.max when repairing persisted values.
         if minutes <= 1 { return 1 }
         if minutes <= 3 { return 2 }
         return 5
     }
 
-    static let idleActivityDelayOptions = [1, 2, 5]
-
     private func installWorkspaceObservers() {
         let center = NSWorkspace.shared.notificationCenter
-
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification,
-                                                     object: nil,
-                                                     queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.pauseForScreenLockIfNeeded() }
-        })
-
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification,
-                                                     object: nil,
-                                                     queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.resumeFromPolicyPause() }
-        })
+        workspaceObservers = [
+            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.pauseForScreenLockIfNeeded() }
+            },
+            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.resumeFromPolicyPause() }
+            }
+        ]
     }
 
     private func installPowerSourceObserver() {
@@ -477,7 +366,6 @@ final class KeepAwakeController: ObservableObject {
             let controller = Unmanaged<KeepAwakeController>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor in controller.handlePowerSourceChange() }
         }, context)?.takeRetainedValue() else { return }
-
         powerSourceRunLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
     }
@@ -505,14 +393,10 @@ final class KeepAwakeController: ObservableObject {
 
     private func scheduleExpirationTimer() {
         invalidateExpirationTimer()
-
         guard let activeUntil else { return }
-        let interval = max(0.1, activeUntil.timeIntervalSinceNow)
         let sessionToken = expirationSessionToken
-        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
-            Self.deliverMainRunLoopCallback {
-                self?.expireSession(ifCurrent: sessionToken)
-            }
+        let timer = Timer(timeInterval: max(0.1, activeUntil.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+            Self.deliverMainRunLoopCallback { self?.expireSession(ifCurrent: sessionToken) }
         }
         RunLoop.main.add(timer, forMode: .common)
         expirationTimer = timer
@@ -524,17 +408,12 @@ final class KeepAwakeController: ObservableObject {
         expirationTimer = nil
     }
 
-    /// Handles the semantic expiration event after the run-loop timer fires.
-    /// Keeping the token check here makes stale delivery inert even if the old
-    /// timer fired just before it was invalidated.
     func expireSession(ifCurrent sessionToken: UUID) {
         guard sessionToken == expirationSessionToken else { return }
         deactivate()
     }
 
-    nonisolated static func deliverMainRunLoopCallback(
-        _ callback: @MainActor () -> Void
-    ) {
+    nonisolated static func deliverMainRunLoopCallback(_ callback: @MainActor () -> Void) {
         precondition(Thread.isMainThread, "Keep Awake callbacks must run on the main run loop")
         MainActor.assumeIsolated(callback)
     }
@@ -549,57 +428,36 @@ final class KeepAwakeController: ObservableObject {
     }
 
     private func updateRemaining() {
-        guard isActive else {
-            remaining = nil
-            return
-        }
-
-        guard let activeUntil else {
-            remaining = nil
-            return
-        }
-
+        guard isActive, let activeUntil else { remaining = nil; return }
         let nextRemaining = max(0, activeUntil.timeIntervalSinceNow)
         remaining = nextRemaining
-        if nextRemaining <= 0 {
-            deactivate()
-        }
+        if nextRemaining <= 0 { deactivate() }
     }
 
     private func refreshAssertions() {
-        guard isActive, !isPaused else {
-            releaseAssertions()
-            return
-        }
-
+        guard isActive, !isPaused else { releaseAssertions(); return }
         guard holdAssertion(type: kIOPMAssertionTypeNoIdleSleep as CFString, storage: &idleAssertion) else {
-            deactivateAfterAssertionFailure("Could not prevent system sleep.")
+            endSession()
+            lastError = "Could not prevent system sleep."
             return
         }
-
         if allowDisplaySleep {
             releaseAssertion(&displayAssertion)
         } else if !holdAssertion(type: kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                                  storage: &displayAssertion) {
-            deactivateAfterAssertionFailure("Could not prevent display sleep.")
+            endSession()
+            lastError = "Could not prevent display sleep."
         }
     }
 
     private func holdAssertion(type: CFString, storage: inout IOPMAssertionID) -> Bool {
         guard storage == 0 else { return true }
         var assertionID: IOPMAssertionID = 0
-        let result = createPowerAssertion(type,
-                                          IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                          "Geraldine Keep Awake" as CFString,
-                                          &assertionID)
+        let result = createPowerAssertion(type, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                          "Geraldine Keep Awake" as CFString, &assertionID)
         guard result == kIOReturnSuccess else { return false }
         storage = assertionID
         return true
-    }
-
-    private func deactivateAfterAssertionFailure(_ message: String) {
-        endSession()
-        lastError = message
     }
 
     private func releaseAssertions() {
@@ -619,46 +477,37 @@ final class KeepAwakeController: ObservableObject {
         return (source as String) == (kIOPSBatteryPowerValue as String)
     }
 
-    private static func command(from url: URL) -> String? {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        let host = components.host?.lowercased()
-        let path = components.path
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            .lowercased()
+    private static let commands: Set<String> = ["activate", "deactivate", "toggle"]
 
+    private static func command(from components: URLComponents) -> String? {
+        let host = components.host?.lowercased()
+        let path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
         if host == "awake", !path.isEmpty { return path }
-        if let host, ["activate", "deactivate", "toggle"].contains(host) { return host }
-        if ["activate", "deactivate", "toggle"].contains(path) { return path }
-        return nil
+        if let host, commands.contains(host) { return host }
+        return commands.contains(path) ? path : nil
     }
 
-    private static func durationOverride(from url: URL) -> (wasSpecified: Bool, seconds: TimeInterval?) {
-        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
-            return (false, nil)
-        }
-
+    private static func durationOverride(from components: URLComponents) -> (wasSpecified: Bool, seconds: TimeInterval?) {
+        guard let items = components.queryItems else { return (false, nil) }
         if let raw = value(for: ["duration", "mode"], in: items)?.lowercased(),
            ["indefinite", "indefinitely", "forever"].contains(raw) {
             return (true, nil)
         }
-
         var total: TimeInterval = 0
         var specified = false
         if let hours = Double(value(for: ["hours", "hour"], in: items) ?? "") {
-            total += max(0, hours) * 60 * 60
+            total += max(0, hours) * 3600
             specified = true
         }
         if let minutes = Double(value(for: ["minutes", "minute", "mins", "min"], in: items) ?? "") {
             total += max(0, minutes) * 60
             specified = true
         }
-
         return specified ? (true, max(1, total)) : (false, nil)
     }
 
-    private static func value(for names: [String], in items: [URLQueryItem]) -> String? {
-        let wanted = Set(names.map { $0.lowercased() })
-        return items.first { wanted.contains($0.name.lowercased()) }?.value
+    private static func value(for names: Set<String>, in items: [URLQueryItem]) -> String? {
+        items.first { names.contains($0.name.lowercased()) }?.value
     }
 
     static func durationString(_ seconds: TimeInterval) -> String {
@@ -666,13 +515,8 @@ final class KeepAwakeController: ObservableObject {
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         let secs = total % 60
-
-        if hours > 0 {
-            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
-        }
-        if minutes > 0 {
-            return secs > 0 && minutes < 10 ? "\(minutes)m \(secs)s" : "\(minutes)m"
-        }
+        if hours > 0 { return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h" }
+        if minutes > 0 { return secs > 0 && minutes < 10 ? "\(minutes)m \(secs)s" : "\(minutes)m" }
         return "\(secs)s"
     }
 }

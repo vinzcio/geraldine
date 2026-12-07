@@ -1,11 +1,9 @@
 import Foundation
 
-/// The signed-in account Claude Code records in `.claude.json` beside its
-/// settings. Profile fields only: Claude keeps its tokens elsewhere.
+/// Signed-in profile fields from `.claude.json`. Claude keeps its tokens elsewhere.
 struct ClaudeProfile: Equatable, Sendable {
     var email: String
     var plan: String?
-    /// Set for Team and Enterprise logins.
     var teamOrganization: String?
 
     static func read(in directory: URL) -> ClaudeProfile? {
@@ -22,24 +20,28 @@ struct ClaudeProfile: Equatable, Sendable {
         )
     }
 
-    /// Max tiers Claude stores beside the signed-in email. Other tiers stay unlabeled.
     static func planLabel(rateLimitTier: String?) -> String? {
         switch rateLimitTier {
         case "default_claude_max_20x": return "Max 20x"
-        case "default_claude_max_5x": return "Max 5x"
+        case "default_claude_max_5x":  return "Max 5x"
         default: return nil
         }
     }
 }
 
-/// Claude Code owns authentication. Usage comes only from
-/// `claude --print /usage --output-format json`. A local cache is used only
-/// when that command just refreshed it.
+/// Usage comes only from `claude --print /usage --output-format json`.
 struct ClaudeCLIUsage: ProviderUsageReading {
     static let sourceLabel = "Claude Code CLI"
-    /// `--no-session-persistence`: each check would otherwise save a transcript
-    /// under `~/.claude/projects`, burying real sessions in the home folder.
     static let arguments = ["--print", "/usage", "--output-format", "json", "--no-session-persistence"]
+
+    private static let windowPatterns: [(id: String, title: String, regex: NSRegularExpression)] = [
+        ("five_hour", "5-hour", try! NSRegularExpression(
+            pattern: #"Current session:\s*([0-9]+(?:\.[0-9]+)?)%\s*used([^\n]*)"#, options: [.caseInsensitive])),
+        ("seven_day", "All models", try! NSRegularExpression(
+            pattern: #"Current week \(all models\):\s*([0-9]+(?:\.[0-9]+)?)%\s*used([^\n]*)"#, options: [.caseInsensitive])),
+        ("seven_day_fable", "Fable", try! NSRegularExpression(
+            pattern: #"Current week \(Fable\):\s*([0-9]+(?:\.[0-9]+)?)%\s*used([^\n]*)"#, options: [.caseInsensitive]))
+    ]
 
     func snapshot(homeDirectory: URL, now: Date) async -> AIUsageSnapshot {
         await snapshot(for: AIUsageIdentity(.claude), homeDirectory: homeDirectory, now: now)
@@ -50,8 +52,6 @@ struct ClaudeCLIUsage: ProviderUsageReading {
     }
 
     private func read(identity: AIUsageIdentity, homeDirectory: URL, now: Date) -> AIUsageSnapshot {
-        // A sibling login runs with CLAUDE_CONFIG_DIR at its folder. The default
-        // login keeps it unset: setting it, even to ~/.claude, hides that login.
         let configDirectory = identity.accountKey.isEmpty
             ? nil
             : homeDirectory.appendingPathComponent(".claude-\(identity.accountKey)")
@@ -62,17 +62,12 @@ struct ClaudeCLIUsage: ProviderUsageReading {
         }
         var environment = AgentCLI.environment(homeDirectory: homeDirectory)
         environment["CLAUDE_CONFIG_DIR"] = configDirectory?.path
-        let result = AgentCLI.run(
-            executable: executable,
-            arguments: Self.arguments,
-            homeDirectory: homeDirectory,
-            environment: environment
-        )
+        let result = AgentCLI.run(executable: executable, arguments: Self.arguments,
+                                  homeDirectory: homeDirectory, environment: environment)
         guard result.status == 0 else {
             return .failed(.claude, message: AICodingProvider.claude.usageUnavailableHint)
         }
-        switch Self.parse(result.data, now: now, homeDirectory: profileDirectory,
-                          previousFetchedAt: previousFetchedAt) {
+        switch Self.parse(result.data, now: now, homeDirectory: profileDirectory, previousFetchedAt: previousFetchedAt) {
         case .success(var snapshot):
             let profile = ClaudeProfile.read(in: profileDirectory)
             snapshot.accountEmail = profile?.email
@@ -92,17 +87,14 @@ struct ClaudeCLIUsage: ProviderUsageReading {
               let result = AIUsageJSON.string(json["result"]) else {
             return .failure(.init(message: "Claude Code CLI did not return structured usage. Run /usage in Claude Code and retry."))
         }
-
         if let homeDirectory,
-           let cached = ClaudeUsageCache.snapshot(homeDirectory: homeDirectory),
+           var cached = ClaudeUsageCache.snapshot(homeDirectory: homeDirectory),
            let fetchedAt = cached.fetchedAt,
            fetchedAt > (previousFetchedAt ?? .distantPast) {
-            var live = cached
-            live.sourceLabel = sourceLabel
-            live.fetchedAt = now
-            return .success(live)
+            cached.sourceLabel = sourceLabel
+            cached.fetchedAt = now
+            return .success(cached)
         }
-
         return parseResultText(result, now: now)
     }
 
@@ -114,33 +106,20 @@ struct ClaudeCLIUsage: ProviderUsageReading {
     }
 
     static func parseResultText(_ text: String, now: Date) -> Result<AIUsageSnapshot, AIUsageParseError> {
-        // Each line ends with its own reset: "· resets Sep 22 at 3pm (Asia/Manila)".
-        let patterns: [(id: String, title: String, pattern: String)] = [
-            ("five_hour", "5-hour", #"Current session:\s*([0-9]+(?:\.[0-9]+)?)%\s*used([^\n]*)"#),
-            ("seven_day", "All models", #"Current week \(all models\):\s*([0-9]+(?:\.[0-9]+)?)%\s*used([^\n]*)"#),
-            ("seven_day_fable", "Fable", #"Current week \(Fable\):\s*([0-9]+(?:\.[0-9]+)?)%\s*used([^\n]*)"#)
-        ]
-        var windows: [AIUsageWindow] = []
-        for item in patterns {
-            guard let regex = try? NSRegularExpression(pattern: item.pattern, options: [.caseInsensitive]),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        let fullRange = NSRange(text.startIndex..., in: text)
+        let windows = windowPatterns.compactMap { item -> AIUsageWindow? in
+            guard let match = item.regex.firstMatch(in: text, range: fullRange),
                   let range = Range(match.range(at: 1), in: text),
-                  let used = Double(text[range]), used.isFinite, (0...100).contains(used) else { continue }
+                  let used = Double(text[range]), used.isFinite, (0...100).contains(used) else { return nil }
             let reset = Range(match.range(at: 2), in: text)
                 .flatMap { AIUsageResetParser.parsePhrase(in: String(text[$0]), now: now) }
-            windows.append(AIUsageWindow(id: item.id, title: item.title, usedPercent: used,
-                                         resetsAt: reset?.date, resetIsDateOnly: reset?.dateOnly ?? false))
+            return AIUsageWindow(id: item.id, title: item.title, usedPercent: used,
+                                 resetsAt: reset?.date, resetIsDateOnly: reset?.dateOnly ?? false)
         }
         guard !windows.isEmpty else {
             return .failure(.init(message: "Claude Code CLI did not return any usage windows."))
         }
-        return .success(AIUsageSnapshot(
-            provider: .claude,
-            status: .ready,
-            plan: nil,
-            windows: windows,
-            fetchedAt: now,
-            sourceLabel: sourceLabel
-        ))
+        return .success(AIUsageSnapshot(provider: .claude, status: .ready, plan: nil,
+                                        windows: windows, fetchedAt: now, sourceLabel: sourceLabel))
     }
 }
