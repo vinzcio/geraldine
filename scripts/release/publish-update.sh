@@ -14,7 +14,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
-HOST="${GERALDINE_UPDATE_HOST:-skyward}"
+HOST="${GERALDINE_UPDATE_HOST:-hemisthia}"
 REMOTE_DIR="${GERALDINE_UPDATE_REMOTE_DIR:-/var/www/geraldine.hemisthia.com/updates}"
 PAYLOAD=""
 while [ "$#" -gt 0 ]; do

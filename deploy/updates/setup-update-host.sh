@@ -11,7 +11,7 @@
 # nginx configuration test failure restores it before anything reloads.
 set -euo pipefail
 
-HOST="${GERALDINE_UPDATE_HOST:-skyward}"
+HOST="${GERALDINE_UPDATE_HOST:-hemisthia}"
 DOMAIN="geraldine.hemisthia.com"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MODE=check

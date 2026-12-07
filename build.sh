@@ -24,7 +24,7 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 # built by scripts/release/package-update.sh, never by hand.
 UPDATE_CHANNEL="${GERALDINE_UPDATE_CHANNEL:-none}"
 PRODUCTION_FEED_URL="https://geraldine.hemisthia.com/updates/appcast.xml"
-PRODUCTION_SPARKLE_PUBLIC_KEY="mU+iSnhLnPfYeOkQ5/JVXvLNf3C2K0VFc/q4hlR4uz0="
+PRODUCTION_SPARKLE_PUBLIC_KEY="JVAaATCc+i48eEJiKX1zd3lFywH6h+33egi0SoQi8hc="
 ROOT="${GERALDINE_BUILD_ROOT:-$HOME/Library/Caches/GeraldineBuild}"
 STAGE="$ROOT/src"
 BUILD="$ROOT/build"

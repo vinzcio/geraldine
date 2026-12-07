@@ -3,7 +3,7 @@ import GeraldineControl
 @testable import Geraldine
 
 final class AppUpdateModelTests: XCTestCase {
-    private let publicKey = "mU+iSnhLnPfYeOkQ5/JVXvLNf3C2K0VFc/q4hlR4uz0="
+    private let publicKey = "JVAaATCc+i48eEJiKX1zd3lFywH6h+33egi0SoQi8hc="
 
     // MARK: - Configuration
 

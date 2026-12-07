@@ -2,7 +2,7 @@
 
 Published Geraldine builds update themselves with [Sparkle](https://sparkle-project.org)
 2.10.0, pinned exactly in `Package.swift`. The feed is
-`https://geraldine.hemisthia.com/updates/appcast.xml` on skyward, the same
+`https://geraldine.hemisthia.com/updates/appcast.xml` on `hemisthia` (`31.97.107.181`, replacing old `skyward` `31.97.223.208`), the same
 host layout Tendryls and Harken use for their updates.
 
 ## What a client does
@@ -91,7 +91,7 @@ Clients pick the release up within an hour, or at once with Check for Updates.
 always a newer build. To stop a bad one from spreading until then:
 
 ```bash
-ssh skyward 'cd /var/www/geraldine.hemisthia.com/updates && cp -p appcast.previous.xml appcast.xml'
+ssh hemisthia 'cd /var/www/geraldine.hemisthia.com/updates && cp -p appcast.previous.xml appcast.xml'
 ```
 
 **First install on each Mac.** A Mac running a build without the updater
@@ -107,10 +107,15 @@ state in the running app. Every later release arrives on its own.
 - The public key is `PRODUCTION_SPARKLE_PUBLIC_KEY` in `build.sh`. Every
   published build carries it, and every future release must be signed by its
   private key.
-- The private key exists only on the release Mac, at
+- The private key exists at
   `~/Library/Application Support/Geraldine Release/sparkle-ed25519.key`
-  (folder `0700`, file `0600`; override with `GERALDINE_SPARKLE_KEY_FILE`). It is
-  Geraldine's own key, separate from Harken's and Tendryls'. **Back it up**
+  (folder `0700`, file `0600`; override with `GERALDINE_SPARKLE_KEY_FILE`). On
+  2026-12-07 (before the first public feed was published, while the Mac mini
+  was offline), the key was rotated on Vincent's MacBook Air (Developer ID
+  `B9F2170223D3CB9D5A87AF234CC8E45A9625D735`, team `4S9BMP9GU3`). Back it up
+  and copy it to the Mac mini when back online; builds prior to 143 (such as
+  Mac mini build 109) need one manual install before receiving auto-updates. It
+  is Geraldine's own key, separate from Harken's and Tendryls'. **Back it up**
   with the signing identities: if it is lost, installed clients can never accept
   another update and each Mac needs a manual reinstall of a build with a new key.
 - `swift scripts/release/sparkle-key.swift public-key <file>` prints the public
@@ -118,7 +123,7 @@ state in the running app. Every later release arrives on its own.
 
 ## Update host
 
-- DNS: `geraldine.hemisthia.com`, type A, `31.97.223.208`, DNS only (not
+- DNS: `geraldine.hemisthia.com`, type A, `31.97.107.181` (`hemisthia`), DNS only (not
   proxied), like `tendryls.hemisthia.com`.
 - `deploy/updates/setup-update-host.sh` reports what it would change;
   `--apply` installs `deploy/updates/geraldine-updates.conf` as an nginx site,
