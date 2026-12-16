@@ -28,8 +28,9 @@ struct SystemAppearanceBackend {
     var isAutomatic: () -> Bool
     var setDark: (Bool) -> Void
     var setAutomatic: (Bool) -> Void
-    /// What Auto should show right now; missing when this macOS doesn't say.
-    var isNight: (() -> Bool)?
+    /// What Auto should show right now; missing when this macOS doesn't say. Ask off the main
+    /// thread, one at a time: the first answer can take 30 ms, and macOS keeps an unlocked cache.
+    var isNight: (@Sendable () -> Bool)?
 
     /// `nil` when this macOS no longer offers the calls.
     static let live: SystemAppearanceBackend? = {
@@ -48,7 +49,7 @@ struct SystemAppearanceBackend {
             isDark: { isDark() }, isAutomatic: { isAutomatic() },
             setDark: { setDark($0) }, setAutomatic: { setAutomatic($0) },
             // The second argument re-reads the time zone, so travel can't leave this stale.
-            isNight: dayNight.map { theme in { theme(false, true) == 1 } }
+            isNight: dayNight.map { theme in { @Sendable in theme(false, true) == 1 } }
         )
     }()
 }
@@ -68,7 +69,7 @@ final class SystemAppearanceController: ObservableObject {
 
     private let backend: SystemAppearanceBackend?
     private var wasNight: Bool?
-    private var schedule: AnyCancellable?
+    private var schedule: Task<Void, Never>?
 
     init(backend: SystemAppearanceBackend? = .live) {
         self.backend = backend
@@ -79,10 +80,20 @@ final class SystemAppearanceController: ObservableObject {
         guard backend != nil, schedule == nil else { return }
         let minutes = Timer.publish(every: 60, tolerance: 10, on: .main, in: .common).autoconnect().map { _ in () }
         let wakes = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification).map { _ in () }
-        schedule = minutes.merge(with: wakes).prepend(()).sink { [weak self] in self?.keepAutoOnTime() }
+        let checks = minutes.merge(with: wakes).prepend(()).values
+        // One check at a time: a wake and the minute it made late arrive together.
+        schedule = Task { [weak self] in
+            for await _ in checks {
+                guard let self else { return }
+                await keepAutoOnTime()
+            }
+        }
     }
 
-    func stop() { schedule = nil }
+    func stop() {
+        schedule?.cancel()
+        schedule = nil
+    }
 
     func refresh() {
         let current = backend.map { $0.isAutomatic() ? .auto : $0.isDark() ? SystemAppearanceMode.dark : .light }
@@ -90,18 +101,24 @@ final class SystemAppearanceController: ObservableObject {
     }
 
     func select(_ mode: SystemAppearanceMode) {
-        guard let backend else { return }
+        refresh()
+        // macOS tells every app its theme changed even when it didn't, so picking the current Light or Dark does nothing.
+        guard let backend, mode == .auto || mode != self.mode else { return }
         // Leaving Auto first also drops a one-off Light or Dark picked in Control Center,
         // so choosing Auto always lands on the right theme.
-        if backend.isAutomatic() { backend.setAutomatic(false) }
+        if self.mode == .auto { backend.setAutomatic(false) }
         if mode == .auto { backend.setAutomatic(true) } else { backend.setDark(mode == .dark) }
         refresh()
     }
 
-    func keepAutoOnTime() {
+    func keepAutoOnTime() async {
         refresh()
-        let isNight = mode == .auto ? backend?.isNight?() : nil
-        defer { wasNight = isNight }
-        if let isNight, isNight != wasNight { backend?.setAutomatic(true) }
+        guard mode == .auto, let isNight = backend?.isNight else { wasNight = nil; return }
+        let night = await Task.detached(priority: .utility, operation: isNight).value
+        // Someone may have left Auto, or quit Geraldine, while that ran.
+        refresh()
+        guard mode == .auto, !Task.isCancelled else { wasNight = nil; return }
+        if night != wasNight { backend?.setAutomatic(true) }
+        wasNight = night
     }
 }

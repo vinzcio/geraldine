@@ -97,18 +97,19 @@ kept byte-for-byte for their historical proof; they are not app source.
 - Sending Auto again while it is already on skips that wait, and macOS still
   picks and animates the theme. The controller asks macOS for day or night every
   minute and on wake, and sends Auto only when the answer changes, because each
-  send starts a macOS helper process. The day-or-night call is the one
-  macOS's own `AquaAppearanceHelper` makes: a schedule override wins, then the
-  time zone's sunrise and sunset.
+  send starts a macOS helper process. The day-or-night call is the one macOS's
+  own `AquaAppearanceHelper` makes: a schedule override wins, then the time
+  zone's sunrise and sunset. It runs off the main thread, one call at a time:
+  the first answer can take 30 ms, and macOS keeps an unlocked cache behind it.
 - A one-off Light or Dark picked in Control Center survives those checks until
   the next sunrise or sunset. Choosing Auto in Geraldine drops it.
 - The calls are private SkyLight functions found with `dlsym`, checked on 27.2.1.
   If macOS drops one, the control is disabled and the CLI reports `null`.
 - Tests use `FakeMacAppearance`. The live setters change the whole Mac, so no
   test may call them.
-- Tested on the Mac mini's current SDK, not the pinned 26.5: 671 XCTest cases
-  with no failures (28 opt-in skips), and the opt-in CLI, socket, and
-  native-click tests.
+- Tested on the Mac mini's current SDK, not the pinned 26.5: 674 XCTest cases
+  with no failures (28 opt-in skips), the opt-in CLI, socket, and native-click
+  tests, and the real 60-second timer against a stand-in Mac.
 
 ## Current state
 

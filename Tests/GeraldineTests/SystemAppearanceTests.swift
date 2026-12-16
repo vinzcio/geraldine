@@ -1,4 +1,5 @@
 import GeraldineControl
+import os
 import XCTest
 @testable import Geraldine
 
@@ -7,18 +8,27 @@ import XCTest
 /// Mac's real setting.
 @MainActor
 final class FakeMacAppearance {
-    var isNight = false
     private(set) var isAutomatic = false
     private(set) var autoRequests = 0
+    private(set) var writes = 0
     private var base = false
     private var oneOff: Bool?
     var isDark: Bool { oneOff ?? base }
 
+    /// Asked off the main thread, like the real one.
+    private let night = OSAllocatedUnfairLock(initialState: false)
+    var isNight: Bool {
+        get { night.withLock { $0 } }
+        set { night.withLock { $0 = newValue } }
+    }
+
     func pick(dark: Bool) {
+        writes += 1
         if isAutomatic { oneOff = dark == base ? nil : dark } else { base = dark }
     }
 
     private func setAutomatic(_ automatic: Bool) {
+        writes += 1
         isAutomatic = automatic
         if automatic {
             autoRequests += 1
@@ -30,11 +40,11 @@ final class FakeMacAppearance {
         oneOff = nil
     }
 
-    func controller() -> SystemAppearanceController {
+    func controller(isNight: (@Sendable () -> Bool)? = nil) -> SystemAppearanceController {
         SystemAppearanceController(backend: SystemAppearanceBackend(
             isDark: { self.isDark }, isAutomatic: { self.isAutomatic },
             setDark: { self.pick(dark: $0) }, setAutomatic: { self.setAutomatic($0) },
-            isNight: { self.isNight }
+            isNight: isNight ?? { [night] in night.withLock { $0 } }
         ))
     }
 }
@@ -52,45 +62,97 @@ final class SystemAppearanceTests: XCTestCase {
         }
     }
 
-    func testAutoSwitchesOnTimeAndIsSentOncePerChange() {
+    func testAutoSwitchesOnTimeAndIsSentOncePerChange() async {
         let mac = FakeMacAppearance(), appearance = mac.controller()
         appearance.select(.auto)
-        appearance.keepAutoOnTime()
+        await appearance.keepAutoOnTime()
         let sent = mac.autoRequests
 
         mac.isNight = true
         XCTAssertFalse(mac.isDark, "macOS alone is still waiting for an idle minute")
-        for _ in 0..<5 { appearance.keepAutoOnTime() }
+        for _ in 0..<5 { await appearance.keepAutoOnTime() }
         XCTAssertTrue(mac.isDark)
         XCTAssertEqual(mac.autoRequests, sent + 1, "Once at sunset, not once a minute")
 
         mac.isNight = false
-        for _ in 0..<5 { appearance.keepAutoOnTime() }
+        for _ in 0..<5 { await appearance.keepAutoOnTime() }
         XCTAssertFalse(mac.isDark)
         XCTAssertEqual(mac.autoRequests, sent + 2)
     }
 
-    func testAOneOffPickLastsUntilTheNextChangeOrAnotherAuto() {
+    func testAOneOffPickLastsUntilTheNextChangeOrAnotherAuto() async {
         let mac = FakeMacAppearance(), appearance = mac.controller()
         mac.isNight = true
         appearance.select(.auto)
-        appearance.keepAutoOnTime()
+        await appearance.keepAutoOnTime()
         mac.pick(dark: false) // Control Center at night; Auto stays on.
-        appearance.keepAutoOnTime()
+        await appearance.keepAutoOnTime()
         XCTAssertFalse(mac.isDark, "A minute check must not undo the pick")
         XCTAssertEqual(appearance.mode, .auto)
         appearance.select(.auto)
         XCTAssertTrue(mac.isDark, "Choosing Auto lands on tonight's theme")
     }
 
-    func testLightAndDarkStayPutThroughTheNight() {
+    func testLightAndDarkStayPutThroughTheNight() async {
         let mac = FakeMacAppearance(), appearance = mac.controller()
         appearance.select(.light)
-        appearance.keepAutoOnTime()
+        await appearance.keepAutoOnTime()
         mac.isNight = true
-        appearance.keepAutoOnTime()
+        await appearance.keepAutoOnTime()
         XCTAssertFalse(mac.isDark)
         XCTAssertEqual(mac.autoRequests, 0)
+    }
+
+    func testPickingTheCurrentLightOrDarkWritesNothing() {
+        let mac = FakeMacAppearance(), appearance = mac.controller()
+        appearance.select(.light)
+        XCTAssertEqual(mac.writes, 0)
+        appearance.select(.dark)
+        appearance.select(.dark)
+        XCTAssertEqual(mac.writes, 1)
+    }
+
+    func testAChoiceMadeDuringACheckWins() async {
+        let mac = FakeMacAppearance(), asked = expectation(description: "asked"), answer = DispatchSemaphore(value: 0)
+        let appearance = mac.controller(isNight: {
+            XCTAssertFalse(Thread.isMainThread, "The lookup can take 30 ms")
+            asked.fulfill()
+            answer.wait()
+            return true
+        })
+        appearance.select(.auto)
+        let sent = mac.autoRequests
+        let check = Task { await appearance.keepAutoOnTime() }
+        await fulfillment(of: [asked], timeout: 5)
+        appearance.select(.light) // The main thread is free while macOS is still answering.
+        answer.signal()
+        await check.value
+        XCTAssertEqual(appearance.mode, .light)
+        XCTAssertFalse(mac.isAutomatic)
+        XCTAssertEqual(mac.autoRequests, sent, "The late answer must not turn Auto back on")
+    }
+
+    func testItChecksAtLaunchAndOnWakeUntilStopped() async throws {
+        let mac = FakeMacAppearance(), appearance = mac.controller()
+        appearance.select(.auto)
+        let sent = mac.autoRequests
+        /// Wakes the app until `count` sends arrive, or for `tries` rounds.
+        func wake(until count: Int, tries: Int = 300) async throws {
+            for _ in 0..<tries where mac.autoRequests < count {
+                NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        appearance.start()
+        for _ in 0..<300 where mac.autoRequests == sent { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(mac.autoRequests, sent + 1, "Once at launch")
+        mac.isNight = true
+        try await wake(until: sent + 2)
+        XCTAssertTrue(mac.isDark)
+        appearance.stop()
+        mac.isNight = false
+        try await wake(until: sent + 3, tries: 10)
+        XCTAssertEqual(mac.autoRequests, sent + 2, "Nothing after stopping")
     }
 
     func testOpeningGeraldineOnlyReads() {
