@@ -1,6 +1,6 @@
 # Geraldine development handoff
 
-**Updated:** 2026-10-29
+**Updated:** 2026-12-16
 
 Geraldine is a local-only macOS utility. It has no account system, backend, or cross-device sync, and clipboard history must not be reintroduced. Published builds update themselves from `geraldine.hemisthia.com` ([`docs/updates.md`](docs/updates.md)); that check is the only request Geraldine makes on its own. Preferences and app state remain on this Mac in `UserDefaults` and Application Support. Preserve unrelated user work and the existing opt-in Dock window-preview behavior.
 
@@ -83,6 +83,32 @@ kept byte-for-byte for their historical proof; they are not app source.
 - `AgentPTY` closes its master before waiting, then escalates process-group
   SIGTERM to SIGKILL. The native Cursor check and synthetic cold-start, flooded
   terminal, graceful shutdown, and stubborn descendant tests cover the path.
+
+## Mac appearance — 2026-12-16
+
+- `SystemAppearanceController` switches the whole Mac between Light, Dark, and
+  Auto for the Appearance page, the popover tile, and
+  `settings set systemAppearance`. macOS owns the setting: Geraldine reads it
+  live and keeps no copy.
+- macOS re-checks Auto about once a minute but switches only after 60 seconds
+  without any input. Working through sunset holds that off, and so does Stay
+  Active, which pulses every 2.0–2.4 seconds. Apple documents the idle rule:
+  https://support.apple.com/guide/mac-help/mchl52e1c2d2/mac
+- Sending Auto again while it is already on skips that wait, and macOS still
+  picks and animates the theme. The controller asks macOS for day or night every
+  minute and on wake, and sends Auto only when the answer changes, because each
+  send starts a macOS helper process. The day-or-night call is the one
+  macOS's own `AquaAppearanceHelper` makes: a schedule override wins, then the
+  time zone's sunrise and sunset.
+- A one-off Light or Dark picked in Control Center survives those checks until
+  the next sunrise or sunset. Choosing Auto in Geraldine drops it.
+- The calls are private SkyLight functions found with `dlsym`, checked on 27.2.1.
+  If macOS drops one, the control is disabled and the CLI reports `null`.
+- Tests use `FakeMacAppearance`. The live setters change the whole Mac, so no
+  test may call them.
+- Tested on the Mac mini's current SDK, not the pinned 26.5: 671 XCTest cases
+  with no failures (28 opt-in skips), and the opt-in CLI, socket, and
+  native-click tests.
 
 ## Current state
 

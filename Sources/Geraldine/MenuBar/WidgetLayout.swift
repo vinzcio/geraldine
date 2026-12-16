@@ -40,6 +40,7 @@ enum MetricKind: String, Codable, CaseIterable, Identifiable {
 enum WidgetKind: Hashable, Identifiable {
     case metric(MetricKind)
     case keepAwake
+    case appearance
     case calendar
     case aiUsage(AIUsageIdentity)
 
@@ -47,6 +48,7 @@ enum WidgetKind: Hashable, Identifiable {
         switch self {
         case .metric(let metric):    metric.rawValue
         case .keepAwake:             "keepAwake"
+        case .appearance:            "appearance"
         case .calendar:              "calendar"
         case .aiUsage(let identity): identity.widgetID
         }
@@ -54,8 +56,9 @@ enum WidgetKind: Hashable, Identifiable {
 
     init?(id: String) {
         switch id {
-        case "keepAwake": self = .keepAwake
-        case "calendar":  self = .calendar
+        case "keepAwake":  self = .keepAwake
+        case "appearance": self = .appearance
+        case "calendar":   self = .calendar
         default:
             if let identity = AIUsageIdentity.from(widgetID: id) {
                 self = .aiUsage(identity)
@@ -79,6 +82,7 @@ enum WidgetKind: Hashable, Identifiable {
         switch self {
         case .metric(let metric):    metric.title
         case .keepAwake:             "Keep Awake"
+        case .appearance:            "Appearance"
         case .calendar:              "Calendar & Clocks"
         case .aiUsage(let identity):
             identity.folderName.map { "\(identity.provider.title) · \($0)" } ?? identity.provider.title
@@ -180,12 +184,13 @@ final class WidgetLayoutStore: ObservableObject {
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
     private static let knownKinds: [WidgetKind] = MetricKind.allCases.map(WidgetKind.metric)
-        + [.keepAwake, .calendar]
+        + [.keepAwake, .appearance, .calendar]
         + AICodingProvider.allCases.map { WidgetKind.aiUsage($0) }
 
     /// Keep Awake defaults to the full-width watch panel so all controls show without resizing.
     static let defaults: [WidgetItem] = [
         WidgetItem(.temperature, .medium),
+        WidgetItem(.appearance, .medium),
         WidgetItem(.keepAwake, .large),
         WidgetItem(.cpu, .small),
         WidgetItem(.memory, .small),
@@ -226,7 +231,7 @@ final class WidgetLayoutStore: ObservableObject {
         switch kind {
         case .metric(let metric):  metric.isAvailable(hasBattery: hasBattery)
         case .calendar:            calendarInPopover
-        case .keepAwake, .aiUsage: true
+        case .keepAwake, .appearance, .aiUsage: true
         }
     }
 
@@ -360,7 +365,11 @@ final class WidgetLayoutStore: ObservableObject {
     private static func completed(_ items: [WidgetItem]) -> [WidgetItem] {
         var seen = Set<WidgetKind>()
         var result = items.filter { seen.insert($0.kind).inserted }
-        for kind in knownKinds where !seen.contains(kind) { result.append(defaultItem(for: kind)) }
+        for kind in knownKinds where !seen.contains(kind) {
+            // Saved layouts predate Appearance. Give it its default spot above Keep Awake, not the far end.
+            let spot = kind == .appearance ? result.firstIndex { $0.kind == .keepAwake } : nil
+            result.insert(defaultItem(for: kind), at: spot ?? result.endIndex)
+        }
         return result
     }
 

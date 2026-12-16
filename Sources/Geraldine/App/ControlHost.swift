@@ -25,6 +25,7 @@ final class ControlHost {
     init(
         defaults: UserDefaults = .standard,
         keepAwake: @escaping @MainActor () -> KeepAwakeController = { AppState.shared.keepAwake },
+        appearance: @escaping @MainActor () -> SystemAppearanceController = { AppState.shared.appearance },
         monitor: @escaping @MainActor () -> SystemMonitor = { AppState.shared.monitor },
         usage: @escaping @MainActor () -> AIUsageMonitor = { AppState.shared.aiUsage },
         assertions: (() -> PowerAssertionSnapshot)? = nil,
@@ -34,7 +35,7 @@ final class ControlHost {
     ) {
         self.defaults = defaults; keepAwakeProvider = keepAwake; monitorProvider = monitor
         usageProvider = usage; assertionOverride = assertions; self.sampleProcesses = sampleProcesses
-        controlSettings = ControlSettings(defaults: defaults, keepAwake: keepAwake)
+        controlSettings = ControlSettings(defaults: defaults, keepAwake: keepAwake, appearance: appearance)
     }
 
     var socketPath: String { server?.socketURL.path ?? Self.socketURL.path }

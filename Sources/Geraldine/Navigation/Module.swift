@@ -3,7 +3,7 @@ import SwiftUI
 /// Declaration order is the sidebar order (groups filter it top to bottom) and
 /// drives `navigationIndex`, so the detail slide direction matches what the user sees.
 enum Module: String, CaseIterable, Identifiable {
-    case dashboard, smartCare, activity, codingUsage, storage, battery, keepAwake, calendar
+    case dashboard, smartCare, activity, codingUsage, storage, battery, keepAwake, appearance, calendar
     case cleanup, largeFiles, uninstaller
     case powerTools, privacy, loginItems, maintenance, updater, permissions, settings
 
@@ -24,6 +24,7 @@ enum Module: String, CaseIterable, Identifiable {
         case .storage:     ("Storage", "chart.pie.fill", Theme.mint, "What's using your disk", .overview)
         case .battery:     ("Battery", "battery.100", Theme.green, "Charge history, consumers & health", .overview)
         case .keepAwake:   ("Keep Awake", "eye.fill", Theme.orange, "Prevent idle sleep and display dimming", .overview)
+        case .appearance:  ("Appearance", "circle.lefthalf.filled", Theme.accent, "Light mode, dark mode, or auto for your whole Mac", .overview)
         case .calendar:    ("Calendar & Clocks", "calendar", Theme.indigo, "Month calendar, world clocks & date format", .overview)
         case .cleanup:     ("Cleanup", "sparkles", Theme.accent2, "Clear caches, logs, and junk", .clean)
         case .largeFiles:  ("Large & Old Files", "doc.text.magnifyingglass", Theme.orange, "Find big and forgotten files", .clean)

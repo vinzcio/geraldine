@@ -193,6 +193,37 @@ final class FeatureSurfaceTests: XCTestCase {
         XCTAssertFalse(notices.window.isKeyWindow)
     }
 
+    func testAppearanceTileAndPageSetTheMac() throws {
+        let directory = try output
+        let mac = FakeMacAppearance(), appearance = mac.controller()
+        // Grid geometry from the live panel: 640 wide, 16pt outer padding, 4 tracks.
+        let tiles: [(size: WidgetSize, width: CGFloat)] = [(.small, 146), (.medium, 300), (.large, 608)]
+        for (suffix, theme) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            for tile in tiles {
+                let surface = mount(AppearanceWidget(size: tile.size).environmentObject(appearance),
+                                    size: CGSize(width: tile.width, height: WidgetGridMetrics.unitHeight))
+                defer { surface.window.close() }
+                surface.window.appearance = NSAppearance(named: theme)
+                for (index, mode) in SystemAppearanceMode.allCases.enumerated() {
+                    click(surface, x: tile.width * (CGFloat(index) * 2 + 1) / 6, y: 84)
+                    XCTAssertEqual(appearance.mode, mode, "\(tile.size) tile")
+                    XCTAssertEqual(mac.isAutomatic, mode == .auto)
+                    try capture(surface.host, to: directory.appendingPathComponent("appearance-\(tile.size)-\(mode)-\(suffix).png"))
+                }
+                XCTAssertFalse(surface.window.isKeyWindow)
+            }
+            let page = mount(AppearanceView().environmentObject(appearance), size: CGSize(width: 760, height: 460))
+            defer { page.window.close() }
+            page.window.appearance = NSAppearance(named: theme)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+            try capture(page.host, to: directory.appendingPathComponent("appearance-page-\(suffix).png"))
+        }
+        let unavailable = mount(AppearanceWidget(size: .medium).environmentObject(SystemAppearanceController(backend: nil)),
+                                size: CGSize(width: 300, height: WidgetGridMetrics.unitHeight))
+        defer { unavailable.window.close() }
+        try capture(unavailable.host, to: directory.appendingPathComponent("appearance-unavailable.png"))
+    }
+
     private func mount(_ view: some View, size: CGSize) -> (window: NSWindow, host: NSHostingView<AnyView>) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)

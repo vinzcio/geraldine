@@ -53,6 +53,7 @@ final class AppState: ObservableObject {
     let devices = DeviceMonitor()
     let layout = WidgetLayoutStore()
     let keepAwake = KeepAwakeController()
+    let appearance = SystemAppearanceController()
     let powerTools = PowerToolsController()
     let calendar = CalendarSettingsStore()
     let aiUsage = AIUsageMonitor()
@@ -206,7 +207,10 @@ final class AppState: ObservableObject {
     func setMenuBarPopoverVisible(_ isVisible: Bool) {
         menuBarPopoverVisible = isVisible
         updateMonitorDemand()
-        if isVisible { aiUsage.refreshIfStale() }
+        if isVisible {
+            aiUsage.refreshIfStale()
+            appearance.refresh()
+        }
     }
 
     func connectAIUsage(_ identity: AIUsageIdentity) {

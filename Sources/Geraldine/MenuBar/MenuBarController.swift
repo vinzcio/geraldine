@@ -130,6 +130,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
                 .environmentObject(state).environmentObject(state.monitor)
                 .environmentObject(state.network).environmentObject(state.devices)
                 .environmentObject(state.layout).environmentObject(state.keepAwake)
+                .environmentObject(state.appearance)
                 .environmentObject(state.calendar).environmentObject(state.aiUsage)
                 .environmentObject(state.updates)
         )

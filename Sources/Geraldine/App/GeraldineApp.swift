@@ -13,6 +13,7 @@ struct GeraldineApp: App {
                 .environmentObject(state.monitor)
                 .environmentObject(state.network)
                 .environmentObject(state.keepAwake)
+                .environmentObject(state.appearance)
                 .environmentObject(state.powerTools)
                 .environmentObject(state.calendar)
                 .environmentObject(state.aiUsage)
