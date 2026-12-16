@@ -90,6 +90,7 @@ Every user-facing capability is classified as one of:
 | Keep Awake policies | Settings | A | `settings set keepAwake.allowDisplaySleep`, `.deactivateOnBattery`, `.pauseWhenScreenLocked` |
 | Stay Active (idle simulation) | Keep Awake page | A | `stay-active on`, `stay-active off`, `stay-active delay <minutes>` |
 | Stay Active delay | Keep Awake page | A | `stay-active delay 1\|2\|5`, `settings set keepAwake.idleActivityDelayMinutes` |
+| Mac appearance (light, dark, auto) | Appearance page, popover tile | A | `settings get systemAppearance`, `settings set systemAppearance auto` |
 | CPU, memory, disk, network, battery, thermal, GPU readings | Dashboard, Activity, menu bar, popover | A | `stats cpu\|memory\|storage\|network\|battery\|thermal\|gpu\|all` |
 | Live history charts | Dashboard, Activity, popover | C | Charts are drawn from the app's in-memory history. The CLI returns the current reading, not a time series. |
 | Top processes | Activity | A | `processes --top N --sort cpu\|memory` |
@@ -187,7 +188,7 @@ Explicit `--help` exits `0` and also supports the JSON envelope.
 | App running, default control socket absent or refusing connections | Control commands exit `3`. `awake on\|off\|toggle` retains the legacy `geraldine:` URL fallback and reports `result.method = "url"`; the resulting state cannot be confirmed. `settings list\|get` read saved preferences with `appRunning: true`. `doctor` reports the socket failure. |
 | Explicit socket unavailable | `--socket` and `GERALDINE_CONTROL_SOCKET` isolate the request to that endpoint. The CLI exits `3` without a URL fallback, launch, or saved-preferences fallback, including with `--launch`. |
 | Connected socket returns an invalid reply or fails during I/O | The CLI reports an error and does not retry through another transport; a state-changing request may already have taken effect. |
-| App closed | `settings list\|get` read the `com.vincent.geraldine` preference domain with `appRunning: false`; the four virtual keys are omitted from `list` and report `null` from `get`. Every other command exits `3` with a hint to open the app or pass `--launch`. |
+| App closed | `settings list\|get` read the `com.vincent.geraldine` preference domain with `appRunning: false`; the five virtual keys are omitted from `list` and report `null` from `get`. Every other command exits `3` with a hint to open the app or pass `--launch`. |
 | App closed, `--launch` | The CLI requests launch once and retries immediately without a fixed sleep, including for settings and doctor. A missing/refused retry exits `3` with an unconfirmed-readiness hint; connected/protocol failures retain their error meaning. There is no second transport attempt. |
 
 Local commands never need the app: `commands`, `install-cli`, `help`,
@@ -377,6 +378,7 @@ Live behaviour:
   `readOnly`.
 - `get launchAtLogin` and `set launchAtLogin` ask macOS for the current
   registration first. `list` reports the cached value described under `status`.
+- `systemAppearance` is the Mac's own setting, so every read asks macOS.
 - `set` validates the key and value in the CLI, sends the change to the app, and
   returns `key`, `previousValue`, `value`, and `changed`. The change is applied
   through the live controller and persisted through its normal `didSet` path.
@@ -384,7 +386,7 @@ Live behaviour:
 
 Offline behaviour:
 
-- `list` returns `appRunning: false` and `settings` without the four keys that
+- `list` returns `appRunning: false` and `settings` without the five keys that
   only exist while the app runs. The human lines say the app is not running.
 - `get` returns `appRunning`, `key`, `value`, and `requiresRunningApp`. A key
   that needs the app returns `null` and `requiresRunningApp: true`.
@@ -413,7 +415,7 @@ geraldine widgets reset [--json]
 ```
 
 Widget ids are the layout's kind ids, for example `cpu`, `memory`, `storage`,
-`battery`, `network`, `temperature`, `gpu`, `calendar`, or `ai.claude`. `list`
+`battery`, `network`, `temperature`, `gpu`, `appearance`, `calendar`, or `ai.claude`. `list`
 marks the item currently driving the menu bar. `show` and `hide` change
 visibility, `size` only works for resizable widgets, `move` reorders, and
 `reset` restores Geraldine's defaults.
@@ -568,9 +570,9 @@ geraldine open [page] [--json]
 ```
 
 Pages: `dashboard`, `smartCare`, `activity`, `codingUsage`, `storage`,
-`battery`, `keepAwake`, `calendar`, `cleanup`, `largeFiles`, `uninstaller`,
-`powerTools`, `privacy`, `loginItems`, `maintenance`, `updater`, `permissions`,
-`settings`. Omitting the page opens the dashboard. The window is shown and
+`battery`, `keepAwake`, `appearance`, `calendar`, `cleanup`, `largeFiles`,
+`uninstaller`, `powerTools`, `privacy`, `loginItems`, `maintenance`, `updater`,
+`permissions`, `settings`. Omitting the page opens the dashboard. The window is shown and
 focused; the result names the page title.
 
 ### `doctor`
@@ -760,7 +762,7 @@ one argument.
 
 ## Settings catalog
 
-Thirty-nine keys are exposed. Every key applies live and persists through the
+Forty keys are exposed. Every key applies live and persists through the
 same preference the UI uses. "App" means the key is only readable or writable
 while Geraldine is running; the rest also read offline from
 `UserDefaults(suiteName: "com.vincent.geraldine")`.
@@ -780,6 +782,7 @@ while Geraldine is running; the rest also read offline from
 
 | Key | Kind | Values |
 | --- | --- | --- |
+| `systemAppearance` | enum, app | `light`, `dark`, `auto`; the whole Mac's appearance, or `null` if this macOS does not allow it |
 | `appShape` | enum | `menuBarAndWindow` (default), `menuBarOnly`, `windowOnly` |
 | `networkRateUnit` | enum | `bytesPerSecond` (default), `bitsPerSecond` |
 | `launchAtLogin` | bool, app | `false` (default); registers with ServiceManagement |

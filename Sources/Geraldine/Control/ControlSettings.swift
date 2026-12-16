@@ -34,16 +34,19 @@ final class ControlSettings {
     private var state: AppState { .shared }
     private let defaults: UserDefaults
     private let keepAwakeProvider: @MainActor () -> KeepAwakeController
+    private let appearanceProvider: @MainActor () -> SystemAppearanceController
     private var keepAwake: KeepAwakeController { keepAwakeProvider() }
     private var calendar: CalendarSettingsStore { state.calendar }
     private var tools: PowerToolsController { state.powerTools }
 
     init(
         defaults: UserDefaults = .standard,
-        keepAwake: @escaping @MainActor () -> KeepAwakeController = { AppState.shared.keepAwake }
+        keepAwake: @escaping @MainActor () -> KeepAwakeController = { AppState.shared.keepAwake },
+        appearance: @escaping @MainActor () -> SystemAppearanceController = { AppState.shared.appearance }
     ) {
         self.defaults = defaults
         self.keepAwakeProvider = keepAwake
+        self.appearanceProvider = appearance
     }
 
     // MARK: - Accessors
@@ -107,6 +110,22 @@ final class ControlSettings {
             "keepAwake.pauseWhenScreenLocked": flag(awake, \.pauseWhenScreenLocked),
             "keepAwake.simulateIdleActivity": flag(awake, \.simulateIdleActivity),
             "keepAwake.idleActivityDelayMinutes": intAccessor(awake, \.idleActivityDelayMinutes),
+            "systemAppearance": Accessor(
+                read: { s, _ in
+                    let appearance = s.appearanceProvider()
+                    appearance.refresh()
+                    return appearance.mode.map { .string($0.rawValue) } ?? .null
+                },
+                write: { s, v, d in
+                    guard let mode = v.stringValue.flatMap(SystemAppearanceMode.init(rawValue:)) else {
+                        throw invalid(d, "expected light, dark, or auto")
+                    }
+                    let appearance = s.appearanceProvider()
+                    guard appearance.mode != nil else {
+                        throw ControlSettingsError.failed("This macOS does not let Geraldine change the appearance.")
+                    }
+                    appearance.select(mode)
+                }),
             "appShape": choice(app, \.appShape, expected: "an app shape"),
             "networkRateUnit": Accessor(
                 read: { s, _ in .string(s.networkRateUnit.rawValue) },

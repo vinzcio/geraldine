@@ -180,7 +180,7 @@ final class Neon3FeaturesPerfTests: XCTestCase {
 
     func testModuleAllCasesMetadataSanity() {
         let all = Module.allCases
-        XCTAssertEqual(all.count, 18)
+        XCTAssertEqual(all.count, 19)
         XCTAssertEqual(Set(all.map(\.id)).count, all.count)
         for (index, module) in all.enumerated() {
             XCTAssertEqual(module.navigationIndex, index)

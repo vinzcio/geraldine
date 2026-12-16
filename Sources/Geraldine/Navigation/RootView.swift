@@ -147,7 +147,7 @@ private struct BatterySidebarRow: View {
     }
 }
 
-/// Only the Keep Awake row observes `KeepAwakeController`, keeping the other 17 rows quiet.
+/// Only the Keep Awake row observes `KeepAwakeController`, keeping the other 18 rows quiet.
 private struct KeepAwakeSidebarRow: View {
     @EnvironmentObject private var keepAwake: KeepAwakeController
     var isSelected: Bool
@@ -290,6 +290,7 @@ struct DetailHost: View {
             case .storage:     StorageView()
             case .battery:     BatteryView()
             case .keepAwake:   KeepAwakeView()
+            case .appearance:  AppearanceView()
             case .calendar:    CalendarSettingsView()
             case .powerTools:  PowerToolsView()
             case .cleanup:     CleanupView()

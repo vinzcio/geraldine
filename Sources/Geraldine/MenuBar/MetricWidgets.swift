@@ -226,6 +226,7 @@ private struct WidgetGridContent: View, Equatable {
         switch item.kind {
         case .metric(let metric):    MetricWidget(kind: metric, size: item.size)
         case .keepAwake:             KeepAwakeWidget(size: item.size)
+        case .appearance:            AppearanceWidget(size: item.size)
         case .calendar:              CalendarWidget()
         case .aiUsage(let identity): AIUsageWidget(identity: identity, size: item.size)
         }
@@ -565,7 +566,7 @@ private struct NetworkRateUnitSliderButtonStyle: ButtonStyle {
     }
 }
 
-private extension View {
+extension View {
     func metricTileFrame(customizationActive: Bool) -> some View {
         let shape = continuousRect(Theme.Radius.control)
         return frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

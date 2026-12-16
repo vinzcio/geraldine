@@ -93,6 +93,9 @@ public enum SettingsCatalog {
             options: ["1", "2", "5"], effects: ["Restarts the Stay Active timer with the new delay."]),
 
         // App behavior
+        def("systemAppearance", "The Mac's own appearance: light, dark, or auto. Null if this macOS does not allow it.",
+            .enumeration, .null, options: ["light", "dark", "auto"], app: true,
+            effects: ["Changes the appearance of every app on the Mac immediately."]),
         choice("appShape", "Where Geraldine appears: menu bar, Dock, or both.", ["menuBarAndWindow", "menuBarOnly", "windowOnly"],
                "menuBarAndWindow", ["Changes the activation policy and may show or hide the main window."]),
         choice("networkRateUnit", "Unit used for live network rates.", ["bytesPerSecond", "bitsPerSecond"], "bytesPerSecond",

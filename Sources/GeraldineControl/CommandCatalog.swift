@@ -32,7 +32,7 @@ public struct CommandDefinition: Codable, Equatable, Sendable {
 public enum GeraldinePages {
     public static let all = [
         "dashboard", "smartCare", "activity", "codingUsage", "storage", "battery",
-        "keepAwake", "calendar", "cleanup", "largeFiles", "uninstaller",
+        "keepAwake", "appearance", "calendar", "cleanup", "largeFiles", "uninstaller",
         "powerTools", "privacy", "loginItems", "maintenance", "updater",
         "permissions", "settings"
     ]

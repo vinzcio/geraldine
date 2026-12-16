@@ -7,6 +7,7 @@ Geraldine is a native macOS 14+ utility for understanding and caring for your Ma
 - Live CPU, GPU, memory, storage, network, battery, and thermal information
 - Smart Care, storage scanning, cleanup, and uninstaller workflows
 - Keep Awake sessions, Stay Active, and menu-bar widgets
+- One-click light, dark, or auto for the whole Mac, with Auto kept on time while you work
 - Remaining-usage tiles for Antigravity, Claude, Codex, Grok, and Cursor, including several Claude or Codex logins
 - Calendar and world clocks
 - Opt-in Dock window previews
