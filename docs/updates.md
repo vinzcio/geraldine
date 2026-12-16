@@ -112,10 +112,10 @@ state in the running app. Every later release arrives on its own.
   (folder `0700`, file `0600`; override with `GERALDINE_SPARKLE_KEY_FILE`). On
   2026-12-07 (before the first public feed was published, while the Mac mini
   was offline), the key was rotated on Vincent's MacBook Air (Developer ID
-  `B9F2170223D3CB9D5A87AF234CC8E45A9625D735`, team `4S9BMP9GU3`). Back it up
-  and copy it to the Mac mini when back online; builds prior to 143 (such as
-  Mac mini build 109) need one manual install before receiving auto-updates. It
-  is Geraldine's own key, separate from Harken's and Tendryls'. **Back it up**
+  `B9F2170223D3CB9D5A87AF234CC8E45A9625D735`, team `4S9BMP9GU3`). The Mac
+  mini has the same key and signed build 146 with it on 2026-12-16. Builds
+  before 143 need one manual install before receiving auto-updates. It is
+  Geraldine's own key, separate from Harken's and Tendryls'. **Back it up**
   with the signing identities: if it is lost, installed clients can never accept
   another update and each Mac needs a manual reinstall of a build with a new key.
 - `swift scripts/release/sparkle-key.swift public-key <file>` prints the public
@@ -161,3 +161,6 @@ state in the running app. Every later release arrives on its own.
   passed. A launched at 04:48:04Z, found, verified, and installed B by itself,
   and was running as B at 04:48:51Z with Keep Awake still ending at 06:48:06Z.
   The installed app (PID 96486) was unchanged.
+
+  It passed again on 2026-12-16, on the build 146 payload before it was
+  published.

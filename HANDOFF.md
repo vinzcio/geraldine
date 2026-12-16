@@ -50,16 +50,34 @@ kept byte-for-byte for their historical proof; they are not app source.
 - Contract, runbook, keys, host, and tests: [`docs/updates.md`](docs/updates.md). Feed: `https://geraldine.hemisthia.com/updates/appcast.xml` (skyward nginx site `geraldine-updates.conf`, files in `/var/www/geraldine.hemisthia.com/updates`). Every published build has this URL compiled in; moving it means shipping a release that points elsewhere first.
 - Only `scripts/release/package-update.sh` builds the production channel (`GERALDINE_UPDATE_CHANNEL=production`). A plain `./build.sh` install has no feed and stops that Mac's updates until a published release is installed again. Deploying now means package + publish; Macs then update themselves.
 - `CFBundleVersion` is the commit count of `HEAD`. Publish only from `origin/main`, so build numbers only grow; the scripts refuse a build that is not newer than the live feed.
-- The update private key exists only at `~/Library/Application Support/Geraldine Release/sparkle-ed25519.key` on the Mac mini (created 2026-10-28). Losing it strands every installed client. Back it up with the Developer ID identity.
+- The update private key is at `~/Library/Application Support/Geraldine Release/sparkle-ed25519.key` on the Mac mini (rotated 2026-12-07). Losing it strands every installed client. Back it up with the Developer ID identity.
 - Update restarts carry a running Keep Awake session (same end time) and Stay Active's idle stretch through `appUpdate.relaunchHandoff`. The after-install Keep Awake/Stay Active step below still applies to manual installs and to the first install of an updater build over 0.1.0.
 - `GeraldineSupportFolderName` (Info.plist) exists only for the isolated update-test lane: it moves the control socket and chart history out of `Application Support/Geraldine`. Production bundles never set it.
 - Never publish a rehearsal payload (the publisher refuses one), and never reuse an archive name with different bytes (the publisher refuses that too).
+
+### Shipping status — 2026-12-16
+
+- **Current release: 0.2.0 (146)**, the Mac appearance switch, from merge
+  `3aa8b0a`. On that commit 674 XCTest cases ran with no failures (28 opt-in
+  skips). `package-update.sh` notarized it on the Mac mini, and
+  `e2e-update-test.sh` passed on the payload before it was published. Payload:
+  `~/geraldine-releases/0.2.0-build146`; archive `Geraldine-0.2.0-146.zip`,
+  6,454,630 bytes, SHA-256
+  `94cd3fcb93f14e362ececf4cd79fb1a488beedc2c89e5391ab315c069b3800fd`.
+- The Mac mini updated itself from the public feed at 08:48:47Z, over local build
+  145. The installed CDHash `8b5a0ba9172da1759e1abe0f8bbf033c66de65ea` matches the
+  release, Gatekeeper reports Notarized Developer ID, and all nine doctor checks
+  pass. Keep Awake, Stay Active, permissions, settings, and layout carried over.
+  Proof is beside the payload in `verification/`.
+- New connections from the Mac mini to the update host can fail for minutes at a
+  time while other sites work. An interrupted publish is safe to run again, and
+  a missed update check is retried an hour later.
 
 ### Shipping status — 2026-10-28
 
 - [PR #36](https://github.com/vinzcio/geraldine/pull/36) merged as `f24152602a7468607879ef2bab27f59af747d9e9`. `package-update.sh` built 0.2.0 (100) from that commit with the Developer ID identity; notarization `f2f0b3f6-9511-4db4-bacb-e00d1bf0b752` was Accepted and stapled, and Gatekeeper reports Notarized Developer ID. Archive `Geraldine-0.2.0-100.zip`: 6,231,158 bytes, SHA-256 `797d6f32b687d57ea0f847ef79e986ebcc17e8de22190c080a89d5e668ec9469`. The payload, with its signed `appcast.xml`, is at `~/geraldine-releases/0.2.0-build100` on the Mac mini.
 - Installed on the Mac mini at 05:33Z over 0.1.0 (`1e741c768a55`) with the bundle root kept in place: CDHash `f8dece58345e24003bed4dbed9ff3d529cd39cbf` matches the release, deep strict signature and stapler checks pass. Accessibility, Full Disk Access, launch at login, and menu-bar-only carried over. Keep Awake was turned back on indefinitely (both assertions held by the new process) and Stay Active came back on with its one-minute delay.
-- **Current installed release: 0.2.0 (109).** [PR #39](https://github.com/vinzcio/geraldine/pull/39) merged as `30f2a1441e9988f7e1870bb380c0d3ea79d5b223`, moving filtering event taps off the main thread and fixing the macOS 27.2 appearance redraw loop. `package-update.sh` packaged the production channel with the existing Developer ID and a stapled notarization ticket. Payload: `~/geraldine-releases/0.2.0-build109`; archive `Geraldine-0.2.0-109.zip`, 6,382,563 bytes, SHA-256 `dae0af281f5997fd0842713cd40a548f68d64b9e3b6e6eb3a4b747d7834c529b`.
+- **Installed then: 0.2.0 (109).** [PR #39](https://github.com/vinzcio/geraldine/pull/39) merged as `30f2a1441e9988f7e1870bb380c0d3ea79d5b223`, moving filtering event taps off the main thread and fixing the macOS 27.2 appearance redraw loop. `package-update.sh` packaged the production channel with the existing Developer ID and a stapled notarization ticket. Payload: `~/geraldine-releases/0.2.0-build109`; archive `Geraldine-0.2.0-109.zip`, 6,382,563 bytes, SHA-256 `dae0af281f5997fd0842713cd40a548f68d64b9e3b6e6eb3a4b747d7834c529b`.
 - Installed at 15:49Z over local build 107, preserving the bundle root. Installed and packaged CDHash match: `21ce0565329f8c6f238fbc6224a66de2079411e7`. Strict deep signature, stapler, and Gatekeeper checks pass (Notarized Developer ID). PID `30813` answers from `/Applications/Geraldine.app`; all nine doctor checks pass. Accessibility, Full Disk Access, launch at login, menu-bar-only, and the foreground app were preserved. The exact prior state was restored: Keep Awake on indefinitely with both assertions, Stay Active off with its one-minute delay preserved.
 - Runtime verification: all three filtering taps remained enabled; the process sample confirms `com.vincent.geraldine.event-taps` runs separately from the main thread. CPU measured 4.19 seconds over 45.01 seconds, or 9.31% of one core, with animation uncapped. The listen-only probe saw no mouse events, so physical trackpad/effort-selector acceptance remains unverified. The prior source verification was 592 tests, zero failures, 18 skipped; this shipping record does not claim a new test run. Compact install/runtime/doctor proof is retained beside the release payload in `verification/`.
 - **Not yet published.** At 15:47Z, `geraldine.hemisthia.com` still did not resolve (`curl` error 6); no DNS or server configuration was changed. Once DNS exists, run `deploy/updates/setup-update-host.sh --apply`, then `scripts/release/publish-update.sh --payload ~/geraldine-releases/0.2.0-build109`. Build 109 has the production feed configured, but update checks cannot succeed until the host is reachable.
@@ -110,6 +128,9 @@ kept byte-for-byte for their historical proof; they are not app source.
 - Tested on the Mac mini's current SDK, not the pinned 26.5: 674 XCTest cases
   with no failures (28 opt-in skips), the opt-in CLI, socket, and native-click
   tests, and the real 60-second timer against a stand-in Mac.
+- On the live Mac, Light, Dark, and Auto each took effect in under a second, and
+  Auto switched while macOS's log still said the user was not idle. Not seen yet:
+  a real sunrise or sunset switch, and a click in the live popover.
 
 ## Current state
 
