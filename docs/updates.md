@@ -162,5 +162,4 @@ state in the running app. Every later release arrives on its own.
   and was running as B at 04:48:51Z with Keep Awake still ending at 06:48:06Z.
   The installed app (PID 96486) was unchanged.
 
-  It passed again on 2026-12-16, on the build 146 payload before it was
-  published.
+  It passed again on the build 146 and 149 payloads before they were published.

@@ -55,9 +55,24 @@ kept byte-for-byte for their historical proof; they are not app source.
 - `GeraldineSupportFolderName` (Info.plist) exists only for the isolated update-test lane: it moves the control socket and chart history out of `Application Support/Geraldine`. Production bundles never set it.
 - Never publish a rehearsal payload (the publisher refuses one), and never reuse an archive name with different bytes (the publisher refuses that too).
 
+### Shipping status — 2026-12-17
+
+- **Current release: 0.2.0 (149)**, Keep Awake after a restart, from merge
+  `c42a8de`. On that commit 684 XCTest cases ran with no failures (28 opt-in
+  skips). `package-update.sh` notarized it on the Mac mini, and
+  `e2e-update-test.sh` passed on the payload before it was published. Payload:
+  `~/geraldine-releases/0.2.0-build149`; archive `Geraldine-0.2.0-149.zip`,
+  6,460,209 bytes, SHA-256
+  `cb1bb0e68dc6b92c80f0e123d15f635e5a40f966c183f9caac86ac7af1b052b0`.
+- The Mac mini updated itself from the public feed at 03:54:39Z, over build 146.
+  The installed CDHash `78b59de1a9ee31af9d90de7ef0230b5830cb2a35` matches the
+  release, Gatekeeper reports Notarized Developer ID, and all nine doctor checks
+  pass. Keep Awake and Stay Active carried over. Proof is beside the payload in
+  `verification/`.
+
 ### Shipping status — 2026-12-16
 
-- **Current release: 0.2.0 (146)**, the Mac appearance switch, from merge
+- **Released then: 0.2.0 (146)**, the Mac appearance switch, from merge
   `3aa8b0a`. On that commit 674 XCTest cases ran with no failures (28 opt-in
   skips). `package-update.sh` notarized it on the Mac mini, and
   `e2e-update-test.sh` passed on the payload before it was published. Payload:
@@ -146,6 +161,9 @@ kept byte-for-byte for their historical proof; they are not app source.
   Stay Active's idle stretch. After a restart Stay Active waits its normal delay.
 - macOS took up to 10 seconds to write the key to disk when measured, so a power
   cut right after a change can bring back the previous state.
+- Seen on the Mac mini after a real power cut: one second after Geraldine opened,
+  Keep Awake was on again with the same session. A restart that macOS itself
+  performs has only been simulated, with the quit event loginwindow sends.
 
 ## Current state
 
