@@ -57,8 +57,27 @@ kept byte-for-byte for their historical proof; they are not app source.
 
 ### Shipping status — 2026-12-17
 
-- **Current release: 0.2.0 (149)**, Keep Awake after a restart, from merge
-  `c42a8de`. On that commit 684 XCTest cases ran with no failures (28 opt-in
+- **Current release: 0.2.0 (153)**, the early start at login, from merge
+  `7317fb7`. On that code 707 XCTest cases ran with no failures (27 opt-in
+  skips; the helper and socket ones then passed in a separate run), and 23 Swift
+  Testing cases passed. `package-update.sh` notarized it on the Mac mini, and
+  `e2e-update-test.sh` passed on the payload before it was published. Payload:
+  `~/geraldine-releases/0.2.0-build153`; archive `Geraldine-0.2.0-153.zip`,
+  6,499,688 bytes, SHA-256
+  `83ecad68547dd6e858392ea3fb59386ce27f80302d31ef5fd5df7eebd82398e5`.
+- Installed on the Mac mini at 11:17:18Z over build 149 by copying the packaged
+  app, because two update checks in a row hit the failing connections described
+  under 2026-12-16. The installed CDHash
+  `dfb88964b96de6fed27c7ec26faaabf1bf6d2fb2` matches the release, Gatekeeper
+  reports Notarized Developer ID, and all nine doctor checks pass. Keep Awake,
+  Stay Active, settings, and widgets are unchanged. Proof is beside the payload
+  in `verification/`.
+- Copy an app into `/Applications` from the SSH session itself. macOS refuses
+  the same copy from a launchd job, and `rsync --delete` had already removed
+  files when it did: the installed app was broken for 90 seconds, until the copy
+  ran again over SSH.
+- **Released earlier that day: 0.2.0 (149)**, Keep Awake after a restart, from
+  merge `c42a8de`. On that commit 684 XCTest cases ran with no failures (28 opt-in
   skips). `package-update.sh` notarized it on the Mac mini, and
   `e2e-update-test.sh` passed on the payload before it was published. Payload:
   `~/geraldine-releases/0.2.0-build149`; archive `Geraldine-0.2.0-149.zip`,
@@ -144,8 +163,9 @@ kept byte-for-byte for their historical proof; they are not app source.
   with no failures (28 opt-in skips), the opt-in CLI, socket, and native-click
   tests, and the real 60-second timer against a stand-in Mac.
 - On the live Mac, Light, Dark, and Auto each took effect in under a second, and
-  Auto switched while macOS's log still said the user was not idle. Not seen yet:
-  a real sunrise or sunset switch, and a click in the live popover.
+  Auto switched while macOS's log still said the user was not idle. Since then
+  Auto has also switched at a real sunset, and clicks on Light and Auto in the
+  live app worked. Not seen yet: a sunrise.
 
 ## Keep Awake after a restart — 2026-12-17
 
@@ -162,8 +182,38 @@ kept byte-for-byte for their historical proof; they are not app source.
 - macOS took up to 10 seconds to write the key to disk when measured, so a power
   cut right after a change can bring back the previous state.
 - Seen on the Mac mini after a real power cut: one second after Geraldine opened,
-  Keep Awake was on again with the same session. A restart that macOS itself
-  performs has only been simulated, with the quit event loginwindow sends.
+  Keep Awake was on again with the same session. A restart from the Apple menu
+  kept the session too.
+
+## Early start at login — 2026-12-17
+
+- macOS opens login items only after the apps it reopens have finished
+  launching. Build 153 adds a launchd agent in the app bundle,
+  `com.vincent.geraldine.early-login`, that macOS wakes as soon as the desktop is
+  up (`com.apple.system.loginwindow.desktopUp`). It runs the bundled helper,
+  which opens Geraldine. `applicationDidFinishLaunching` turns Keep Awake on
+  before any other work.
+- Measured on the Mac mini from the desktop appearing to Keep Awake holding the
+  Mac: 18.6 seconds before, 1.3 seconds now. In the second start macOS opened the
+  login item itself after 13.1 seconds.
+- The login item stays, as the fallback and the only source of truth for
+  `launchAtLogin`. macOS later opens it too, which does nothing to the running
+  app.
+- The helper opens Geraldine with the mark macOS gives login items (`lgit`), so
+  no app loses focus. A login start may have no main window at all, so
+  `showMainWindow` can create one.
+- `SMAppService` answers `.notFound`, not `.notRegistered`, for an agent that was
+  never registered. Both mean "register it". `.requiresApproval` means someone
+  switched it off in System Settings: leave it off.
+- macOS ties the agent to the helper's signing identifier and team, not to one
+  build, so updates keep it working.
+- If someone removes Geraldine from Login Items in System Settings, the agent
+  opens it once more at the next login. That launch removes the agent and quits,
+  and keeps the saved Keep Awake session. Unit tests cover this; nobody has tried
+  it on a live Mac.
+- To see what the helper did: `/usr/bin/log show --last 1h --predicate
+  'subsystem == "com.vincent.geraldine" AND category == "early-login"'`. In zsh,
+  plain `log` is a different command.
 
 ## Current state
 

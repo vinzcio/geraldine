@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let state = AppState.shared
         // Before anything else, so the Mac is held awake as early as possible.
         state.resumeKeepAwake()
-        // A login start creates no window, so no window will report that none is visible.
+        // A login start may create no window, and then no window reports that none is visible.
         if launchedAsLoginItem { state.refreshMainWindowVisibility() }
         state.applyActivationPolicy()
         state.refreshPermissions()

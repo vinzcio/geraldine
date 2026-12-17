@@ -101,7 +101,7 @@ final class AppState: ObservableObject {
     }
 
     weak var mainWindow: NSWindow?
-    /// SwiftUI creates no window for an app that starts at login. This opens the first one on request.
+    /// Opens the main window when SwiftUI has not created one, which can happen when Geraldine starts at login.
     var openMainWindowScene: (() -> Void)?
     private var mainWindowRevealRequested = false
     private var windowVisibilityObservers: [NSObjectProtocol] = []

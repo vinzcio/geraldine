@@ -974,8 +974,10 @@ The real-subprocess regression test uses `posix_spawn` + `waitpid` because
 `Process.waitUntilExit` polls a run loop inside XCTest and adds about 60 ms,
 which would hide the real cost. The in-process test asserts p95 under 50 ms; the
 real-binary test asserts median under 50 ms and is skipped unless
-`GERALDINE_CLI_BINARY` points at a built helper. These are helper/transport
-fixture bounds, not a bound on full status against the actual app:
+`GERALDINE_CLI_BINARY` points at a built helper. Use `GeraldineCLI`: on a Mac's
+case-insensitive disk `<build>/geraldine` is the app, and the tests then open a
+second Geraldine. These are helper/transport fixture bounds, not a bound on full
+status against the actual app:
 
 ```bash
 GERALDINE_CLI_BINARY=<build>/GeraldineCLI \

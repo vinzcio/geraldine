@@ -151,15 +151,16 @@ state in the running app. Every later release arrives on its own.
   It copies the payload's app into an isolated lane (bundle ID
   `com.vincent.geraldine.updatetest`, Application Support folder named by the
   `GeraldineSupportFolderName` Info.plist key, loopback feed, throwaway key, no
-  URL scheme, Stay Active off), runs copy A, turns Keep Awake on through A's own
-  socket, and waits for A to install copy B by itself. It passes only if A
-  restarts as B with the same Keep Awake end time, the handoff is consumed, and
-  the installed Geraldine keeps its PID, Keep Awake, and Stay Active. It removes
-  everything it created outside `--work`.
+  URL scheme, no early-login agent, Stay Active off), runs copy A, turns Keep
+  Awake on through A's own socket, and waits for A to install copy B by itself.
+  It passes only if A restarts as B with the same Keep Awake end time, the
+  handoff is consumed, and the installed Geraldine keeps its PID, Keep Awake, and
+  Stay Active. It removes everything it created outside `--work`.
 
   2026-10-28 run on the Mac mini, from a rehearsal payload of this change:
   passed. A launched at 04:48:04Z, found, verified, and installed B by itself,
   and was running as B at 04:48:51Z with Keep Awake still ending at 06:48:06Z.
   The installed app (PID 96486) was unchanged.
 
-  It passed again on the build 146 and 149 payloads before they were published.
+  It passed again on the build 146, 149, and 153 payloads before they were
+  published.
