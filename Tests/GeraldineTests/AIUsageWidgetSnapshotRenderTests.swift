@@ -20,9 +20,7 @@ final class AIUsageWidgetSnapshotRenderTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_791_806_400)
         var observations: [String: [String]] = [:]
         for (name, fixture) in fixtures(now: now) {
-            let suite = "AIUsageWidgetSnapshotRenderTests.\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-            defer { defaults.removePersistentDomain(forName: suite) }
+            let defaults = TestDefaults.make()
             let monitor = AIUsageMonitor(defaults: defaults, now: { now }, userHome: home) { _, _ in fixture }
             defer { monitor.stop() }
             let identity = AIUsageIdentity(fixture.provider)

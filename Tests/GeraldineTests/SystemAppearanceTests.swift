@@ -201,9 +201,7 @@ final class SystemAppearanceTests: XCTestCase {
     }
 
     func testSavedLayoutGainsTheTileAboveKeepAwakeAndNothingElseMoves() throws {
-        let suite = "SystemAppearanceTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let saved = [WidgetItem(.cpu, .medium), WidgetItem(.battery, .small), WidgetItem(.keepAwake, .large),
                      WidgetItem(.calendar, .large), WidgetItem(.network, .large)]
         defaults.set(try JSONEncoder().encode(saved), forKey: "geraldine.widgetLayout.v3")

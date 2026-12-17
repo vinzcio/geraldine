@@ -168,9 +168,7 @@ final class AIUsageCodexCLITests: XCTestCase {
 
     @MainActor
     func testShownCodexTileAddsTheSiblingBesideIt() throws {
-        let suiteName = "AIUsageCodexLayout.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let layout = WidgetLayoutStore(defaults: defaults)
         layout.setShown(.aiUsage(.codex), true)
         layout.ensureAIUsageIdentities([
@@ -185,9 +183,7 @@ final class AIUsageCodexCLITests: XCTestCase {
 
     @MainActor
     func testHiddenDefaultTileKeepsTheSiblingHidden() throws {
-        let suiteName = "AIUsageCodexLayoutHidden.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let layout = WidgetLayoutStore(defaults: defaults)
         layout.ensureAIUsageIdentities([AIUsageIdentity(.codex, accountKey: "work")])
         let work = layout.items.first { $0.kind == .aiUsage(AIUsageIdentity(.codex, accountKey: "work")) }

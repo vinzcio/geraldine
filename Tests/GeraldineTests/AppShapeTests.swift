@@ -29,10 +29,9 @@ struct AppShapeTests {
     }
 
     private func withDefaults(_ values: [String: Any], check: (UserDefaults) -> Void) throws {
-        let name = "AppShapeTests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
-        defaults.setPersistentDomain(values, forName: name)
+        let suite = TestDefaults.newSuite()
+        let defaults = TestDefaults.open(suite)
+        defaults.setPersistentDomain(values, forName: suite)
         check(defaults)
     }
 }

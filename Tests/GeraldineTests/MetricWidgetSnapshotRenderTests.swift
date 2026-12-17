@@ -23,9 +23,7 @@ final class MetricWidgetSnapshotRenderTests: XCTestCase {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["RENDER_SNAPSHOTS"] == "1")
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
-        let suiteName = "MetricWidgetSnapshotRenderTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let monitor = SystemMonitor(defaults: defaults,
                                     historyStore: NullHistoryStore(),

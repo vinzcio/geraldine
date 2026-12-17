@@ -225,9 +225,7 @@ struct Neon2MenuBarPerfTests {
         }
         #expect(defaultProviders == [.codex, .claude, .cursor, .grok, .antigravity, .opencode, .pi, .muse])
 
-        let suite = "Neon2MenuBarPerfTests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let store = WidgetLayoutStore(defaults: defaults)
         store.replaceItems([
             WidgetItem(.keepAwake, .large, isShown: true),

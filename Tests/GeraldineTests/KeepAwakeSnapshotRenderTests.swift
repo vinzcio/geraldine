@@ -17,12 +17,10 @@ final class KeepAwakeSnapshotRenderTests: XCTestCase {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["RENDER_SNAPSHOTS"] == "1")
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
-        let suiteName = "KeepAwakeSnapshotRenderTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = TestDefaults.make()
         defaults.set(KeepAwakeDuration.twelveHours.rawValue, forKey: "keepAwake.defaultDuration")
         defaults.set(true, forKey: "keepAwake.simulateIdleActivity")
         defaults.set(2, forKey: "keepAwake.idleActivityDelayMinutes")
-        defer { defaults.removePersistentDomain(forName: suiteName) }
         let keepAwake = KeepAwakeController(defaults: defaults)
         defer { keepAwake.shutdown() }
 

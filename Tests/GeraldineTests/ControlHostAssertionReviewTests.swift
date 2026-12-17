@@ -53,9 +53,7 @@ final class AppReviewPowerAssertions {
 @MainActor
 final class ControlHostAssertionReviewTests: XCTestCase {
     func testActiveSettingsKeepSystemAssertionAndReacquireDisplayWithoutRestartingSession() async throws {
-        let suite = "ControlHostAssertionReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         defaults.set(true, forKey: "keepAwake.simulateIdleActivity")
         var pulses = 0
         let idle = IdleActivitySimulationService(
@@ -123,9 +121,7 @@ final class ControlHostAssertionReviewTests: XCTestCase {
             (kIOPMAssertionTypeNoIdleSleep as String, "Could not prevent system sleep."),
             (kIOPMAssertionTypePreventUserIdleDisplaySleep as String, "Could not prevent display sleep.")
         ] {
-            let suite = "ControlHostAssertionReviewTests.\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-            defer { defaults.removePersistentDomain(forName: suite) }
+            let defaults = TestDefaults.make()
             let assertions = AppReviewPowerAssertions()
             assertions.failingType = type
             let controller = KeepAwakeController(

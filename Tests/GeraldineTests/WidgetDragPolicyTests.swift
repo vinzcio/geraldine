@@ -197,15 +197,13 @@ final class WidgetDragPolicyTests: XCTestCase {
 /// until a drop, and Escape's revert restores the committed order.
 @MainActor
 final class WidgetLayoutStoreDragTests: XCTestCase {
-    private func makeStore() throws -> (WidgetLayoutStore, UserDefaults, String) {
-        let suiteName = "WidgetLayoutStoreDragTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        return (WidgetLayoutStore(defaults: defaults), defaults, suiteName)
+    private func makeStore() -> (WidgetLayoutStore, UserDefaults) {
+        let defaults = TestDefaults.make()
+        return (WidgetLayoutStore(defaults: defaults), defaults)
     }
 
     func testRevertStagedChangesRestoresCommittedOrder() throws {
-        let (store, defaults, suiteName) = try makeStore()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (store, _) = makeStore()
         let original = store.items.map(\.kind)
 
         store.stageMove(.metric(.cpu), toIndexOf: .metric(.temperature))
@@ -218,8 +216,7 @@ final class WidgetLayoutStoreDragTests: XCTestCase {
     }
 
     func testPersistNowCommitsStagedOrderAndRevertBecomesNoOp() throws {
-        let (store, defaults, suiteName) = try makeStore()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (store, defaults) = makeStore()
 
         store.stageMove(.metric(.cpu), toIndexOf: .metric(.temperature))
         let staged = store.items.map(\.kind)
@@ -235,8 +232,7 @@ final class WidgetLayoutStoreDragTests: XCTestCase {
     }
 
     func testSetSizeAppliesOnlyToResizableKinds() throws {
-        let (store, defaults, suiteName) = try makeStore()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (store, _) = makeStore()
 
         store.setSize(.metric(.cpu), .large)
         XCTAssertEqual(store.items.first { $0.kind == .metric(.cpu) }?.size, .large)
@@ -247,8 +243,7 @@ final class WidgetLayoutStoreDragTests: XCTestCase {
     }
 
     func testMoveToFrontDrivesTheMenuBar() throws {
-        let (store, defaults, suiteName) = try makeStore()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (store, _) = makeStore()
 
         store.moveToFront(.metric(.network))
         XCTAssertEqual(store.items.first?.kind, .metric(.network))

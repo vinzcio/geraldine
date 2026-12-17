@@ -80,10 +80,9 @@ final class AppUpdateModelTests: XCTestCase {
 
     // MARK: - Relaunch handoff
 
-    private func makeStore() -> (AppUpdateRelaunchHandoffStore, UserDefaults, () -> Void) {
-        let suite = "AppUpdateModelTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        return (AppUpdateRelaunchHandoffStore(defaults: defaults), defaults, { defaults.removePersistentDomain(forName: suite) })
+    private func makeStore() -> (AppUpdateRelaunchHandoffStore, UserDefaults) {
+        let defaults = TestDefaults.make()
+        return (AppUpdateRelaunchHandoffStore(defaults: defaults), defaults)
     }
 
     private func handoff(createdAt: Date, bootTime: Date?) -> AppUpdateRelaunchHandoff {
@@ -104,8 +103,7 @@ final class AppUpdateModelTests: XCTestCase {
     }
 
     func testHandoffIsReadOnceByTheLaunchThatFollowsOnTheSameBoot() {
-        let (store, defaults, cleanup) = makeStore()
-        defer { cleanup() }
+        let (store, defaults) = makeStore()
         let boot = Date(timeIntervalSince1970: 900_000)
         let written = handoff(createdAt: Date(timeIntervalSince1970: 1_000_000), bootTime: boot)
         store.save(written)
@@ -117,8 +115,7 @@ final class AppUpdateModelTests: XCTestCase {
     }
 
     func testStaleRebootedOrUnbootedHandoffsAreDiscarded() {
-        let (store, defaults, cleanup) = makeStore()
-        defer { cleanup() }
+        let (store, defaults) = makeStore()
         let boot = Date(timeIntervalSince1970: 900_000)
         let created = Date(timeIntervalSince1970: 1_000_000)
         let cases: [(handoff: AppUpdateRelaunchHandoff, now: Date, boot: Date?)] = [
@@ -136,8 +133,7 @@ final class AppUpdateModelTests: XCTestCase {
     }
 
     func testUnreadableOrFutureFormatHandoffsAreRemoved() throws {
-        let (store, defaults, cleanup) = makeStore()
-        defer { cleanup() }
+        let (store, defaults) = makeStore()
         let boot = Date(timeIntervalSince1970: 900_000)
         defaults.set(Data("not json".utf8), forKey: AppUpdateRelaunchHandoffStore.defaultsKey)
         XCTAssertNil(store.consume(now: Date(timeIntervalSince1970: 1_000_000), bootTime: boot))

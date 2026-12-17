@@ -22,9 +22,7 @@ final class WidgetLayoutMigrationTests: XCTestCase {
     }
 
     func testInitializerMigratesV2ToV3AndCurrentLayoutTakesPrecedence() throws {
-        let suiteName = "WidgetLayoutMigrationTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let v2 = [
             WidgetItem(.temperature, .small),
@@ -55,9 +53,7 @@ final class WidgetLayoutMigrationTests: XCTestCase {
         XCTAssertEqual(reloaded.items.first { $0.kind == .keepAwake }?.size, .small)
     }
     func testGPUOptionIsAddedWithoutChangingSavedLayoutAndCanDriveMenuBar() throws {
-        let suiteName = "GPUWidgetLayoutTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let existing = [WidgetItem(.cpu, .small), WidgetItem(.memory, .medium)]
         defaults.set(try JSONEncoder().encode(existing), forKey: "geraldine.widgetLayout.v3")
         let layout = WidgetLayoutStore(defaults: defaults)

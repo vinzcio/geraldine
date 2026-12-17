@@ -81,9 +81,7 @@ final class MonitorHistoryStoreTests: XCTestCase {
 
     @MainActor
     func testLegacyNetworkDefaultsMigrateWithoutSessionID() throws {
-        let suiteName = "MonitorHistoryStoreTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let now: TimeInterval = 200_000
         let legacyJSON = """
         [
@@ -241,9 +239,7 @@ final class MonitorHistoryStoreTests: XCTestCase {
 
     @MainActor
     func testFailedCheckpointBacksOffButExplicitFlushStillAttempts() throws {
-        let suiteName = "MonitorHistoryStoreTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let launchTime: TimeInterval = 400_000
         defaults.set(legacyNetworkData(timestamp: launchTime - 1),
                      forKey: "geraldine.networkHistory.v1")
@@ -272,9 +268,7 @@ final class MonitorHistoryStoreTests: XCTestCase {
 
     @MainActor
     func testSuccessfulRetryRemovesLegacyDefaultsAfterInitialMigrationFailure() throws {
-        let suiteName = "MonitorHistoryStoreTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let timestamp: TimeInterval = 500_000
         defaults.set(legacyNetworkData(timestamp: timestamp - 1),
                      forKey: "geraldine.networkHistory.v1")

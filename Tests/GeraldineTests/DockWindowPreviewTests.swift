@@ -587,9 +587,7 @@ final class DockWindowPreviewSessionTests: XCTestCase {
     }
 
     func testPreviewPreferenceDefaultsOffIndependentlyOfClickActions() throws {
-        let suite = "DockWindowPreviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         defaults.set(true, forKey: "powerTools.dock.actionsEnabled")
         let controller = PowerToolsController(defaults: defaults)
         XCTAssertFalse(controller.dockWindowPreviewsEnabled)
@@ -597,9 +595,7 @@ final class DockWindowPreviewSessionTests: XCTestCase {
     }
 
     func testSavedPreviewPreferenceDoesNotEnableClickActions() throws {
-        let suite = "DockWindowPreviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         defaults.set(true, forKey: "powerTools.dock.windowPreviewsEnabled")
         let controller = PowerToolsController(defaults: defaults)
         XCTAssertTrue(controller.dockWindowPreviewsEnabled)

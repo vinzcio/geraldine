@@ -10,9 +10,7 @@ final class MonitorRenderingReviewTests: XCTestCase {
     }
 
     func testDemandReconciliationReadsCommittedLayoutAndNewBatteryValue() async throws {
-        let suite = "MonitorRenderingReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     performInitialRefresh: false, readDisplaysAsleep: { false })
         let layout = WidgetLayoutStore(defaults: defaults)
@@ -45,9 +43,7 @@ final class MonitorRenderingReviewTests: XCTestCase {
     }
 
     func testSelectedThermalCadenceDoesNotCreateFalseChartGaps() throws {
-        let suite = "MonitorRenderingReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     now: { Date(timeIntervalSinceReferenceDate: 100) },
                                     performInitialRefresh: false, readDisplaysAsleep: { false })
@@ -66,9 +62,7 @@ final class MonitorRenderingReviewTests: XCTestCase {
     }
 
     func testDragCommitReconcilesDemandAfterStagedReconciliationHasFinished() async throws {
-        let suite = "MonitorRenderingReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     performInitialRefresh: false, readDisplaysAsleep: { false })
         let layout = WidgetLayoutStore(defaults: defaults)
@@ -98,9 +92,7 @@ final class MonitorRenderingReviewTests: XCTestCase {
     }
 
     func testCancelledDragPreservesCommittedDemandAndRestoresPopoverOrder() async throws {
-        let suite = "MonitorRenderingReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     performInitialRefresh: false, readDisplaysAsleep: { false })
         let layout = WidgetLayoutStore(defaults: defaults)
@@ -129,9 +121,7 @@ final class MonitorRenderingReviewTests: XCTestCase {
     }
 
     func testMonitorStartPreservesCallerIntervalWithoutAChangedMinimum() throws {
-        let suite = "MonitorRenderingReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     performInitialRefresh: false, readDisplaysAsleep: { true })
         defer { monitor.stop() }
@@ -143,9 +133,7 @@ final class MonitorRenderingReviewTests: XCTestCase {
     }
 
     func testCachedStatsDistinguishNeverSampledAndSleepWithoutHardwareRefresh() async throws {
-        let suite = "MonitorRenderingReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     performInitialRefresh: false, readDisplaysAsleep: { false })
         let host = ControlHost(defaults: defaults, monitor: { monitor })

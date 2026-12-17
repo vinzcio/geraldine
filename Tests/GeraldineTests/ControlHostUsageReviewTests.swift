@@ -21,13 +21,9 @@ final class ControlHostUsageReviewTests: XCTestCase {
     }
 
     func testConcurrentRefreshRequestsReturnCacheBeforeProviderCompletes() async throws {
-        let suite = "ControlHostUsageReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = TestDefaults.make()
         let home = try AppReviewFixtureRoot.create()
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: home)
-        }
+        defer { try? FileManager.default.removeItem(at: home) }
         let gate = RefreshGate()
         let usage = AIUsageMonitor(defaults: defaults, userHome: home, fetchUsage: { identity, _ in
             await gate.wait()

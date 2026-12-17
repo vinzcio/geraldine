@@ -162,9 +162,7 @@ final class AIUsageClaudeCLITests: XCTestCase {
 
     @MainActor
     func testShownClaudeTileAddsTheSiblingBesideIt() throws {
-        let suiteName = "AIUsageClaudeLayout.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let layout = WidgetLayoutStore(defaults: defaults)
         layout.setShown(.aiUsage(.claude), true)
         layout.setSize(.aiUsage(.claude), .medium)

@@ -631,9 +631,7 @@ final class Neon4AgentControlPerfTests: XCTestCase {
 
     @MainActor
     func testSingleMetricStatsMatchStatsAllInJSONAndText() async throws {
-        let suite = "Neon4StatsParity.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         let monitor = SystemMonitor(defaults: defaults, historyStore: NoHistory(),
                                     performInitialRefresh: false, readDisplaysAsleep: { false })
         monitor.cpuUsage = 0.425

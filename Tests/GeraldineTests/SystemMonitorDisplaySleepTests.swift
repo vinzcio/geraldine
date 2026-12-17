@@ -168,9 +168,7 @@ final class SystemMonitorDisplaySleepTests: XCTestCase {
         readDisplaysAsleep: @escaping () -> Bool?,
         center: NotificationCenter = NotificationCenter()
     ) throws -> SystemMonitor {
-        let suite = "SystemMonitorDisplaySleepTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         return SystemMonitor(
             defaults: defaults, historyStore: NoHistory(),
             now: { Date(timeIntervalSinceReferenceDate: 100) },

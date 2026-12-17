@@ -5,9 +5,7 @@ import GeraldineControl
 @MainActor
 final class ControlHostAppReviewTests: XCTestCase {
     func testSettingsRequestPersistsAndRefreshesTheInjectedIdleController() async throws {
-        let suite = "ControlHostAppReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
         defaults.set(true, forKey: "keepAwake.simulateIdleActivity")
         var pulses = 0
         let idle = IdleActivitySimulationService(
@@ -47,9 +45,8 @@ final class ControlHostAppReviewTests: XCTestCase {
     }
 
     func testMalformedRequestsNeverResolveControllersOrSampleProcesses() async throws {
-        let suite = "ControlHostAppReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = TestDefaults.newSuite()
+        let defaults = TestDefaults.open(suite)
         // Even a validation regression cannot create a real assertion here.
         defaults.set(true, forKey: "keepAwake.deactivateOnBattery")
         let assertions = AppReviewPowerAssertions()

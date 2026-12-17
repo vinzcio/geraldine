@@ -4,9 +4,7 @@ import XCTest
 @MainActor
 final class KeepAwakeControllerTests: XCTestCase {
     func testLegacyIdleActivityDelaysAreRepairedToSupportedOptions() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let cases = [
             (stored: Int.min, expected: 1),
@@ -33,9 +31,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testActiveDurationIsOwnedByRunningSessionRatherThanNextDefault() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let controller = KeepAwakeController(defaults: defaults)
         defer { controller.shutdown() }
 
@@ -51,9 +47,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testSelectingDurationRestartsTheCurrentSessionAtThatDuration() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let controller = KeepAwakeController(defaults: defaults)
         defer { controller.shutdown() }
 
@@ -73,9 +67,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testURLDurationOverrideReportsTheMatchingActiveHoneycombOption() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let controller = KeepAwakeController(defaults: defaults)
         defer { controller.shutdown() }
 
@@ -91,9 +83,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testBatteryPolicyAllowsACAndAllowsBatteryWhenDisabled() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         var onBattery = false
         let controller = KeepAwakeController(
             defaults: defaults,
@@ -120,17 +110,13 @@ final class KeepAwakeControllerTests: XCTestCase {
             recognized: Bool? = nil,
             action: (KeepAwakeController) -> Bool?
         ) {
-            let suiteName = "KeepAwakeControllerTests.\(name).\(UUID().uuidString)"
-            let defaults = UserDefaults(suiteName: suiteName)!
+            let defaults = TestDefaults.make()
             defaults.set(true, forKey: "keepAwake.deactivateOnBattery")
             let controller = KeepAwakeController(
                 defaults: defaults,
                 currentPowerSourceIsBattery: { true }
             )
-            defer {
-                controller.shutdown()
-                defaults.removePersistentDomain(forName: suiteName)
-            }
+            defer { controller.shutdown() }
 
             let result = action(controller)
             if let recognized {
@@ -174,9 +160,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testBatteryPolicyEndsAReplacementSessionAndLaterAllowedActivationRecovers() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         defaults.set(true, forKey: "keepAwake.deactivateOnBattery")
         var onBattery = false
         let controller = KeepAwakeController(
@@ -202,9 +186,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testEnablingBatteryPolicyStillDeactivatesAnExistingBatterySession() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         var onBattery = false
         let controller = KeepAwakeController(
             defaults: defaults,
@@ -222,9 +204,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testStaleExpirationCannotDeactivateAReplacementSession() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         let controller = KeepAwakeController(defaults: defaults)
         defer { controller.shutdown() }
 
@@ -245,9 +225,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testStaleExpirationCannotClearABatteryPolicyRefusal() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         defaults.set(true, forKey: "keepAwake.deactivateOnBattery")
         var onBattery = false
         let controller = KeepAwakeController(
@@ -271,9 +249,7 @@ final class KeepAwakeControllerTests: XCTestCase {
     }
 
     func testIdleActivitySnapshotsPublishSynchronouslyInSourceOrder() {
-        let suiteName = "KeepAwakeControllerTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
         var pulseSucceeds = true
         let simulator = IdleActivitySimulationService(
             idleDelay: 1,

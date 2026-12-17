@@ -19,12 +19,6 @@ private actor UsageGate {
 
 @MainActor
 final class AIUsageBackgroundTests: XCTestCase {
-    private func defaults() -> UserDefaults {
-        let name = "UsageBackgroundTests." + UUID().uuidString
-        let defaults = UserDefaults(suiteName: name)!
-        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
-        return defaults
-    }
     private func until(_ condition: () async -> Bool) async {
         for _ in 0..<300 {
             if await condition() { return }
@@ -40,7 +34,7 @@ final class AIUsageBackgroundTests: XCTestCase {
         let gate = UsageGate(), slow = AIUsageIdentity(.claude), fast = AIUsageIdentity(.codex)
         let sibling = AIUsageIdentity(.claude, accountKey: "work")
         var now = Date(timeIntervalSince1970: 1000)
-        let monitor = AIUsageMonitor(defaults: defaults(), now: { now }, userHome: home()) { id, _ in await gate.fetch(id) }
+        let monitor = AIUsageMonitor(defaults: TestDefaults.make(), now: { now }, userHome: home()) { id, _ in await gate.fetch(id) }
         defer { monitor.stop() }
         monitor.connect(slow)
         await until { await gate.count(slow) == 1 }
@@ -68,7 +62,7 @@ final class AIUsageBackgroundTests: XCTestCase {
     }
 
     func testAllProvidersAndSiblingCachesAreAvailableBeforeAnyRefreshOnRelaunch() async {
-        let defaults = defaults(), date = Date(timeIntervalSince1970: 1000)
+        let defaults = TestDefaults.make(), date = Date(timeIntervalSince1970: 1000)
         let ids = AICodingProvider.allCases.map { AIUsageIdentity($0) } + [AIUsageIdentity(.codex, accountKey: "work")]
         let first = AIUsageMonitor(defaults: defaults, now: { date }, userHome: home()) { id, now in
             AIUsageSnapshot(provider: id.provider, status: .ready, plan: nil,
@@ -89,7 +83,7 @@ final class AIUsageBackgroundTests: XCTestCase {
 
     func testDisconnectAndStopRejectLateResultsWithoutOverlappingReconnect() async {
         let gate = UsageGate(), id = AIUsageIdentity(.cursor)
-        let monitor = AIUsageMonitor(defaults: defaults(), userHome: home()) { id, _ in await gate.fetch(id) }
+        let monitor = AIUsageMonitor(defaults: TestDefaults.make(), userHome: home()) { id, _ in await gate.fetch(id) }
         monitor.connect(id)
         await until { await gate.count(id) == 1 }
         monitor.disconnect(id)
@@ -122,7 +116,7 @@ final class AIUsageBackgroundTests: XCTestCase {
             func release() { price?.resume(throwing: HistoryReadError.invalid); slow?.resume(throwing: HistoryReadError.invalid) }
             var ready: Bool { price != nil && slow != nil }
         }
-        let gate = HistoryGate(), defaults = defaults()
+        let gate = HistoryGate(), defaults = TestDefaults.make()
         let monitor = AIUsageHistoryMonitor(defaults: defaults, readHistory: { id, _ in try await gate.read(id) }, fetchPrices: { try await gate.prices() })
         let ids = AICodingProvider.allCases.map { AIUsageIdentity($0) }
         monitor.start()
@@ -139,7 +133,7 @@ final class AIUsageBackgroundTests: XCTestCase {
     }
 
     func testHistoryStalenessUsesEachLoginAndFailureKeepsOriginalAge() async {
-        let defaults = defaults(), id = AIUsageIdentity(.muse)
+        let defaults = TestDefaults.make(), id = AIUsageIdentity(.muse)
         var now = Date(timeIntervalSince1970: 1000)
         actor Reader {
             var calls = 0
@@ -166,7 +160,7 @@ final class AIUsageBackgroundTests: XCTestCase {
     }
 
     func testRelaunchDoesNotRestoreQuotaWindowsAfterTheirReset() async {
-        let defaults = defaults(), date = Date(timeIntervalSince1970: 1000), id = AIUsageIdentity(.codex)
+        let defaults = TestDefaults.make(), date = Date(timeIntervalSince1970: 1000), id = AIUsageIdentity(.codex)
         let first = AIUsageMonitor(defaults: defaults, now: { date }, userHome: home()) { id, now in
             AIUsageSnapshot(provider: id.provider, status: .ready, plan: nil,
                             windows: [.init(id: "test", title: "Weekly", usedPercent: 25, resetsAt: now.addingTimeInterval(60))],
@@ -193,7 +187,7 @@ final class AIUsageBackgroundTests: XCTestCase {
             func release() { pending?.resume(returning: Data(#"{"fixture":{"input_cost_per_token":0.1,"output_cost_per_token":0.2}}"#.utf8)) }
         }
         let gate = PriceGate(), id = AIUsageIdentity(.opencode)
-        let monitor = AIUsageHistoryMonitor(defaults: defaults(), readHistory: { _, _ in
+        let monitor = AIUsageHistoryMonitor(defaults: TestDefaults.make(), readHistory: { _, _ in
             AIHistoryRead(records: [.init(model: "fixture", date: .now, tokens: .init(input: 10))], source: "fixture")
         }, fetchPrices: { try await gate.prices() })
         monitor.refresh(id)
