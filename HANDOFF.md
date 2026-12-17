@@ -1,6 +1,6 @@
 # Geraldine development handoff
 
-**Updated:** 2026-12-16
+**Updated:** 2026-12-17
 
 Geraldine is a local-only macOS utility. It has no account system, backend, or cross-device sync, and clipboard history must not be reintroduced. Published builds update themselves from `geraldine.hemisthia.com` ([`docs/updates.md`](docs/updates.md)); that check is the only request Geraldine makes on its own. Preferences and app state remain on this Mac in `UserDefaults` and Application Support. Preserve unrelated user work and the existing opt-in Dock window-preview behavior.
 
@@ -131,6 +131,21 @@ kept byte-for-byte for their historical proof; they are not app source.
 - On the live Mac, Light, Dark, and Auto each took effect in under a second, and
   Auto switched while macOS's log still said the user was not idle. Not seen yet:
   a real sunrise or sunset switch, and a click in the live popover.
+
+## Keep Awake after a restart — 2026-12-17
+
+- `KeepAwakeController` saves the running session's start and end in
+  `keepAwake.session` whenever they change, and clears the key when the session
+  ends. A launch that finds one continues it, or drops it if its time is up or
+  the battery policy refuses.
+- Quitting Geraldine ends the session, so the post-install step below still
+  applies. Only a quit macOS sends to log out, restart, or shut down keeps it.
+  That reason is readable in `applicationShouldTerminate`; by
+  `applicationWillTerminate` the event is gone.
+- An update's `appUpdate.relaunchHandoff` goes first, because it also carries
+  Stay Active's idle stretch. After a restart Stay Active waits its normal delay.
+- macOS took up to 10 seconds to write the key to disk when measured, so a power
+  cut right after a change can bring back the previous state.
 
 ## Current state
 

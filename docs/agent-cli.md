@@ -315,6 +315,9 @@ geraldine awake toggle [--json]
 - `awake off` takes no duration and releases the assertions.
 - `awake toggle` deactivates an active session, otherwise activates with the
   requested or default duration.
+- A running session comes back, with the same end time, when Geraldine next
+  opens after a power cut, restart, logout, or crash. `awake off`, running out
+  of time, and quitting Geraldine end it.
 - If the app refuses to activate, the command returns `ok: false`, exit `1`,
   and the controller's error. A failure here means the controller could not
   start the session, for example because macOS refused an assertion.

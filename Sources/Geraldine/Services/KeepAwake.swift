@@ -31,7 +31,7 @@ enum KeepAwakeDuration: String, CaseIterable, Identifiable {
     }
 }
 
-/// A running Keep Awake session carried across an update relaunch.
+/// A running Keep Awake session carried across a relaunch.
 struct KeepAwakeSessionHandoff: Codable, Equatable {
     var activeSince: Date
     var activeUntil: Date?
@@ -49,12 +49,14 @@ final class KeepAwakeController: ObservableObject {
         static let pauseWhenScreenLocked = "keepAwake.pauseWhenScreenLocked"
         static let simulateIdleActivity = "keepAwake.simulateIdleActivity"
         static let idleActivityDelayMinutes = "keepAwake.idleActivityDelayMinutes"
+        /// The running session's start and end; absent while Keep Awake is off.
+        static let session = "keepAwake.session"
     }
 
     @Published private(set) var isActive = false
     @Published private(set) var isPaused = false
     @Published private(set) var pauseReason: String?
-    @Published private(set) var activeUntil: Date?
+    @Published private(set) var activeUntil: Date? { didSet { saveSession() } }
     @Published private(set) var remaining: TimeInterval?
     @Published private(set) var lastError: String?
     @Published private(set) var idleActivityPhase: IdleActivitySimulationPhase = .off
@@ -103,7 +105,8 @@ final class KeepAwakeController: ObservableObject {
     private let idleActivitySimulator: IdleActivitySimulationService
     private let createPowerAssertion: @MainActor (CFString, IOPMAssertionLevel, CFString, inout IOPMAssertionID) -> IOReturn
     private let releasePowerAssertion: @MainActor (IOPMAssertionID) -> IOReturn
-    private var activeSince: Date?
+    private var activeSince: Date? { didSet { saveSession() } }
+    private var savesSession = true
     private var idleAssertion: IOPMAssertionID = 0
     private var displayAssertion: IOPMAssertionID = 0
     private var expirationTimer: Timer?
@@ -252,6 +255,28 @@ final class KeepAwakeController: ObservableObject {
         return true
     }
 
+    /// Continues a session that a power cut, restart, or crash cut short. Turning Keep Awake off,
+    /// running out of time, and quitting Geraldine clear the saved session, so those stay off.
+    @discardableResult
+    func resumeInterruptedSession(now: Date = Date(),
+                                  sessionIsOnConsole: Bool = KeepAwakeController.currentSessionIsOnConsole()) -> Bool {
+        guard !isActive, let saved = defaults.dictionary(forKey: DefaultsKey.session) as? [String: Date],
+              let since = saved["since"] else { return false }
+        // `wasPaused` leaves pausing to the screen-lock policy and starts Stay Active on its normal delay.
+        let session = KeepAwakeSessionHandoff(activeSince: since, activeUntil: saved["until"], wasPaused: true)
+        if resume(session, now: now, sessionIsOnConsole: sessionIsOnConsole) { return true }
+        defaults.removeObject(forKey: DefaultsKey.session)
+        return false
+    }
+
+    private func saveSession() {
+        guard savesSession else { return }
+        guard let activeSince else { return defaults.removeObject(forKey: DefaultsKey.session) }
+        var session = ["since": activeSince]
+        session["until"] = activeUntil
+        defaults.set(session, forKey: DefaultsKey.session)
+    }
+
     private func startSession(since: Date, until: Date?, paused: Bool) {
         lastError = nil
         isActive = true
@@ -286,7 +311,9 @@ final class KeepAwakeController: ObservableObject {
 
     func toggle() { isActive ? deactivate() : activateDefault() }
 
-    func shutdown() {
+    /// `keepingSession` leaves the session saved for the next launch instead of ending it with the app.
+    func shutdown(keepingSession: Bool = false) {
+        savesSession = !keepingSession
         deactivate()
         idleActivitySimulator.stop()
         if let powerSourceRunLoopSource {
