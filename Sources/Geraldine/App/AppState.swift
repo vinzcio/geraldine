@@ -180,9 +180,10 @@ final class AppState: ObservableObject {
 
     // MARK: - Updates
 
-    func resumeAfterUpdateRelaunch() {
-        guard let session = updates.consumeRelaunchHandoff()?.keepAwake else { return }
-        keepAwake.resume(session)
+    /// An update hands its session over; a power cut, restart, or crash leaves it saved.
+    func resumeKeepAwake() {
+        if let session = updates.consumeRelaunchHandoff()?.keepAwake { keepAwake.resume(session) }
+        keepAwake.resumeInterruptedSession()
     }
 
     func startUpdates() {

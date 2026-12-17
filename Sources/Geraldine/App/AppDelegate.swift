@@ -2,6 +2,8 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController?
+    /// macOS is quitting Geraldine to log out, restart, or shut down; the user did not quit it.
+    private(set) var isLogoutOrRestart = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // The bundle starts as an agent so menu-bar-only never flashes a Dock icon.
@@ -12,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let state = AppState.shared
         state.applyActivationPolicy()
         state.refreshFullDiskAccess()
-        state.resumeAfterUpdateRelaunch()
+        state.resumeKeepAwake()
         state.monitor.start()
         state.network.start()
         state.devices.start()
@@ -64,13 +66,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Closing the full window hides it; Quit is the explicit way to end Geraldine.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// Quit and ⌘Q give no reason. The event is already gone by `applicationWillTerminate`.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.typeCodeValue
+        isLogoutOrRestart = [kAEReallyLogOut, kAERestart, kAEShutDown].contains { OSType($0) == reason }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         ControlHost.shared.stop()
         let state = AppState.shared
         state.updates.stop()
         state.monitor.stop()
         state.monitor.flushHistory()
-        state.keepAwake.shutdown()
+        state.keepAwake.shutdown(keepingSession: isLogoutOrRestart)
         state.appearance.stop()
         state.powerTools.stop()
         state.aiUsage.stop()
