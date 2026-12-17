@@ -39,8 +39,12 @@ enum AppShape: String, CaseIterable, Identifiable {
 }
 
 enum MainWindowRevealPolicy {
-    static func shouldHideRestoredWindow(shape: AppShape, userRequested: Bool) -> Bool {
-        shape == .menuBarOnly && !userRequested
+    static func shouldHideRestoredWindow(
+        shape: AppShape,
+        userRequested: Bool,
+        launchedAsLoginItem: Bool = false
+    ) -> Bool {
+        !userRequested && (shape == .menuBarOnly || launchedAsLoginItem)
     }
 }
 
@@ -48,7 +52,7 @@ enum MainWindowRevealPolicy {
 final class AppState: ObservableObject {
     static let shared = AppState()
 
-    let monitor = SystemMonitor()
+    let monitor = SystemMonitor(performInitialRefresh: false)
     let network = NetworkMonitor()
     let devices = DeviceMonitor()
     let layout = WidgetLayoutStore()
@@ -72,8 +76,8 @@ final class AppState: ObservableObject {
             navigationDirection = newSelection.navigationIndex >= oldSelection.navigationIndex ? 1 : -1
         }
     }
-    @Published private(set) var hasFullDiskAccess = Permissions.hasFullDiskAccess()
-    @Published private(set) var hasAccessibility = Permissions.hasAccessibilityAccess()
+    @Published private(set) var hasFullDiskAccess = false
+    @Published private(set) var hasAccessibility = false
     @Published private(set) var mainWindowVisible = true
     /// Window exists on screen (regardless of occlusion); false unmounts the shell.
     @Published private(set) var mainWindowPresented = true
@@ -101,7 +105,10 @@ final class AppState: ObservableObject {
     }
 
     weak var mainWindow: NSWindow?
+    /// Opens the SwiftUI main window scene when login-item startup left no window created yet.
+    var openMainWindowScene: (() -> Void)?
     private var mainWindowRevealRequested = false
+    private var launchedAsLoginItem = false
     private var windowVisibilityObservers: [NSObjectProtocol] = []
     private var windowVisibilityCancellable: AnyCancellable?
     private var aiUsageAccountsCancellable: AnyCancellable?
@@ -148,9 +155,17 @@ final class AppState: ObservableObject {
         refreshMainWindowVisibility()
     }
 
+    func noteLaunchedAsLoginItem() {
+        launchedAsLoginItem = true
+        hideInitialWindowIfNeeded()
+        refreshMainWindowVisibility()
+    }
+
     func hideInitialWindowIfNeeded() {
         guard let window = mainWindow,
-              MainWindowRevealPolicy.shouldHideRestoredWindow(shape: appShape, userRequested: mainWindowRevealRequested) else {
+              MainWindowRevealPolicy.shouldHideRestoredWindow(
+                  shape: appShape, userRequested: mainWindowRevealRequested, launchedAsLoginItem: launchedAsLoginItem
+              ) else {
             return
         }
         window.orderOut(nil)
@@ -161,7 +176,11 @@ final class AppState: ObservableObject {
         mainWindowRevealRequested = true
         applyActivationPolicy()
         NSApp.activate(ignoringOtherApps: true)
-        mainWindow?.makeKeyAndOrderFront(nil)
+        if let mainWindow {
+            mainWindow.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindowScene?()
+        }
         refreshMainWindowVisibility()
     }
 
@@ -268,7 +287,9 @@ final class AppState: ObservableObject {
             mainWindowPresented = false
             return
         }
-        if MainWindowRevealPolicy.shouldHideRestoredWindow(shape: appShape, userRequested: mainWindowRevealRequested) {
+        if MainWindowRevealPolicy.shouldHideRestoredWindow(
+            shape: appShape, userRequested: mainWindowRevealRequested, launchedAsLoginItem: launchedAsLoginItem
+        ) {
             if mainWindow.isVisible { mainWindow.orderOut(nil) }
             if mainWindowPresented { mainWindowPresented = false }
             mainWindowVisible = false

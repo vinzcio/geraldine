@@ -5,8 +5,10 @@ import SwiftUI
 struct GeraldineApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var state = AppState.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        let _ = { state.openMainWindowScene = { [openWindow] in openWindow(id: "main") } }()
         Window("Geraldine", id: "main") {
             RootView()
                 .environmentObject(state)

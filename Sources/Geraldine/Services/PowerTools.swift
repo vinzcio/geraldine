@@ -207,8 +207,8 @@ private enum PowerToolKeys {
 
 @MainActor
 final class PowerToolsController: ObservableObject {
-    @Published private(set) var accessibilityTrusted = Permissions.hasAccessibilityAccess()
-    @Published private(set) var screenRecordingTrusted = Permissions.hasScreenRecordingAccess()
+    @Published private(set) var accessibilityTrusted = false
+    @Published private(set) var screenRecordingTrusted = false
     @Published private(set) var runningActionID: String?
     @Published private(set) var lastResult: PowerToolResult?
 

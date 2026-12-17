@@ -4,6 +4,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController?
     /// macOS is quitting Geraldine to log out, restart, or shut down; the user did not quit it.
     private(set) var isLogoutOrRestart = false
+    /// Aborting an unauthorized login-item launch must not touch the saved Keep Awake session.
+    private(set) var preservesKeepAwakeSessionOnTerminate = false
+    private var didStartServices = false
+
+    /// True when an Apple Event carries the `lgit` (`keyAELaunchedAsLogInItem`) mark
+    /// macOS attaches to login-item launches (`oapp`) and reopens (`rapp`).
+    static func isLoginItemAppleEvent(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let prop = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData)) else { return false }
+        let mark = OSType(keyAELaunchedAsLogInItem)
+        return prop.typeCodeValue == mark || prop.enumCodeValue == mark
+    }
+
+    /// When someone removes Geraldine from Login Items in System Settings instead of in
+    /// Geraldine, the early-login agent can still open the app once. Stop before touching
+    /// Keep Awake and unregister the stale agent so off stays off.
+    func shouldAbortDisabledLoginLaunch(
+        event: NSAppleEventDescriptor? = NSAppleEventManager.shared().currentAppleEvent,
+        isLaunchAtLoginEnabled: () -> Bool = { LaunchAtLogin.isEnabled },
+        unregisterEarlyAgent: () -> Void = { LaunchAtLogin.unregisterEarlyLoginAgent() }
+    ) -> Bool {
+        guard Self.isLoginItemAppleEvent(event) else { return false }
+        guard !isLaunchAtLoginEnabled() else { return false }
+        unregisterEarlyAgent()
+        preservesKeepAwakeSessionOnTerminate = true
+        return true
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // The bundle starts as an agent so menu-bar-only never flashes a Dock icon.
@@ -11,11 +37,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launchEvent = NSAppleEventManager.shared().currentAppleEvent
+        let launchedAsLoginItem = Self.isLoginItemAppleEvent(launchEvent)
+        if shouldAbortDisabledLoginLaunch(event: launchEvent) {
+            NSApp.terminate(nil)
+            return
+        }
+        didStartServices = true
+
         let state = AppState.shared
-        state.applyActivationPolicy()
-        state.refreshFullDiskAccess()
+        // Bring Keep Awake back before other startup work; update handoff still goes first.
         state.resumeKeepAwake()
+        if launchedAsLoginItem { state.noteLaunchedAsLoginItem() }
+        state.applyActivationPolicy()
+        state.refreshPermissions()
         state.monitor.start()
+        if state.monitor.lastRefreshAt == nil { state.monitor.refresh() }
         state.network.start()
         state.devices.start()
         state.appearance.start()
@@ -26,7 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Best-effort: a failed socket bind must never interrupt the app.
         ControlHost.shared.start()
         state.startUpdates()
-        // SwiftUI restores the Window scene as visible; hide on the next turn for menu-bar-only.
+        LaunchAtLogin.reconcileEarlyLoginAgentInBackground(knownMainAppEnabled: launchedAsLoginItem ? true : nil)
+        // SwiftUI restores the Window scene as visible; hide on the next turn when needed.
         DispatchQueue.main.async { AppState.shared.hideInitialWindowIfNeeded() }
 
         #if DEBUG
@@ -48,10 +86,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.powerTools.refreshAccessibility()
         state.aiUsage.refreshIfStale()
         state.usageHistory.refreshIfStale()
+        LaunchAtLogin.reconcileEarlyLoginAgentInBackground(fresh: true)
     }
 
     /// Menu-bar-only stays in the menu bar extra on reopen instead of mounting the dashboard window.
+    /// A login-item reopen (`lgit`) must never reveal the window or take focus in any app shape.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if Self.isLoginItemAppleEvent(NSAppleEventManager.shared().currentAppleEvent) { return false }
         let state = AppState.shared
         state.applyActivationPolicy()
         if state.appShape.showsMainWindowOnReopen {
@@ -75,12 +116,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard didStartServices else {
+            if !preservesKeepAwakeSessionOnTerminate {
+                AppState.shared.keepAwake.shutdown(keepingSession: isLogoutOrRestart)
+            }
+            return
+        }
         ControlHost.shared.stop()
         let state = AppState.shared
         state.updates.stop()
         state.monitor.stop()
         state.monitor.flushHistory()
-        state.keepAwake.shutdown(keepingSession: isLogoutOrRestart)
+        state.keepAwake.shutdown(keepingSession: isLogoutOrRestart || preservesKeepAwakeSessionOnTerminate)
         state.appearance.stop()
         state.powerTools.stop()
         state.aiUsage.stop()
