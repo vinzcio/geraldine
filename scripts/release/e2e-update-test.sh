@@ -111,6 +111,7 @@ relane() {
   /usr/bin/plutil -replace CFBundleName -string "$TEST_NAME" "$plist"
   /usr/bin/plutil -replace CFBundleDisplayName -string "$TEST_NAME" "$plist"
   /usr/bin/plutil -remove CFBundleURLTypes "$plist"
+  /bin/rm -rf "$destination/Contents/Library/LaunchAgents"
   /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$plist"
   /usr/bin/plutil -replace CFBundleVersion -string "$build" "$plist"
   /usr/bin/plutil -replace GeraldineUpdateChannel -string "e2e-test" "$plist"

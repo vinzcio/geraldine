@@ -23,6 +23,7 @@ REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 KEY_FILE="${GERALDINE_SPARKLE_KEY_FILE:-$HOME/Library/Application Support/Geraldine Release/sparkle-ed25519.key}"
 TEAM_ID="4S9BMP9GU3"
 BUNDLE_ID="com.vincent.geraldine"
+EARLY_LOGIN_PLIST_REL="Contents/Library/LaunchAgents/$BUNDLE_ID.early-login.plist"
 # The one Developer ID identity on the release Mac, by hash so a duplicate
 # keychain listing can never make the name ambiguous.
 CODESIGN_ID="${CODESIGN_ID:-7C2D0C6BBB3E0FB2628245B94E258A227E9920B7}"
@@ -97,6 +98,34 @@ GERALDINE_BUILD_ROOT="$SCRATCH/build" GERALDINE_UPDATE_CHANNEL=production CODESI
 APP="$SCRATCH/build/Geraldine.app"
 PLIST="$APP/Contents/Info.plist"
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$2" 2>/dev/null || true; }
+verify_early_login_plist() {
+  local app="$1"
+  local agent_plist="$app/$EARLY_LOGIN_PLIST_REL"
+  [ -f "$agent_plist" ] || die "Missing early-login plist: $EARLY_LOGIN_PLIST_REL"
+  [ -x "$app/Contents/Helpers/geraldine" ] || die "Missing executable helper referenced by early-login plist"
+  /usr/bin/python3 - "$agent_plist" "$BUNDLE_ID" <<'PY' || die "Early-login plist does not match expected configuration"
+import pathlib, plistlib, sys
+actual = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
+bundle_id = sys.argv[2]
+expected = {
+    "Label": f"{bundle_id}.early-login",
+    "BundleProgram": "Contents/Helpers/geraldine",
+    "ProgramArguments": ["Contents/Helpers/geraldine", "--early-login-agent"],
+    "LaunchEvents": {
+        "com.apple.notifyd.matching": {
+            "desktopUp": {
+                "Notification": "com.apple.system.loginwindow.desktopUp",
+            }
+        }
+    },
+    "ProcessType": "Interactive",
+    "LimitLoadToSessionType": "Aqua",
+}
+if actual != expected:
+    sys.stderr.write(f"early-login plist mismatch:\n  expected: {expected}\n  actual:   {actual}\n")
+    sys.exit(1)
+PY
+}
 
 VERSION="$(plist CFBundleShortVersionString "$PLIST")"
 BUILD="$(plist CFBundleVersion "$PLIST")"
@@ -109,6 +138,7 @@ if [ "$REHEARSAL" -eq 0 ]; then
   [ "$(plist GeraldineBuildDirty "$PLIST")" = "false" ] || die "The build came from a dirty tree"
 fi
 case "$BUILD" in ''|0|*[!0-9]*) die "The build number must be a positive whole number, got: $BUILD" ;; esac
+verify_early_login_plist "$APP"
 
 step "Verifying signatures"
 /usr/bin/codesign --verify --deep --strict "$APP" || die "The app signature does not verify"
@@ -170,6 +200,9 @@ EXTRACTED="$SCRATCH/extracted/Geraldine.app"
 cdhash() { /usr/bin/codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 [ "$(cdhash "$EXTRACTED")" = "$(cdhash "$APP")" ] || die "The archived app differs from the built app"
 [ "$(plist CFBundleVersion "$EXTRACTED/Contents/Info.plist")" = "$BUILD" ] || die "The archived build number differs"
+verify_early_login_plist "$EXTRACTED"
+/usr/bin/cmp -s "$APP/$EARLY_LOGIN_PLIST_REL" "$EXTRACTED/$EARLY_LOGIN_PLIST_REL" \
+  || die "The archived early-login plist differs from the built app"
 if [ "$NOTARIZED" = true ]; then
   /usr/bin/xcrun stapler validate "$EXTRACTED" || die "The archived app lost its notarization ticket"
   /usr/sbin/spctl --assess --type execute "$EXTRACTED" || die "Gatekeeper rejects the archived app"

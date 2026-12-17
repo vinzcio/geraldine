@@ -74,27 +74,30 @@ final class NetworkMonitor: NSObject, ObservableObject {
 
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "com.vincent.geraldine.netpath")
-    private let wifiClient = CWWiFiClient.shared()
+    private lazy var wifiClient = CWWiFiClient.shared()
     private lazy var locationManager: CLLocationManager = {
         let m = CLLocationManager()
         m.delegate = self
         return m
     }()
+    private var pathStarted = false
     private var timer: Timer?
 
     override init() {
         super.init()
-        refreshNameAccess()
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            let connection = Self.classify(path)
-            let online = path.status == .satisfied
-            Task { @MainActor in self?.apply(connection: connection, online: online) }
-        }
-        pathMonitor.start(queue: pathQueue)
-        refreshWiFi()
     }
 
     func start(interval: TimeInterval = 3) {
+        if !pathStarted {
+            pathStarted = true
+            refreshNameAccess()
+            pathMonitor.pathUpdateHandler = { [weak self] path in
+                let connection = Self.classify(path)
+                let online = path.status == .satisfied
+                Task { @MainActor in self?.apply(connection: connection, online: online) }
+            }
+            pathMonitor.start(queue: pathQueue)
+        }
         timer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshWiFi() }

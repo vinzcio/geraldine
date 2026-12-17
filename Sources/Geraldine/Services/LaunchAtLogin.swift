@@ -1,35 +1,136 @@
 import Foundation
+import GeraldineControl
+import os
 import ServiceManagement
+
+private let launchLog = Logger(subsystem: "com.vincent.geraldine", category: "launch-at-login")
+
+/// Thin seam around `SMAppService`, so tests never touch the Mac's real login items.
+struct LoginServiceBackend: Sendable {
+    var status: @Sendable () -> SMAppService.Status
+    var register: @Sendable () throws -> Void
+    var unregister: @Sendable () throws -> Void
+
+    static let liveMainApp = LoginServiceBackend(
+        status: { SMAppService.mainApp.status },
+        register: { try SMAppService.mainApp.register() },
+        unregister: { try SMAppService.mainApp.unregister() }
+    )
+
+    static func liveEarlyLoginAgent(in bundle: Bundle = .main) -> LoginServiceBackend? {
+        guard let plistName = LaunchAtLogin.earlyLoginAgentPlistName(in: bundle) else { return nil }
+        return LoginServiceBackend(
+            status: { SMAppService.agent(plistName: plistName).status },
+            register: { try SMAppService.agent(plistName: plistName).register() },
+            unregister: { try SMAppService.agent(plistName: plistName).unregister() }
+        )
+    }
+}
+
+/// Keeps the early-login agent in step with the login item. The login item stays the source of
+/// truth for `launchAtLogin`, and the fallback when the agent misses its event.
+final class LaunchAtLoginCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let mainApp: LoginServiceBackend
+    private let earlyAgent: LoginServiceBackend?
+    let cache: LaunchAtLoginStatusCache
+
+    init(
+        mainApp: LoginServiceBackend = .liveMainApp,
+        earlyAgent: LoginServiceBackend? = LoginServiceBackend.liveEarlyLoginAgent(),
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.mainApp = mainApp
+        self.earlyAgent = earlyAgent
+        self.cache = LaunchAtLoginStatusCache(readStatus: { mainApp.status() == .enabled }, now: now)
+    }
+
+    @discardableResult
+    func set(_ enabled: Bool) -> Bool {
+        lock.withLock {
+            defer { _ = cache.query() } // Re-read even on failure (e.g. requiresApproval).
+            do {
+                if enabled {
+                    try mainApp.register()
+                    registerAgentIfNew()
+                } else {
+                    unregisterAgent()
+                    try mainApp.unregister()
+                }
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    /// Registers the agent on installs that turned launch at login on before it existed, and removes it
+    /// once the login item is gone. True means the latter: someone removed Geraldine in System Settings,
+    /// and only the agent could still open it at login.
+    func syncAgent() -> Bool {
+        lock.withLock {
+            guard !cache.query() else {
+                registerAgentIfNew()
+                return false
+            }
+            guard earlyAgent?.status() == .enabled else { return false }
+            unregisterAgent()
+            return true
+        }
+    }
+
+    /// macOS answers `.notFound`, not `.notRegistered`, for an agent that was never registered.
+    /// `.requiresApproval` means someone switched it off in System Settings, so it stays off.
+    private func registerAgentIfNew() {
+        guard let earlyAgent, [.notFound, .notRegistered].contains(earlyAgent.status()) else { return }
+        do { try earlyAgent.register() } catch {
+            launchLog.error("Early login agent not registered: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func unregisterAgent() {
+        guard let earlyAgent, [.enabled, .requiresApproval].contains(earlyAgent.status()) else { return }
+        try? earlyAgent.unregister()
+    }
+}
 
 /// Launch-at-login state backed by a single-flight, ticket-ordered cache so the
 /// ~90 ms synchronous `SMAppService.mainApp.status` XPC call never blocks the
 /// caller's actor or fans out on cold-start bursts.
 enum LaunchAtLogin {
     static let maxAge: TimeInterval = 30
-    private static let cache = LaunchAtLoginStatusCache()
+    private static let coordinator = LaunchAtLoginCoordinator()
+
+    static func earlyLoginAgentPlistName(in bundle: Bundle = .main) -> String? {
+        guard let bundleID = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty else { return nil }
+        let plistName = EarlyLoginAgent.agentPlistName(forBundleIdentifier: bundleID)
+        let plistURL = bundle.bundleURL
+            .appendingPathComponent("Contents/Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent(plistName)
+        guard FileManager.default.fileExists(atPath: plistURL.path) else { return nil }
+        return plistName
+    }
 
     /// Authoritative: asks macOS now (blocking) and refreshes the cache.
-    static var isEnabled: Bool { cache.query() }
+    static var isEnabled: Bool { coordinator.cache.query() }
     /// When the cached answer was obtained, if there is one.
-    static var checkedAt: Date? { cache.snapshot()?.at }
+    static var checkedAt: Date? { coordinator.cache.snapshot()?.at }
     /// The cached answer, querying synchronously only when cold.
-    static var cachedIsEnabled: Bool { cache.cachedValue() ?? cache.query() }
+    static var cachedIsEnabled: Bool { coordinator.cache.cachedValue() ?? coordinator.cache.query() }
 
     /// Warm answer immediately when `fresh` is false; cold bursts coalesce onto
     /// the active ticket. `fresh: true` forces a new background query.
-    static func value(fresh: Bool) async -> Bool { await cache.value(fresh: fresh) }
+    static func value(fresh: Bool) async -> Bool { await coordinator.cache.value(fresh: fresh) }
 
-    static func invalidate() { cache.invalidate() }
+    static func invalidate() { coordinator.cache.invalidate() }
 
     @discardableResult
-    static func set(_ enabled: Bool) -> Bool {
-        defer { _ = cache.query() } // Re-read even on failure (e.g. requiresApproval).
-        do {
-            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            return true
-        } catch {
-            return false
-        }
+    static func set(_ enabled: Bool) -> Bool { coordinator.set(enabled) }
+
+    /// Waits for macOS off the main thread. See `LaunchAtLoginCoordinator.syncAgent`.
+    static func syncEarlyLoginAgent() async -> Bool {
+        await Task.detached(priority: .utility) { coordinator.syncAgent() }.value
     }
 }
 

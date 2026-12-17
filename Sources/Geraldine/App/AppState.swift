@@ -48,7 +48,7 @@ enum MainWindowRevealPolicy {
 final class AppState: ObservableObject {
     static let shared = AppState()
 
-    let monitor = SystemMonitor()
+    let monitor = SystemMonitor(performInitialRefresh: false)
     let network = NetworkMonitor()
     let devices = DeviceMonitor()
     let layout = WidgetLayoutStore()
@@ -72,8 +72,8 @@ final class AppState: ObservableObject {
             navigationDirection = newSelection.navigationIndex >= oldSelection.navigationIndex ? 1 : -1
         }
     }
-    @Published private(set) var hasFullDiskAccess = Permissions.hasFullDiskAccess()
-    @Published private(set) var hasAccessibility = Permissions.hasAccessibilityAccess()
+    @Published private(set) var hasFullDiskAccess = false
+    @Published private(set) var hasAccessibility = false
     @Published private(set) var mainWindowVisible = true
     /// Window exists on screen (regardless of occlusion); false unmounts the shell.
     @Published private(set) var mainWindowPresented = true
@@ -101,6 +101,8 @@ final class AppState: ObservableObject {
     }
 
     weak var mainWindow: NSWindow?
+    /// SwiftUI creates no window for an app that starts at login. This opens the first one on request.
+    var openMainWindowScene: (() -> Void)?
     private var mainWindowRevealRequested = false
     private var windowVisibilityObservers: [NSObjectProtocol] = []
     private var windowVisibilityCancellable: AnyCancellable?
@@ -161,7 +163,11 @@ final class AppState: ObservableObject {
         mainWindowRevealRequested = true
         applyActivationPolicy()
         NSApp.activate(ignoringOtherApps: true)
-        mainWindow?.makeKeyAndOrderFront(nil)
+        if let mainWindow {
+            mainWindow.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindowScene?()
+        }
         refreshMainWindowVisibility()
     }
 
@@ -261,7 +267,7 @@ final class AppState: ObservableObject {
         windowVisibilityCancellable = nil
     }
 
-    private func refreshMainWindowVisibility() {
+    func refreshMainWindowVisibility() {
         defer { updateMonitorDemand() }
         guard let mainWindow else {
             mainWindowVisible = false

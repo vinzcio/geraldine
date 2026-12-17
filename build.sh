@@ -15,6 +15,8 @@ set -euo pipefail
 
 APP_NAME="Geraldine"
 BUNDLE_ID="com.vincent.geraldine"
+EARLY_LOGIN_LABEL="$BUNDLE_ID.early-login"
+EARLY_LOGIN_ARG="--early-login-agent"
 # Marketing version people see. Updates compare the build number below.
 VERSION="0.2.0"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -132,7 +134,7 @@ CONTENTS="$APP/Contents"
 
 echo "▸ Assembling $APP_NAME.app…"
 rm -rf "$APP"
-mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$CONTENTS/Helpers"
+mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$CONTENTS/Helpers" "$CONTENTS/Library/LaunchAgents"
 cp "$BIN" "$CONTENTS/MacOS/$APP_NAME"
 # The agent-facing CLI ships inside the bundle so `geraldine install-cli`
 # always has a matching protocol build to copy. It is signed separately, before
@@ -244,6 +246,36 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# Opens Geraldine as soon as the desktop is up. See EarlyLoginAgent.swift.
+cat > "$CONTENTS/Library/LaunchAgents/$EARLY_LOGIN_LABEL.plist" <<AGENT_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$EARLY_LOGIN_LABEL</string>
+    <key>BundleProgram</key><string>Contents/Helpers/geraldine</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>Contents/Helpers/geraldine</string>
+        <string>$EARLY_LOGIN_ARG</string>
+    </array>
+    <key>LaunchEvents</key>
+    <dict>
+        <key>com.apple.notifyd.matching</key>
+        <dict>
+            <key>desktopUp</key>
+            <dict>
+                <key>Notification</key><string>com.apple.system.loginwindow.desktopUp</string>
+            </dict>
+        </dict>
+    </dict>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>
+AGENT_PLIST
+/usr/bin/plutil -lint "$CONTENTS/Library/LaunchAgents/$EARLY_LOGIN_LABEL.plist" >/dev/null
 
 # Ad-hoc sign by default. A Developer ID Application identity keeps Full Disk
 # Access and other privacy grants across rebuilds: set CODESIGN_ID (and
