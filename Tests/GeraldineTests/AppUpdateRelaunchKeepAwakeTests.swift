@@ -15,11 +15,9 @@ final class AppUpdateRelaunchKeepAwakeTests: XCTestCase {
         onBattery: Bool = false,
         simulator: IdleActivitySimulationService? = nil
     ) -> Fixture {
-        let suite = "AppUpdateRelaunchKeepAwakeTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
         let assertions = AppReviewPowerAssertions()
         let controller = KeepAwakeController(
-            defaults: defaults,
+            defaults: TestDefaults.make(),
             currentPowerSourceIsBattery: { onBattery },
             idleActivitySimulator: simulator ?? IdleActivitySimulationService(
                 accessibilityAvailable: { false }, currentIdleDuration: { 0 },
@@ -30,7 +28,6 @@ final class AppUpdateRelaunchKeepAwakeTests: XCTestCase {
         )
         return Fixture(controller: controller, assertions: assertions) {
             controller.shutdown()
-            defaults.removePersistentDomain(forName: suite)
         }
     }
 

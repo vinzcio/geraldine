@@ -11,13 +11,11 @@ final class KeepAwakeRestartTests: XCTestCase {
         let assertions: AppReviewPowerAssertions
     }
 
-    private let suite = "KeepAwakeRestartTests.\(UUID().uuidString)"
-    private lazy var defaults = UserDefaults(suiteName: suite)!
+    private let defaults = TestDefaults.make()
     private var launches: [Launch] = []
 
     override func tearDown() async throws {
         launches.forEach { $0.controller.shutdown() }
-        defaults.removePersistentDomain(forName: suite)
     }
 
     /// Every launch in a test shares the same preferences. An earlier one that was never shut

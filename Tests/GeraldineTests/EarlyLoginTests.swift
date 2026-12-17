@@ -449,9 +449,7 @@ final class StartupOrderTests: XCTestCase {
     }
 
     func testSystemMonitorDefersInitialRefreshUntilExplicitlyCalled() throws {
-        let suite = "StartupOrderTests.SystemMonitor.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
 
         let monitor = SystemMonitor(
             defaults: defaults,
@@ -475,9 +473,7 @@ final class StartupOrderTests: XCTestCase {
     }
 
     func testPowerToolsControllerDefersPermissionProbesUntilStart() throws {
-        let suite = "StartupOrderTests.PowerTools.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
 
         let controller = PowerToolsController(defaults: defaults)
         XCTAssertFalse(controller.accessibilityTrusted)

@@ -33,9 +33,8 @@ final class ControlHostCLIAppReviewTests: XCTestCase {
         }
         let root = try AppReviewFixtureRoot.create()
         defer { try? FileManager.default.removeItem(at: root) }
-        let suite = "ControlHostCLIAppReviewTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = TestDefaults.newSuite()
+        let defaults = TestDefaults.open(suite)
         defaults.set(true, forKey: "keepAwake.simulateIdleActivity")
         var pulses = 0
         let idle = IdleActivitySimulationService(
@@ -80,7 +79,7 @@ final class ControlHostCLIAppReviewTests: XCTestCase {
             XCTAssertEqual(changed.response.result?["previousValue"], .bool(!allowed))
             XCTAssertEqual(changed.response.result?["value"], .bool(allowed))
             XCTAssertEqual(defaults.bool(forKey: "keepAwake.allowDisplaySleep"), allowed)
-            let persisted = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let persisted = TestDefaults.open(suite)
             XCTAssertEqual(persisted.persistentDomain(forName: suite)?["keepAwake.allowDisplaySleep"] as? Bool, allowed)
             XCTAssertEqual(controller.allowDisplaySleep, allowed)
             XCTAssertTrue(controller.isActive)

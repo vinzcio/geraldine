@@ -47,9 +47,7 @@ final class AIUsageAccountsTests: XCTestCase {
         try write(#"{"oauthAccount":{"emailAddress":"team@example.com","organizationType":"claude_team","organizationName":"Example Co"}}"#,
                   to: ".claude.json", in: home)
         try write(#"{"oauthAccount":{"emailAddress":"max@example.com"}}"#, to: ".claude-client/.claude.json", in: home)
-        let suiteName = "AIUsageAccountNames.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let monitor = AIUsageMonitor(defaults: defaults, userHome: home) { identity, _ in
             .disconnected(identity.provider)

@@ -227,9 +227,7 @@ final class AIUsageParsingTests: XCTestCase {
 @MainActor
 final class AIUsageLayoutTests: XCTestCase {
     func testExistingLayoutGainsHiddenAIUsageTiles() throws {
-        let suiteName = "AIUsageLayoutTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let existing = [WidgetItem(.cpu, .small), WidgetItem(.memory, .medium)]
         defaults.set(try JSONEncoder().encode(existing), forKey: "geraldine.widgetLayout.v3")
@@ -246,9 +244,7 @@ final class AIUsageLayoutTests: XCTestCase {
     }
 
     func testConnectShowsTileAndDisconnectHidesIt() throws {
-        let suiteName = "AIUsageConnectLayoutTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let layout = WidgetLayoutStore(defaults: defaults)
         XCTAssertFalse(layout.visibleItems(hasBattery: false, calendarInPopover: false)
@@ -265,9 +261,7 @@ final class AIUsageLayoutTests: XCTestCase {
 @MainActor
 final class AIUsageMonitorTests: XCTestCase {
     func testConnectPersistsAndDisconnectClears() throws {
-        let suiteName = "AIUsageMonitorTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let transport = ScriptedAIUsageTransport(status: 200, body: Data("{}".utf8))
         // A stub fetch: these tests are about connection state, and the default
@@ -285,9 +279,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testSyncShownProvidersConnectsVisibleTilesAndLeavesOthersAlone() throws {
-        let suiteName = "AIUsageMonitorShownSync.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let transport = ScriptedAIUsageTransport(status: 200, body: Data("{}".utf8))
         // A stub fetch: these tests are about connection state, and the default
@@ -312,9 +304,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testPopoverOpensShareOneRefreshAndDoNotRefetchInsideTheCadence() async throws {
-        let suiteName = "AIUsageMonitorSharedRefresh.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let clock = TestClock(start: Date(timeIntervalSince1970: 5_000))
         let log = FetchLog()
@@ -348,9 +338,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testScheduledChecksRefreshWithinAMinuteOfGoingStale() async throws {
-        let suiteName = "AIUsageMonitorCadence.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         // A check takes time, so `lastRefresh` lands after the tick that
         // started it. A timer on `refreshInterval` itself then found the data
@@ -385,9 +373,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testInFlightSharedRefreshCoalescesPerProviderAndPopoverOpens() async throws {
-        let suiteName = "AIUsageMonitorCoalesce.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let clock = TestClock(start: Date(timeIntervalSince1970: 8_000))
         let log = FetchLog()
@@ -415,9 +401,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testReadyTilesStayReadableDuringSharedRefresh() async throws {
-        let suiteName = "AIUsageMonitorSilentRefresh.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let clock = TestClock(start: Date(timeIntervalSince1970: 9_000))
         let log = FetchLog()
@@ -446,9 +430,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testFailedCheckKeepsLastValuesUntilEachWindowResets() async throws {
-        let suiteName = "AIUsageMonitorKeepsLastValues.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let start = Date(timeIntervalSince1970: 20_000)
         let clock = TestClock(start: start)
@@ -496,9 +478,7 @@ final class AIUsageMonitorTests: XCTestCase {
     }
 
     func testShowingANewTileJoinsTheSharedPathWithoutRefreshingOthers() async throws {
-        let suiteName = "AIUsageMonitorNewTile.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = TestDefaults.make()
 
         let clock = TestClock(start: Date(timeIntervalSince1970: 10_000))
         let log = FetchLog()

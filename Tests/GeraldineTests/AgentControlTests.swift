@@ -336,9 +336,7 @@ final class AgentControlTests: XCTestCase {
     }
 
     func testOfflineSettingsReaderUsesDefaultsAndNeverInventsRunningValues() {
-        let suite = "com.vincent.geraldine.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
 
         let reader = SettingsReader(defaults: defaults, appRunning: false)
         let duration = SettingsCatalog.definition(for: "keepAwake.defaultDuration")!

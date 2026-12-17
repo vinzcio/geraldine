@@ -23,9 +23,7 @@ final class Neon3FeaturesPerfTests: XCTestCase {
 
     @MainActor
     func testCalendarSettingsCachesFormattersPerTimeZoneAndPersistsWorldClocks() throws {
-        let suite = "com.geraldine.tests.neon3.calendar.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make()
 
         let store = CalendarSettingsStore(defaults: defaults)
         store.clockStyle = .twentyFourHour
