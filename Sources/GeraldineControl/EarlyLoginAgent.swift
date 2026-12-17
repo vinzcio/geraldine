@@ -2,9 +2,10 @@ import Darwin
 import Foundation
 import MachO
 
-/// Handles the LaunchEvents (`com.apple.system.loginwindow.desktopUp`) wake-up
-/// inside `Contents/Helpers/geraldine` so Geraldine opens early at login without
-/// creating a window, stealing focus, or launching a second copy.
+/// macOS opens login items only once the apps it reopens have finished launching. This launchd agent,
+/// run by `Contents/Helpers/geraldine`, opens Geraldine as soon as the desktop is up instead. It opens
+/// it the way macOS opens a login item, so no window appears and no app loses focus. The login item
+/// stays registered as the fallback: opening an app that already runs does nothing.
 public enum EarlyLoginAgent {
     public static let internalArgument = "--early-login-agent"
     public static let labelSuffix = ".early-login"

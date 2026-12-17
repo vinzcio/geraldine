@@ -39,12 +39,8 @@ enum AppShape: String, CaseIterable, Identifiable {
 }
 
 enum MainWindowRevealPolicy {
-    static func shouldHideRestoredWindow(
-        shape: AppShape,
-        userRequested: Bool,
-        launchedAsLoginItem: Bool = false
-    ) -> Bool {
-        !userRequested && (shape == .menuBarOnly || launchedAsLoginItem)
+    static func shouldHideRestoredWindow(shape: AppShape, userRequested: Bool) -> Bool {
+        shape == .menuBarOnly && !userRequested
     }
 }
 
@@ -105,10 +101,9 @@ final class AppState: ObservableObject {
     }
 
     weak var mainWindow: NSWindow?
-    /// Opens the SwiftUI main window scene when login-item startup left no window created yet.
+    /// SwiftUI creates no window for an app that starts at login. This opens the first one on request.
     var openMainWindowScene: (() -> Void)?
     private var mainWindowRevealRequested = false
-    private var launchedAsLoginItem = false
     private var windowVisibilityObservers: [NSObjectProtocol] = []
     private var windowVisibilityCancellable: AnyCancellable?
     private var aiUsageAccountsCancellable: AnyCancellable?
@@ -155,17 +150,9 @@ final class AppState: ObservableObject {
         refreshMainWindowVisibility()
     }
 
-    func noteLaunchedAsLoginItem() {
-        launchedAsLoginItem = true
-        hideInitialWindowIfNeeded()
-        refreshMainWindowVisibility()
-    }
-
     func hideInitialWindowIfNeeded() {
         guard let window = mainWindow,
-              MainWindowRevealPolicy.shouldHideRestoredWindow(
-                  shape: appShape, userRequested: mainWindowRevealRequested, launchedAsLoginItem: launchedAsLoginItem
-              ) else {
+              MainWindowRevealPolicy.shouldHideRestoredWindow(shape: appShape, userRequested: mainWindowRevealRequested) else {
             return
         }
         window.orderOut(nil)
@@ -280,16 +267,14 @@ final class AppState: ObservableObject {
         windowVisibilityCancellable = nil
     }
 
-    private func refreshMainWindowVisibility() {
+    func refreshMainWindowVisibility() {
         defer { updateMonitorDemand() }
         guard let mainWindow else {
             mainWindowVisible = false
             mainWindowPresented = false
             return
         }
-        if MainWindowRevealPolicy.shouldHideRestoredWindow(
-            shape: appShape, userRequested: mainWindowRevealRequested, launchedAsLoginItem: launchedAsLoginItem
-        ) {
+        if MainWindowRevealPolicy.shouldHideRestoredWindow(shape: appShape, userRequested: mainWindowRevealRequested) {
             if mainWindow.isVisible { mainWindow.orderOut(nil) }
             if mainWindowPresented { mainWindowPresented = false }
             mainWindowVisible = false

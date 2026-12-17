@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import GeraldineControl
 import notify
+import os
 
 private final class EarlyLoginEventBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -21,6 +22,8 @@ private final class EarlyLoginEventBox: @unchecked Sendable {
     func read() -> String? { lock.withLock { name } }
 }
 
+/// launchd started this job because of an event and hands it over here. Taking it keeps launchd
+/// from starting the job again.
 private func consumeNotifydEvent() -> String? {
     let queue = DispatchQueue(label: "com.vincent.geraldine.early-login")
     let semaphore = DispatchSemaphore(value: 0)
@@ -29,7 +32,7 @@ private func consumeNotifydEvent() -> String? {
         let name = xpc_dictionary_get_string(event, XPC_EVENT_KEY_NAME).map { String(cString: $0) }
         if box.deliver(name) { semaphore.signal() }
     }
-    _ = semaphore.wait(timeout: .now() + .seconds(2))
+    semaphore.wait()
     return box.read()
 }
 
@@ -66,11 +69,14 @@ private func openBundleAsLoginItem(_ appURL: URL) -> Bool {
 }
 
 if EarlyLoginAgent.matchesInvocation(CommandLine.arguments) {
-    _ = EarlyLoginAgent.run(dependencies: EarlyLoginAgent.Dependencies(
+    let outcome = EarlyLoginAgent.run(dependencies: EarlyLoginAgent.Dependencies(
         consumeEvent: consumeNotifydEvent,
         loginInitiatedUID: readLoginInitiatedUID,
         openAsLoginItem: openBundleAsLoginItem
     ))
+    if outcome != .unbundled, outcome != .notLaunchdManaged {
+        Logger(subsystem: "com.vincent.geraldine", category: "early-login").notice("\(String(describing: outcome), privacy: .public)")
+    }
     exit(0)
 }
 

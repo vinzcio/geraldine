@@ -1,9 +1,11 @@
 import Foundation
 import GeraldineControl
+import os
 import ServiceManagement
 
-/// Thin seam around `SMAppService` so registration, unregistration, and one-time
-/// migration of the early-login agent can be tested without touching launchd.
+private let launchLog = Logger(subsystem: "com.vincent.geraldine", category: "launch-at-login")
+
+/// Thin seam around `SMAppService`, so tests never touch the Mac's real login items.
 struct LoginServiceBackend: Sendable {
     var status: @Sendable () -> SMAppService.Status
     var register: @Sendable () throws -> Void
@@ -25,8 +27,8 @@ struct LoginServiceBackend: Sendable {
     }
 }
 
-/// Coordinates the main login item with the bundled LaunchEvents agent.
-/// The login item remains the source of truth for `launchAtLogin` and the fallback.
+/// Keeps the early-login agent in step with the login item. The login item stays the source of
+/// truth for `launchAtLogin`, and the fallback when the agent misses its event.
 final class LaunchAtLoginCoordinator: @unchecked Sendable {
     private let lock = NSLock()
     private let mainApp: LoginServiceBackend
@@ -49,13 +51,11 @@ final class LaunchAtLoginCoordinator: @unchecked Sendable {
             defer { _ = cache.query() } // Re-read even on failure (e.g. requiresApproval).
             do {
                 if enabled {
-                    if mainApp.status() != .enabled { try mainApp.register() }
-                    if let earlyAgent, earlyAgent.status() == .notRegistered {
-                        try? earlyAgent.register()
-                    }
+                    try mainApp.register()
+                    registerAgentIfNew()
                 } else {
-                    if mainApp.status() != .notRegistered { try mainApp.unregister() }
-                    unregisterEarlyLoginAgentLocked()
+                    unregisterAgent()
+                    try mainApp.unregister()
                 }
                 return true
             } catch {
@@ -64,33 +64,32 @@ final class LaunchAtLoginCoordinator: @unchecked Sendable {
         }
     }
 
-    func unregisterEarlyLoginAgent() {
-        lock.withLock { unregisterEarlyLoginAgentLocked() }
-    }
-
-    /// Registers the early-login agent once on existing installs where launch at login
-    /// is already on, without overriding a user who disabled it in System Settings
-    /// (`requiresApproval`). If the login item was removed outside Geraldine, unregisters
-    /// an active early-login agent so off stays off.
-    func reconcileEarlyLoginAgent(mainAppEnabled: Bool? = nil) {
+    /// Registers the agent on installs that turned launch at login on before it existed, and removes it
+    /// once the login item is gone. True means the latter: someone removed Geraldine in System Settings,
+    /// and only the agent could still open it at login.
+    func syncAgent() -> Bool {
         lock.withLock {
-            guard let earlyAgent else { return }
-            let enabled = mainAppEnabled ?? cache.query()
-            let agentStatus = earlyAgent.status()
-            if enabled {
-                if agentStatus == .notRegistered {
-                    try? earlyAgent.register()
-                }
-            } else if agentStatus == .enabled {
-                try? earlyAgent.unregister()
+            guard !cache.query() else {
+                registerAgentIfNew()
+                return false
             }
+            guard earlyAgent?.status() == .enabled else { return false }
+            unregisterAgent()
+            return true
         }
     }
 
-    private func unregisterEarlyLoginAgentLocked() {
-        guard let earlyAgent else { return }
-        let status = earlyAgent.status()
-        guard status != .notRegistered, status != .notFound else { return }
+    /// macOS answers `.notFound`, not `.notRegistered`, for an agent that was never registered.
+    /// `.requiresApproval` means someone switched it off in System Settings, so it stays off.
+    private func registerAgentIfNew() {
+        guard let earlyAgent, [.notFound, .notRegistered].contains(earlyAgent.status()) else { return }
+        do { try earlyAgent.register() } catch {
+            launchLog.error("Early login agent not registered: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func unregisterAgent() {
+        guard let earlyAgent, [.enabled, .requiresApproval].contains(earlyAgent.status()) else { return }
         try? earlyAgent.unregister()
     }
 }
@@ -129,18 +128,9 @@ enum LaunchAtLogin {
     @discardableResult
     static func set(_ enabled: Bool) -> Bool { coordinator.set(enabled) }
 
-    static func unregisterEarlyLoginAgent() { coordinator.unregisterEarlyLoginAgent() }
-
-    static func reconcileEarlyLoginAgentInBackground(knownMainAppEnabled: Bool? = nil, fresh: Bool = false) {
-        Task.detached(priority: .utility) {
-            let enabled: Bool
-            if let knownMainAppEnabled {
-                enabled = knownMainAppEnabled
-            } else {
-                enabled = await value(fresh: fresh)
-            }
-            coordinator.reconcileEarlyLoginAgent(mainAppEnabled: enabled)
-        }
+    /// Waits for macOS off the main thread. See `LaunchAtLoginCoordinator.syncAgent`.
+    static func syncEarlyLoginAgent() async -> Bool {
+        await Task.detached(priority: .utility) { coordinator.syncAgent() }.value
     }
 }
 

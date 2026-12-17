@@ -235,7 +235,7 @@ final class LaunchAtLoginCoordinatorTests: XCTestCase {
         private(set) var registerCalls = 0
         private(set) var unregisterCalls = 0
 
-        init(status: SMAppService.Status = .notRegistered) { currentStatus = status }
+        init(status: SMAppService.Status) { currentStatus = status }
 
         var backend: LoginServiceBackend {
             LoginServiceBackend(
@@ -260,114 +260,95 @@ final class LaunchAtLoginCoordinatorTests: XCTestCase {
 
     private struct FakeError: Error {}
 
-    func testSetEnabledAndDisabledRegisterAndUnregisterBothServicesTogether() {
-        let main = FakeService(status: .notRegistered)
-        let agent = FakeService(status: .notRegistered)
-        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: agent.backend)
+    /// Both services as macOS reports them before Geraldine ever registered anything.
+    private func makeNew() -> (main: FakeService, agent: FakeService, coordinator: LaunchAtLoginCoordinator) {
+        make(main: .notFound, agent: .notFound)
+    }
+
+    private func make(
+        main: SMAppService.Status, agent: SMAppService.Status
+    ) -> (main: FakeService, agent: FakeService, coordinator: LaunchAtLoginCoordinator) {
+        let main = FakeService(status: main), agent = FakeService(status: agent)
+        return (main, agent, LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: agent.backend))
+    }
+
+    func testTurningLaunchAtLoginOnAndOffMovesBothServicesTogether() {
+        let (main, agent, coordinator) = makeNew()
 
         XCTAssertTrue(coordinator.set(true))
-        XCTAssertEqual(main.currentStatus, .enabled)
-        XCTAssertEqual(agent.currentStatus, .enabled)
-        XCTAssertEqual(main.registerCalls, 1)
-        XCTAssertEqual(agent.registerCalls, 1)
+        XCTAssertEqual([main.currentStatus, agent.currentStatus], [.enabled, .enabled])
         XCTAssertEqual(coordinator.cache.snapshot()?.enabled, true)
 
         XCTAssertTrue(coordinator.set(false))
-        XCTAssertEqual(main.currentStatus, .notRegistered)
-        XCTAssertEqual(agent.currentStatus, .notRegistered)
-        XCTAssertEqual(main.unregisterCalls, 1)
-        XCTAssertEqual(agent.unregisterCalls, 1)
+        XCTAssertEqual([main.currentStatus, agent.currentStatus], [.notRegistered, .notRegistered])
         XCTAssertEqual(coordinator.cache.snapshot()?.enabled, false)
+
+        XCTAssertTrue(coordinator.set(true))
+        XCTAssertEqual([main.currentStatus, agent.currentStatus], [.enabled, .enabled])
     }
 
-    func testMainAppRegisterFailureDoesNotRegisterEarlyAgent() {
-        let main = FakeService(status: .notRegistered)
-        main.registerError = FakeError()
-        let agent = FakeService(status: .notRegistered)
-        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: agent.backend)
+    func testTheLoginItemAloneDecidesWhetherTheChangeWorked() {
+        let refused = makeNew()
+        refused.main.registerError = FakeError()
+        XCTAssertFalse(refused.coordinator.set(true))
+        XCTAssertEqual(refused.agent.registerCalls, 0)
 
-        XCTAssertFalse(coordinator.set(true))
-        XCTAssertEqual(agent.registerCalls, 0)
-        XCTAssertEqual(agent.currentStatus, .notRegistered)
+        let agentFails = makeNew()
+        agentFails.agent.registerError = FakeError()
+        XCTAssertTrue(agentFails.coordinator.set(true))
+        XCTAssertEqual(agentFails.main.currentStatus, .enabled)
+        XCTAssertEqual(agentFails.agent.registerCalls, 1)
+
+        let agentStays = make(main: .enabled, agent: .enabled)
+        agentStays.agent.unregisterError = FakeError()
+        XCTAssertTrue(agentStays.coordinator.set(false))
+        XCTAssertEqual(agentStays.main.currentStatus, .notRegistered)
     }
 
-    func testSetEnabledSucceedsAndKeepsLoginItemWhenEarlyAgentRequiresApprovalOrFails() {
-        let mainA = FakeService(status: .notRegistered)
-        let deniedAgent = FakeService(status: .requiresApproval)
-        let coordinatorA = LaunchAtLoginCoordinator(mainApp: mainA.backend, earlyAgent: deniedAgent.backend)
+    func testAgentSwitchedOffInSystemSettingsStaysOff() {
+        let (main, agent, coordinator) = make(main: .enabled, agent: .requiresApproval)
 
-        XCTAssertTrue(coordinatorA.set(true))
-        XCTAssertEqual(mainA.currentStatus, .enabled)
-        XCTAssertEqual(deniedAgent.registerCalls, 0, "Must never override requiresApproval")
-
-        let mainB = FakeService(status: .notRegistered)
-        let failingAgent = FakeService(status: .notRegistered)
-        failingAgent.registerError = FakeError()
-        let coordinatorB = LaunchAtLoginCoordinator(mainApp: mainB.backend, earlyAgent: failingAgent.backend)
-
-        XCTAssertTrue(coordinatorB.set(true))
-        XCTAssertEqual(mainB.currentStatus, .enabled)
-        XCTAssertEqual(failingAgent.registerCalls, 1)
-    }
-
-    func testSetDisabledStillUnregistersEarlyAgentIfLoginItemWasRemovedInSystemSettings() {
-        let main = FakeService(status: .notRegistered)
-        let agent = FakeService(status: .enabled)
-        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: agent.backend)
-
-        XCTAssertTrue(coordinator.set(false))
-        XCTAssertEqual(main.unregisterCalls, 0)
-        XCTAssertEqual(agent.unregisterCalls, 1)
-        XCTAssertEqual(agent.currentStatus, .notRegistered)
-    }
-
-    func testExistingInstallMigrationRegistersEarlyAgentOnceAndNeverOverridesRequiresApproval() {
-        let main = FakeService(status: .enabled)
-        let agent = FakeService(status: .notRegistered)
-        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: agent.backend)
-
-        coordinator.reconcileEarlyLoginAgent()
-        XCTAssertEqual(agent.registerCalls, 1)
-        XCTAssertEqual(agent.currentStatus, .enabled)
-
-        // Second launch must not re-register an already enabled agent.
-        coordinator.reconcileEarlyLoginAgent()
-        XCTAssertEqual(agent.registerCalls, 1)
-
-        // If the user switches the agent off in System Settings, never override it.
-        agent.currentStatus = .requiresApproval
-        coordinator.reconcileEarlyLoginAgent()
-        XCTAssertEqual(agent.registerCalls, 1)
-        XCTAssertEqual(agent.unregisterCalls, 0)
+        XCTAssertFalse(coordinator.syncAgent())
+        XCTAssertTrue(coordinator.set(true))
         XCTAssertEqual(agent.currentStatus, .requiresApproval)
-    }
-
-    func testReconcileUnregistersEarlyAgentWhenLoginItemWasRemovedInSystemSettings() {
-        let main = FakeService(status: .notRegistered)
-        let agent = FakeService(status: .enabled)
-        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: agent.backend)
-
-        coordinator.reconcileEarlyLoginAgent()
-        XCTAssertEqual(agent.unregisterCalls, 1)
-        XCTAssertEqual(agent.currentStatus, .notRegistered)
         XCTAssertEqual(agent.registerCalls, 0)
-    }
-
-    func testSetDisabledUnregistersRequiresApprovalAgentAndHandlesMissingAgent() {
-        let main = FakeService(status: .enabled)
-        let deniedAgent = FakeService(status: .requiresApproval)
-        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: deniedAgent.backend)
 
         XCTAssertTrue(coordinator.set(false))
-        XCTAssertEqual(main.unregisterCalls, 1)
-        XCTAssertEqual(deniedAgent.unregisterCalls, 1)
-        XCTAssertEqual(deniedAgent.currentStatus, .notRegistered)
+        XCTAssertEqual([main.currentStatus, agent.currentStatus], [.notRegistered, .notRegistered])
+    }
 
-        let mainOnly = FakeService(status: .enabled)
-        let fallbackCoordinator = LaunchAtLoginCoordinator(mainApp: mainOnly.backend, earlyAgent: nil)
-        fallbackCoordinator.reconcileEarlyLoginAgent()
-        XCTAssertTrue(fallbackCoordinator.set(false))
-        XCTAssertEqual(mainOnly.unregisterCalls, 1)
+    func testLaunchRegistersTheAgentOnceForInstallsThatPredateIt() {
+        for neverRegistered in [SMAppService.Status.notFound, .notRegistered] {
+            let (_, agent, coordinator) = make(main: .enabled, agent: neverRegistered)
+            XCTAssertFalse(coordinator.syncAgent())
+            XCTAssertFalse(coordinator.syncAgent())
+            XCTAssertEqual(agent.currentStatus, .enabled)
+            XCTAssertEqual(agent.registerCalls, 1)
+        }
+    }
+
+    /// Only an agent that was still on can have opened Geraldine, so only then may a login start quit.
+    func testLaunchReportsAnAgentThatOutlivedItsLoginItemAndRemovesIt() {
+        let outlived = make(main: .notRegistered, agent: .enabled)
+        XCTAssertTrue(outlived.coordinator.syncAgent())
+        XCTAssertEqual(outlived.agent.currentStatus, .notRegistered)
+        XCTAssertFalse(outlived.coordinator.syncAgent())
+
+        for agentStatus in [SMAppService.Status.notFound, .notRegistered, .requiresApproval] {
+            let (main, agent, coordinator) = make(main: .notFound, agent: agentStatus)
+            XCTAssertFalse(coordinator.syncAgent(), "\(agentStatus)")
+            XCTAssertEqual([main.registerCalls, agent.registerCalls, agent.unregisterCalls], [0, 0, 0])
+        }
+    }
+
+    func testBuildsWithoutTheAgentOnlyUseTheLoginItem() {
+        let main = FakeService(status: .notFound)
+        let coordinator = LaunchAtLoginCoordinator(mainApp: main.backend, earlyAgent: nil)
+        XCTAssertFalse(coordinator.syncAgent())
+        XCTAssertTrue(coordinator.set(true))
+        XCTAssertFalse(coordinator.syncAgent())
+        XCTAssertTrue(coordinator.set(false))
+        XCTAssertEqual([main.registerCalls, main.unregisterCalls], [1, 1])
     }
 
     func testEarlyLoginAgentPlistNameDerivesFromBundleIDAndRequiresFileOnDisk() throws {
@@ -455,87 +436,6 @@ final class EarlyLoginAppDelegateTests: XCTestCase {
     @objc private func handleTestReopen(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         reopenCalls += 1
         reopenResult = appDelegate.applicationShouldHandleReopen(.shared, hasVisibleWindows: false)
-    }
-
-    func testDisabledLoginLaunchAbortsUnregistersAgentAndLeavesSavedKeepAwakeSessionUntouched() throws {
-        let suite = "EarlyLoginAppDelegateTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-
-        let savedSince = Date(timeIntervalSince1970: 1_700_000_000)
-        let savedUntil = savedSince.addingTimeInterval(3_600)
-        defaults.set(["since": savedSince, "until": savedUntil], forKey: "keepAwake.session")
-
-        let assertions = AppReviewPowerAssertions()
-        let keepAwake = KeepAwakeController(
-            defaults: defaults,
-            currentPowerSourceIsBattery: { false },
-            idleActivitySimulator: IdleActivitySimulationService(
-                accessibilityAvailable: { false }, currentIdleDuration: { 0 },
-                pulsePoster: { XCTFail("Unexpected pulse"); return false }
-            ),
-            createAssertion: assertions.create,
-            releaseAssertion: assertions.release
-        )
-
-        let delegate = AppDelegate()
-        let lgitEvent = makeAppleEvent(
-            eventID: AEEventID(kAEOpenApplication),
-            propData: NSAppleEventDescriptor(typeCode: OSType(keyAELaunchedAsLogInItem))
-        )
-        var unregistered = 0
-        XCTAssertTrue(delegate.shouldAbortDisabledLoginLaunch(
-            event: lgitEvent,
-            isLaunchAtLoginEnabled: { false },
-            unregisterEarlyAgent: { unregistered += 1 }
-        ))
-        XCTAssertEqual(unregistered, 1)
-        XCTAssertTrue(delegate.preservesKeepAwakeSessionOnTerminate)
-
-        // Simulating the terminate path preserves the saved session untouched.
-        keepAwake.shutdown(keepingSession: delegate.preservesKeepAwakeSessionOnTerminate)
-        let after = try XCTUnwrap(defaults.dictionary(forKey: "keepAwake.session") as? [String: Date])
-        XCTAssertEqual(after["since"], savedSince)
-        XCTAssertEqual(after["until"], savedUntil)
-        XCTAssertTrue(assertions.held.isEmpty)
-    }
-
-    func testEnabledLoginLaunchAndNormalLaunchDoNotAbort() {
-        let lgitEvent = makeAppleEvent(
-            eventID: AEEventID(kAEOpenApplication),
-            propData: NSAppleEventDescriptor(typeCode: OSType(keyAELaunchedAsLogInItem))
-        )
-        let delegateA = AppDelegate()
-        var unregistered = 0
-        XCTAssertFalse(delegateA.shouldAbortDisabledLoginLaunch(
-            event: lgitEvent,
-            isLaunchAtLoginEnabled: { true },
-            unregisterEarlyAgent: { unregistered += 1 }
-        ))
-        XCTAssertEqual(unregistered, 0)
-        XCTAssertFalse(delegateA.preservesKeepAwakeSessionOnTerminate)
-
-        let normalEvent = makeAppleEvent(eventID: AEEventID(kAEOpenApplication), propData: nil)
-        let delegateB = AppDelegate()
-        XCTAssertFalse(delegateB.shouldAbortDisabledLoginLaunch(
-            event: normalEvent,
-            isLaunchAtLoginEnabled: { XCTFail("Normal launch should not block on LaunchAtLogin check"); return false },
-            unregisterEarlyAgent: { XCTFail("Normal launch should not unregister") }
-        ))
-        XCTAssertFalse(delegateB.preservesKeepAwakeSessionOnTerminate)
-    }
-
-    func testMainWindowRevealPolicyHidesLoginLaunchWindowInEveryAppShape() {
-        for shape in AppShape.allCases {
-            XCTAssertTrue(
-                MainWindowRevealPolicy.shouldHideRestoredWindow(shape: shape, userRequested: false, launchedAsLoginItem: true),
-                "\(shape) should not reveal window on login-item launch"
-            )
-            XCTAssertFalse(
-                MainWindowRevealPolicy.shouldHideRestoredWindow(shape: shape, userRequested: true, launchedAsLoginItem: true),
-                "\(shape) should reveal window once user asks"
-            )
-        }
     }
 }
 
